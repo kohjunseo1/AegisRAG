@@ -9,6 +9,10 @@ import os
 import re
 import stat
 import tempfile
+import time
+import math
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -307,6 +311,43 @@ def user_message(status):
     return "일시적으로 답변을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요."
 
 
+def retry_delay(headers,attempt):
+    raw=headers.get("Retry-After","")
+    if raw:
+        try:
+            delay=float(raw)
+        except ValueError:
+            try:
+                d=parsedate_to_datetime(raw)
+                if d.tzinfo is None:d=d.replace(tzinfo=timezone.utc)
+                delay=(d-datetime.now(timezone.utc)).total_seconds()
+            except (ValueError,TypeError,OverflowError):delay=None
+        if delay is not None and math.isfinite(delay):
+            return max(1,math.ceil(delay))
+    return 15*(2**attempt)
+
+
+def safe_http_report(r,attempt):
+    # Only allow-listed error codes and numeric counters. Never log body,
+    # response text, arbitrary headers, API key, query or document contents.
+    code="UNKNOWN"
+    if r.status_code!=200:
+        try:
+            x=r.json()
+            candidates=[x.get("code"),x.get("status",{}).get("code"),
+                        x.get("error",{}).get("code")]
+            code=next((str(c) for c in candidates
+                       if str(c) in {"42900","42901","42902","42903","rate_limit_exceeded","insufficient_quota"}),"UNKNOWN")
+        except (ValueError,TypeError,AttributeError):pass
+    limits={}
+    for h in ("x-ratelimit-limit-requests","x-ratelimit-remaining-requests",
+              "x-ratelimit-limit-tokens","x-ratelimit-remaining-tokens"):
+        v=r.headers.get(h,"")
+        if re.fullmatch(r"[0-9]{1,12}",v):limits[h]=int(v)
+    return dict(http_status=r.status_code,provider_code=code,attempt=attempt+1,
+                rate_limits=limits,retry_after_seconds=retry_delay(r.headers,attempt) if r.status_code==429 else None)
+
+
 def call_hcx(question,us,on_attempt):
     import requests
     from . import config
@@ -317,10 +358,19 @@ def call_hcx(question,us,on_attempt):
         {"role":"user","content":json.dumps(payload,ensure_ascii=False)}]}
     with requests.Session() as session:
         session.trust_env=False
-        on_attempt()
-        r=session.post(ENDPOINT+"/chat/completions",
-            headers={"Authorization":"Bearer "+config.LLM_API_KEY},
-            json=body,timeout=(10,120),allow_redirects=False)
+        for attempt in range(3):
+            on_attempt()
+            r=session.post(ENDPOINT+"/chat/completions",
+                headers={"Authorization":"Bearer "+config.LLM_API_KEY},
+                json=body,timeout=(10,120),allow_redirects=False)
+            info=safe_http_report(r,attempt)
+            emit("V7_HCX_HTTP",**info)
+            if r.status_code!=429:break
+            delay=info["retry_after_seconds"]
+            if attempt==2 or delay>60 or info["provider_code"]=="insufficient_quota":
+                break
+            emit("V7_HCX_RETRY",wait_seconds=delay,next_attempt=attempt+2)
+            time.sleep(delay)
     need(r.status_code==200,"HCX_HTTP_"+str(r.status_code))
     content=r.json()["choices"][0]["message"]["content"]
     need(isinstance(content,str),"HCX_CONTENT")
@@ -371,6 +421,15 @@ def self_test():
     assert user_message("ACCESS_DENIED")==user_message("NO_RETRIEVAL")
     assert user_message("CLARIFY_AMBIGUOUS_PERSON")!=user_message("NO_RETRIEVAL")
     assert "HCX" not in user_message("HCX_CONFIG_REQUIRED")
+    assert retry_delay({},0)==15 and retry_delay({},1)==30
+    assert retry_delay({"Retry-After":"17"},0)==17
+    assert retry_delay({"Retry-After":"120"},0)==120
+    class Limited:
+        status_code=429
+        headers={"Retry-After":"3","x-ratelimit-remaining-requests":"0"}
+        def json(self):return {"status":{"code":"42901","message":"not logged"}}
+    r=safe_http_report(Limited(),0)
+    assert r["provider_code"]=="42901" and r["retry_after_seconds"]==3
     print("V7_ANSWER_REPLAY_SELF_TEST_PASS",flush=True)
 
 
@@ -397,7 +456,7 @@ def main():
     rows=read_replay(a.replay)
     detector=load_detector(a)
     rebuild(a,rows,detector)
-    counts=Counter();results=[];calls=0
+    counts=Counter();results=[];calls=0;hcx_limited=False
     def mark_attempt():
         nonlocal calls
         calls+=1
@@ -408,6 +467,7 @@ def main():
             emit("V7_INPUT_RESCAN",qid=r["qid"],reports=rescan,passed=packet is not None)
             if packet is None:status="INPUT_RESCAN_REVIEW"
             elif not a.synthetic_hcx:status="LOCAL_VALIDATED_NO_EGRESS"
+            elif hcx_limited:status="HCX_RATE_LIMIT_DEFERRED"
             else:
                 us=units(packet)
                 try:
@@ -420,6 +480,7 @@ def main():
                 except RuntimeError as e:
                     status=str(e) if re.fullmatch("[A-Z0-9_]+",str(e)) else "HCX_OR_OUTPUT_ERROR"
                     quotes=[]
+                    if status=="HCX_HTTP_429":hcx_limited=True
                 except Exception:
                     status="HCX_OR_OUTPUT_ERROR";quotes=[]
         counts[status]+=1
