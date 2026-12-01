@@ -98,13 +98,14 @@ function answerHtml(res){
     <div class="meta">가명처리된 질의: ${chips(res.masked_query)}</div>
     <div class="meta">질의 토큰: ${[...qt].map(chips).join(" ") || "없음 (의미 검색만)"}</div>${list}</details>`;
 }
+const conversationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,"0")).join("");
 async function ask(text){
   text = text.trim(); if (!text) return;
   row("me", esc(text)); q.value = ""; send.disabled = true;
   const t = row("bot", '<span class="dots"><span></span><span></span><span></span></span>');
   try {
     const r = await fetch("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({query:text, k:Number(document.getElementById("k").value)})});
+      body: JSON.stringify({query:text, k:Number(document.getElementById("k").value), conversation_id:conversationId})});
     const res = await r.json(); t.remove();
     row("bot", res.error ? esc(friendly(res.error)) : answerHtml(res));
   } catch (e) {
