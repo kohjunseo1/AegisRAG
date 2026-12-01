@@ -170,7 +170,12 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
             emit("V7_FAST_GATE",allowed=len(dids),eligible=0,status=early["status"])
             return status,early
         eligible={d["doc_id"] for d in early["documents"]}
-        from .v7_record_lookup import exact_record_candidates
+        from .v7_record_lookup import exact_record_candidates,mention_inventory_intent
+        # Exhaustive mention listing is not a relevance classification task.
+        # Keep strict full-scope identity resolution; never infer a person's role.
+        if len(prepared[3])==1 and not prepared[4] and not any(e["label"]!="person" for e in prepared[2]) and mention_inventory_intent(early["question"]) and len(eligible)<=20:
+            emit("V7_FAST_MENTION_INVENTORY",documents=len(eligible),ce_pairs=0)
+            return status,early
         exact=exact_record_candidates(early)
         if 0<len(exact)<=20:
             packet=prepare_packet(prepared,exact,scope.allowed,scope.corpus,
