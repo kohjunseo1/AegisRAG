@@ -1,0 +1,165 @@
+"""Offline DB-backed retrieval integration. BUILDING only; no HCX or production activation.
+All retrieval inputs derive from READY staged chunks, local query detection and scoped mappings.
+"""
+import argparse, hashlib, json, os, re, time, gc
+from pathlib import Path
+from collections import Counter, defaultdict
+import numpy as np
+from .v7_ranking import (Lexical, kiwi_terms, ranked, fusion, condition_ranks, cov, suffix, LocalCE, rerank_modes, rr_self_test, marked_view, require, emit)
+from .s2_pseudonymizer import make_hmac_token, canonicalize
+from .s2_query_controller import from_detector, region_paths, _key
+from .s2_project_projection import project
+TOKEN=re.compile(r'<[A-Z_]+_[0-9a-f]{24}>|\[REDACTED_UNCLASSIFIED\]|\[ROLE_REFERENCE\]')
+LABELS={'person':'인물','phone_number':'전화번호','email':'이메일','address':'주소','resident_registration_number':'정보','account_number':'계좌번호','card_number':'카드번호'}
+BGE_REPO='BAAI/bge-m3'; BGE_REV='9a0624b896d81da7492a910ffa53731274b6cf3d'
+def plain(s):return ' '.join(TOKEN.sub(' ',s).split())
+def mark(s,mapping,names):
+    # Equivalent label projection for isolated replacements. Adjacent original
+    # masks may differ from old offset-union view; evaluate actual DB variant.
+    def replace(m):
+        l,n=mapping.get(m.group(),(None,None));tag=LABELS.get(l,'정보')
+        if l=='person':
+            slots=[i for i,q in enumerate(names,1) if n==q or suffix(n,q)]
+            if len(slots)==1:tag='검색인물'+str(slots[0])
+        return ' '+tag+' '
+    return ' '.join(TOKEN.sub(replace,s).split())
+def region_keys(normalized,key):
+    out=set()
+    for a,b,p in region_paths(normalized):
+        if a==0:
+            out.add(_key(key,p))
+            if p.count('/')==2:out.add(_key(key,p.rsplit('/',1)[0]))
+    return out
+class Dense:
+    def __init__(self,batch,threads):
+        import torch
+        from huggingface_hub import snapshot_download
+        from transformers import AutoTokenizer,AutoModel
+        torch.set_num_threads(threads);self.torch=torch;self.batch=batch
+        folder=Path(snapshot_download(BGE_REPO,revision=BGE_REV,token=False,local_files_only=True))
+        require((folder/'model.safetensors').is_file() or (folder/'model.safetensors.index.json').is_file(),'SAFE_WEIGHTS_MISSING')
+        pooling=json.loads((folder/'1_Pooling/config.json').read_text());modes=[k for k,v in pooling.items() if k.startswith('pooling_mode_') and v is True];require(len(modes)==1 and modes[0] in ('pooling_mode_mean_tokens','pooling_mode_cls_token'),'POOLING_UNSUPPORTED');self.mode=modes[0]
+        self.tok=AutoTokenizer.from_pretrained(str(folder),local_files_only=True,trust_remote_code=False)
+        self.model=AutoModel.from_pretrained(str(folder),local_files_only=True,trust_remote_code=False,use_safetensors=True,torch_dtype=torch.float32).eval()
+    def encode(self,texts,kind):
+        out=[];torch=self.torch
+        with torch.inference_mode():
+            for i in range(0,len(texts),self.batch):
+                x=self.tok(texts[i:i+self.batch],padding=True,truncation=True,max_length=512,return_tensors='pt');h=self.model(**x).last_hidden_state
+                if self.mode=='pooling_mode_cls_token':v=h[:,0]
+                else:
+                    mask=x['attention_mask'].unsqueeze(-1);v=(h*mask).sum(1)/mask.sum(1).clamp_min(1)
+                out.append(torch.nn.functional.normalize(v.float(),p=2,dim=1).cpu().numpy())
+                if i==0 or (i//self.batch+1)%10==0 or i+self.batch>=len(texts):emit('V7_DENSE_PROGRESS',kind=kind,done=min(i+self.batch,len(texts)),total=len(texts))
+        v=np.concatenate(out);require(v.shape==(len(texts),1024) and np.isfinite(v).all(),'EMBEDDING_INVALID');return v
+class Corpus:
+    def __init__(self,rows,mapping,group_rows,key,allowed):
+        self.mapping=mapping;self.text={};self.index=defaultdict(set);self.names=defaultdict(set);self.regions=defaultdict(set);self.groups=defaultdict(set);self.namegroups=defaultdict(set);self.chunk_regions={}
+        for cid,did,idx,text,tokens in rows:
+            require(did in allowed,'ACL_SCOPE');self.text.setdefault(did,[]).append(text);reg=set()
+            for t in tokens:
+                if t.startswith('region_v1_'):continue
+                require(t in mapping,'MAPPING_MISSING');l,n=mapping[t];self.index[t].add(did)
+                if l=='person':self.names[n].add(did)
+                if l=='address':reg.update(region_keys(n,key))
+            self.chunk_regions[cid]=reg
+            for t in reg:self.regions[t].add(did)
+        self.text={d:'\n'.join(t) for d,t in self.text.items()};self.plain={d:plain(t) for d,t in self.text.items()}
+        for did,g,t in group_rows:
+            require(did in allowed and t in mapping and mapping[t][0]=='person','GROUP_ACL_SCOPE');self.groups[g].add(did);self.namegroups[(did,mapping[t][1])].add(g)
+    def conditions(self,manifest,names,regions):
+        attrs=list(dict.fromkeys((e['label'],e['token']) for e in manifest if e['label']!='person'))
+        req=[set(self.index[t]) for _,t in attrs];ns=[set().union(*(docs for name,docs in self.names.items() if name==n or suffix(name,n))) for n in names];exact=[set(self.names[n]) for n in names];rs=[set(self.regions[t]) for t in regions]
+        ids=any(l!='address' for l,t in attrs);address=any(l=='address' for l,t in attrs) or bool(rs);name=bool(ns);route='mixed' if sum((ids,address,name))>1 else 'identifier' if ids else 'address' if address else 'name' if name else 'semantic'
+        return req,ns,exact,rs,route
+
+def metrics(ranks,gold,confusable=None):
+    confusable=confusable or {}
+    out={};n=len(gold)
+    for mode,rows in ranks.items():
+        require(set(rows)==set(gold),'QUERY_COVERAGE');hit=[0,0,0];rr=0;rec=0;micro=0;den=0;complete=0;returned=0;total5=0;conf5=0;conf_before=0
+        for q,rel in gold.items():
+            r=rows[q];require(len(r)==len(set(r)),'DUP_RANK');returned+=bool(r);total5+=len(r[:5]);cf=confusable.get(q,set());conf5+=len(set(r[:5])&cf);conf_before+=sum(d in cf for d in r[:next((i for i,d in enumerate(r[:5]) if d in rel),5)]);m=len(set(r[:5])&rel);den+=len(rel);micro+=m;rec+=m/len(rel) if rel else 0;complete+=bool(rel) and rel<=set(r[:5]);rr+=next((1/i for i,d in enumerate(r,1) if d in rel),0)
+            for j,k in enumerate((1,3,5)):hit[j]+=bool(set(r[:k])&rel)
+        out[mode]=dict(hit1=hit[0]/n,hit3=hit[1]/n,hit5=hit[2]/n,mrr=rr/n,macro_recall5=rec/n,micro_recall5=micro/den if den else 0,complete5=complete,precision5=micro/total5 if total5 else None,returned_coverage=returned/n,confusable5=conf5,confusable_before_first_relevant=conf_before,hit_counts=hit,gold_memberships=den)
+    return out
+
+def self_test():
+    rr_self_test();key=b'x'*32;p,n=make_hmac_token(key,'person','가상민');t,m=make_hmac_token(key,'phone_number','010-1234-5678');mapping={p:('person',n),t:('phone_number',m)}
+    c=Corpus([('A#0','A',0,p+' 업무 '+t,[p,t])],mapping,[('A','g',p)],key,{'A'});assert c.plain['A']=='업무';assert mark(p,mapping,['가상민'])=='검색인물1';assert c.conditions([{'label':'phone_number','token':t}],['가상민'],[])[-1]=='mixed';assert metrics({'x':{'Q':['A']}},{'Q':{'A'}})['x']['hit1']==1
+    print('V7_DB_RETRIEVAL_SELF_TEST_PASS',flush=True)
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--out',type=Path);p.add_argument('--batch',type=int,default=4);p.add_argument('--threads',type=int,default=4);p.add_argument('--model-dir',type=Path);p.add_argument('--apply-embeddings',action='store_true');p.add_argument('--self-test',action='store_true');a=p.parse_args();self_test()
+    if a.self_test:return
+    require(a.out and not a.out.exists(),'OUTPUT_REQUIRED_OR_EXISTS');require(a.batch>0 and a.threads>0,'BAD_ARGS');os.umask(0o077)
+    from dotenv import dotenv_values
+    from . import config
+    from .v7_model_store import read_manifest,verify,provision,DEFAULT_LOCAL
+    from .v7_context_validated import ContextValidatedOnepass
+    import psycopg
+    env=dotenv_values(Path.cwd()/'.env');require(Path.cwd().name=='privacy-rag-e2e' and config.DB_HOST==env.get('DB_HOST')=='127.0.0.1' and config.DB_PORT==5545 and env.get('DB_PORT')=='5545' and config.DB_NAME==env.get('POSTGRES_DB')=='aegisrag_v7_e2e' and config.DATA_VERSION=='v1' and config.EMBED_DIM==1024,'DB_TARGET_GUARD');key=bytes.fromhex(config.HMAC_KEY);require(len(key)==32 and config.HMAC_KEY==env.get('HMAC_KEY'),'KEY_GUARD')
+    def connect():return psycopg.connect(host='127.0.0.1',port=5545,dbname='aegisrag_v7_e2e',user='migration_user',password=env['MIGRATION_PASSWORD'],connect_timeout=5)
+    def guard(cur):
+        cur.execute('SELECT version_num FROM public.alembic_version');require(cur.fetchall()==[('0008',)],'MIGRATION_GUARD');cur.execute("SELECT status FROM auth.data_version WHERE version='v1'");require(cur.fetchall()==[('BUILDING',)],'NOT_BUILDING')
+    def read(cur):
+        cur.execute("SELECT c.chunk_id,c.doc_id,c.chunk_idx,c.masked_text,c.tokens FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id WHERE d.privacy_status='READY' ORDER BY c.doc_id,c.chunk_idx");return cur.fetchall()
+    with connect() as conn,conn.cursor() as cur:
+        guard(cur);rows=read(cur);allowed={r[1] for r in rows};require(len(allowed)==184 and len(rows)==184,'A187_READY_SCOPE');ts=sorted({t for r in rows for t in r[4] if not t.startswith('region_v1_')});cur.execute('SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)',(ts,));mapping={t:(l,n) for t,l,n in cur.fetchall()};require(set(mapping)==set(ts),'MAPPING_SCOPE');cur.execute('SELECT doc_id,candidate_group_id,name_token FROM vault.person_mention WHERE doc_id=ANY(%s) AND candidate_group_id IS NOT NULL',(sorted(allowed),));groups=cur.fetchall()
+    corpus=Corpus(rows,mapping,groups,key,allowed);dids=sorted(corpus.plain);emit('V7_DB_CORPUS_READY',docs=len(dids),tokens=len(mapping),regions=len(corpus.regions),groups=len(corpus.groups),scope='offline_all_READY_not_live_ACL')
+    root=Path.home()/'AegisRAG/step2_privacy_rag/local_eval';qp=root/'holdout_retrieval_queries.jsonl';gp=root/'holdout_retrieval_queries_gold.jsonl';qs=[]
+    for line in qp.read_text(encoding='utf-8-sig').splitlines():
+        if not line.strip():continue
+        r=json.loads(line);v=[r[k] for k in ('query','question','text') if isinstance(r.get(k),str)];require(v and len(set(v))==1,'QUERY_FORMAT');qs.append((r['qid'],v[0]))
+    require(len(qs)==len({q for q,_ in qs})==88,'QUERY_COUNT')
+    os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',TOKENIZERS_PARALLELISM='false',PII_SPANS_CACHE='',PII_SPANS_FALLBACK='0',PII_SPANS_FILTER='0',PII_NUM_THREADS=str(a.threads))
+    manifest=read_manifest(Path.cwd()/'models/v7_model_release.json');require(manifest['revision']=='8ff10e86137c4abb2f402a0fd91264b7c02f6404','V7_REVISION')
+    if a.model_dir:folder=verify(a.model_dir,manifest)
+    else:
+        from huggingface_hub import snapshot_download
+        folder,_=provision(manifest,DEFAULT_LOCAL,fetch=lambda m:snapshot_download(m['repo_id'],revision=m['revision'],allow_patterns=sorted(m['sha256']),local_files_only=True,token=False))
+    detector=ContextValidatedOnepass(folder);prepared={};states=Counter()
+    class Capture:
+        def detect(self,text):self.typed,self.meta=detector.detect(text);return self.typed,self.meta
+    for i,(qid,text) in enumerate(qs,1):
+        cap=Capture();dec=from_detector(text,cap,key=key,lookup=corpus.index.__contains__,region_lookup=corpus.regions.__contains__);states[dec.status]+=1
+        if dec.output is not None and dec.status in ('SEARCH_READY','RECOVERED_LOCAL'):
+            require(dec.external_transfer_approved is False,'QUERY_EGRESS');m=dec.output.safe_token_manifest;names=list(dict.fromkeys(canonicalize('person',text[e['start']:e['end']]) for e in m if e['label']=='person'))
+            proj=project(text,dec.output,cap.meta,key=key,query=True,region_lookup=corpus.regions.__contains__);regions=tuple(sorted(set(dec.region_keys)|set(proj.region_keys)));mask=cap.meta['mask_intervals'];record={'mask_intervals':mask,'entities':cap.typed};qplain=' '.join(''.join(' ' if any(e['start']<=j<e['end'] for e in mask) else ch for j,ch in enumerate(text)).split());prepared[qid]=(qplain,marked_view(text,record,names),m,names,regions)
+        if i==1 or i%10==0 or i==88:emit('V7_QUERY_PROGRESS',done=i,total=88,states=dict(states))
+    del detector,cap;gc.collect();require(prepared,'NO_PREPARED_QUERIES')
+    from kiwipiepy import Kiwi
+    kiwi=Kiwi(num_workers=1);lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids});dense=Dense(a.batch,a.threads);dv=dense.encode([corpus.plain[d] for d in dids],'document');qids=sorted(prepared);qv=dense.encode([prepared[q][0] for q in qids],'query');scores=qv@dv.T;del dense,qv;gc.collect();ce=LocalCE(a.batch,a.threads)
+    modes=('RR0_DB','RR2_DB','RR4_DB','RR2_GROUP_APPEND');ranks={m:{q:[] for q,_ in qs} for m in modes};exp=Counter()
+    for i,q in enumerate(qids):
+        qp_,qm,manifest,names,regs=prepared[q];ds=dict(zip(dids,map(float,scores[i])));kl=lex.score(kiwi_terms(kiwi,qp_));dr=ranked(dids,ds,{});kr=ranked([d for d,v in kl.items() if v>0],kl,{});req,ns,exact,rs,route=corpus.conditions(manifest,names,regs);base,_=condition_ranks(fusion([(dr,2),(kr,1)],20),ns,req,rs,exact);cond=lambda d:(cov(d,req),cov(d,rs),cov(d,ns));marked={d:mark(corpus.text[d],mapping,names) for d in base[:8]};rr=rerank_modes(base,ce,qp_,qm,corpus.plain,marked,cond,route,8,bool(qp_));ranks['RR0_DB'][q]=base;ranks['RR2_DB'][q]=rr['RR2_condition'];ranks['RR4_DB'][q]=rr['RR4_fused']
+        # Candidate expansion only, seeded by explicit identifier+name match
+        # or exact name candidates; not evidence of ownership or disclosure.
+        seeds=set().union(*exact) if exact else set()
+        if req:seeds={d for d in seeds if any(d in s for s in req)}
+        added=set().union(*(corpus.groups[g] for d in seeds for name in names for g in corpus.namegroups[(d,name)]))-set(base) if seeds else set();expanded=base+sorted(added,key=lambda d:(-ds[d],d));exp['extra_candidates']+=len(added);exp['queries_with_expansion']+=bool(added)
+        # Preserve direct conditions. Added candidates compete only in the
+        # same condition tier by dense score; original ranks remain tie-breaker.
+        # Conservative append control: evaluates candidate coverage, not top5 boost.
+        ranks['RR2_GROUP_APPEND'][q]=rr['RR2_condition']+expanded[len(base):]
+        if i==0 or (i+1)%10==0 or i+1==len(qids):emit('V7_RANK_PROGRESS',done=i+1,total=len(qids),ce_pairs=ce.pairs)
+    # Gold enters only after all ranks are fixed.
+    gold={};confusable={}
+    for line in gp.read_text(encoding='utf-8-sig').splitlines():
+        if line.strip():
+            r=json.loads(line);require(r['qid'] not in gold,'DUP_GOLD');gold[r['qid']]=set(r['relevant_doc_ids']);confusable[r['qid']]=set(r.get('confusable_doc_ids',[]))
+    result=dict(development_only=True,scope='all_READY_offline_no_live_ACL',query_status=dict(states),metrics=metrics(ranks,gold,confusable),candidate_expansion=dict(exp),candidate_memberships={m:sum(len(set(ranks[m][q])&rel) for q,rel in gold.items()) for m in modes},bge_revision=BGE_REV,ce_pairs=ce.pairs,db_writes=False,runtime_enabled=False,external_model_calls=False,holdout2_accessed=False,embedding_representation='strict_rendered_tokens_removed',marked_representation='DB_placeholder_projection_not_exact_original_union')
+    if a.apply_embeddings:
+        with connect() as conn,conn.cursor() as cur:
+            cur.execute('SELECT pg_advisory_xact_lock(738219461083)');guard(cur);cur.execute('LOCK TABLE rag.chunks IN SHARE ROW EXCLUSIVE MODE');require(read(cur)==rows,'DB_CHANGED_DURING_EVAL');vec={d:v for d,v in zip(dids,dv)}
+            for cid,did,idx,txt,tokens in rows:
+                v=vec[did];tk=sorted(set(tokens)|corpus.chunk_regions[cid]);cur.execute('UPDATE rag.chunks SET embedding=%s::vector,tokens=%s WHERE chunk_id=%s',('['+','.join(map(str,v.tolist()))+']',tk,cid));require(cur.rowcount==1,'UPDATE_COUNT')
+            cur.execute('SELECT count(*) FROM rag.chunks WHERE vector_dims(embedding)=1024');require(cur.fetchone()[0]==len(rows),'VECTOR_READBACK');cur.execute("UPDATE auth.data_version SET note='V7 BGE-M3 indexed; runtime disabled pending integration' WHERE version='v1' AND status='BUILDING'");require(cur.rowcount==1,'VERSION_UPDATE')
+        result['db_writes']=True
+    with a.out.open('x') as f:json.dump(result,f,indent=2)
+    emit('V7_DB_RETRIEVAL_COMPLETE',metrics=result['metrics'],db_writes=result['db_writes'])
+if __name__=='__main__':
+    try:main()
+    except Exception as e:
+        # No raw text, vault values or DB query parameters in logs.
+        print('V7_DB_RETRIEVAL_FAILED',type(e).__name__,str(e) if type(e) is RuntimeError and re.fullmatch('[A-Z0-9_]+',str(e)) else getattr(e,'sqlstate',None),flush=True);raise SystemExit(1) from None
