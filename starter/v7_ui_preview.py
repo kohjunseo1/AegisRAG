@@ -1,0 +1,252 @@
+"""Loopback-only synthetic V7 integration with the team's existing login and UI.
+
+No production egress or real PII restoration. Explicit fixture assignments are
+not inferred employee metadata. Never activate the BUILDING data version.
+"""
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope
+from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
+    sanitize_packet, units, document_answer, chat_preview, candidate_documents,
+    user_message, hcx_config_check, need, emit)
+
+FIXTURE_FILE=AUDIT/"e2e_runtime/v7_ui_test_accounts.json"
+# Explicit test assignments only; not actual document ownership claims.
+FIXTURES=(
+    ("v7_demo_own","V7-DEMO-A1","V7-DEMO-A","DEMO_OWN","OWN",
+     ("H0079","H0141","H0182","H0047")),
+    ("v7_demo_team","V7-DEMO-A2","V7-DEMO-A","DEMO_TEAM","TEAM",
+     ("H0121","H0100","H0036","H0162","H0111","H0026","H0127","H0065","H0154",
+      "H0021","H0164","H0094","H0049","H0086")),
+    ("v7_demo_other","V7-DEMO-B1","V7-DEMO-B","DEMO_OWN","OWN",("H0023","H0089")),
+    ("v7_demo_none","V7-DEMO-B2","V7-DEMO-B","DEMO_NONE","NONE",()),
+)
+FIXTURE_DOCS={d for *_,docs in FIXTURES for d in docs}
+MODELS=None
+LOCK=threading.Lock()
+
+
+def source_hashes():
+    path=EVAL/"holdout_labeled.jsonl"
+    need(hashlib.sha256(path.read_bytes()).hexdigest()==DOC_SHA,"SYNTHETIC_CORPUS_HASH")
+    source={str(x["id"]):hashlib.sha256(x["text"].encode()).hexdigest() for x in read_jsonl(path)}
+    need(len(source)==187,"SOURCE_COUNT")
+    return source
+
+
+def check_sources(cur,source):
+    cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+    ready=dict(cur.fetchall())
+    need(len(ready)==184 and all(source.get(d)==h for d,h in ready.items())
+         and FIXTURE_DOCS<=set(ready),"SYNTHETIC_DB_DRIFT")
+    return ready
+
+
+def preflight():
+    """Offline only; migration role is not used by web requests."""
+    import psycopg
+    from . import config
+    from .data_version import fingerprint
+    env=target_guard();source=source_hashes()
+    with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
+            user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        cur.execute("SELECT version_num FROM public.alembic_version")
+        need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
+        cur.execute("SELECT status,note,key_fingerprint FROM auth.data_version WHERE version='v1'")
+        need(cur.fetchall()==[("BUILDING","V7 BGE-M3 indexed; runtime disabled pending integration",fingerprint(config.HMAC_KEY))],"VERSION_GUARD")
+        check_sources(cur,source)
+    emit("V7_UI_PREFLIGHT",synthetic_ready=184,fixture_docs=len(FIXTURE_DOCS),db_writes=False)
+
+
+def fixture(apply=False):
+    preflight()
+    from .business_admin import connection, password_hash, write_policy, NO_RESTORE, LOCK_ID, log
+    if not apply:
+        emit("V7_UI_FIXTURE_PLAN",accounts=[dict(login=x[0],scope=x[4],assigned=len(x[5])) for x in FIXTURES],
+             docs=len(FIXTURE_DOCS),db_writes=False)
+        return
+    os.umask(0o077)
+    need(not FIXTURE_FILE.exists(),"FIXTURE_ALREADY_EXISTS")
+    FIXTURE_FILE.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    accounts={x[0]:secrets.token_urlsafe(24) for x in FIXTURES}
+    created=False;committed=False
+    try:
+        with connection() as c:
+            c.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
+            admin=c.execute("SELECT user_id FROM auth.user_info WHERE role_code='ADMIN' AND status='ACTIVE' ORDER BY user_id LIMIT 1").fetchone()
+            need(admin is not None,"FIXTURE_ADMIN_REQUIRED");actor=admin["user_id"]
+            rows=c.execute("SELECT document_id,metadata_status,privacy_status,owner_employee_id,team_id FROM rag.document_info WHERE document_id=ANY(%s) FOR UPDATE",(sorted(FIXTURE_DOCS),)).fetchall()
+            need(len(rows)==len(FIXTURE_DOCS) and all(r["metadata_status"]=="PENDING" and r["privacy_status"]=="READY" and r["owner_employee_id"] is None and r["team_id"] is None for r in rows),"FIXTURE_METADATA_ALREADY_ASSIGNED")
+            need(not c.execute("SELECT 1 FROM auth.user_info WHERE login_id=ANY(%s)",(list(accounts),)).fetchone(),"FIXTURE_USER_EXISTS")
+            for team in sorted({x[2] for x in FIXTURES}):
+                c.execute("INSERT INTO auth.team_info(team_id,team_name) VALUES (%s,%s)",(team,"합성 테스트 "+team))
+            for login,employee,team,position,scope,docs in FIXTURES:
+                c.execute("INSERT INTO auth.employee_info(employee_id,team_id,position_code,verification_status) VALUES (%s,%s,%s,'CONFIRMED')",(employee,team,position))
+                write_policy(c,team,position,scope,False,dict(NO_RESTORE),False)
+                uid=c.execute("""INSERT INTO auth.user_info(login_id,password_hash,employee_id,role_code,must_change_password,created_by,updated_by)
+                    VALUES (%s,%s,%s,'STAFF',false,%s,%s) RETURNING user_id""",(login,password_hash(accounts[login]),employee,actor,actor)).fetchone()["user_id"]
+                if docs:
+                    cur=c.execute("UPDATE rag.document_info SET owner_employee_id=%s,team_id=%s,metadata_status='CONFIRMED' WHERE document_id=ANY(%s) AND metadata_status='PENDING' AND privacy_status='READY'",(employee,team,list(docs)))
+                    need(cur.rowcount==len(docs),"FIXTURE_UPDATE_COUNT")
+                log(c,actor,"V7_SYNTHETIC_FIXTURE","격리 합성 UI 테스트 전용 배정",after=dict(login_id=login,scope=scope,document_ids=list(docs),restore="NONE"),target=uid)
+            fd=os.open(FIXTURE_FILE,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            created=True
+            with os.fdopen(fd,"w") as f:
+                json.dump(dict(synthetic_only=True,accounts=accounts),f,ensure_ascii=False,indent=2)
+        committed=True
+    finally:
+        if created and not committed:FIXTURE_FILE.unlink(missing_ok=True)
+    emit("V7_UI_FIXTURE_COMPLETE",accounts=len(accounts),documents=len(FIXTURE_DOCS),restore_enabled=False,
+         private_credentials_file=str(FIXTURE_FILE),db_writes=True,external_calls=False)
+
+
+def preload():
+    """Actual runtime roles only. Models remain resident in one local worker."""
+    global MODELS
+    target_guard();source=source_hashes()
+    from .db import rag_conn
+    from .v7_local_runtime import Dense,LocalCE,load,BGE_REV,RR_REV
+    from kiwipiepy import Kiwi
+    with rag_conn() as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION READ ONLY");check_sources(cur,source)
+    qset=set()
+    # The user has confirmed this local A187 evaluation query set is synthetic.
+    # Arbitrary UI text is processed locally only, never sent to HCX in this mode.
+    for row in read_jsonl(EVAL/"holdout_retrieval_queries.jsonl"):
+        vals=[row[k] for k in ("query","question","text") if isinstance(row.get(k),str)]
+        need(vals and len(set(vals))==1,"QUERY_FORMAT");qset.add(vals[0].strip())
+    need(bool(qset),"QUERY_SCOPE")
+    lr=load(AUDIT/"e2e_runtime/relevance_lr_v1.json")
+    need(lr.get("bge_revision")==BGE_REV and lr.get("ce_revision")==RR_REV and
+         lr.get("ce_scope")=="full_existing_candidate_pool" and
+         lr.get("training_scope")=="A187_development_all_queries","LR_ARTIFACT_DRIFT")
+    threads=int(os.getenv("AEGIS_V7_THREADS","4"));need(1<=threads<=8,"THREADS")
+    started=time.perf_counter()
+    detector=load_detector(SimpleNamespace(threads=threads,model_dir=None))
+    MODELS=dict(detector=detector,dense=Dense(4,threads),ce=LocalCE(4,threads),
+                kiwi=Kiwi(num_workers=1),lr=lr,source=source,queries=qset)
+    emit("V7_UI_MODELS_READY",seconds=round(time.perf_counter()-started,3),
+         query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False)
+
+
+def empty(status):
+    return dict(answer=user_message(status),recheck={"action":"none"},masked_query="",
+        query_tokens=[],docs=[],restored={},v7_status=status,synthetic_preview=True,
+        answer_authorized=False,restore_authorized=False)
+
+
+def fresh_scope(request,user,allowed,source):
+    from .business_admin import chat_access
+    from .db import rag_conn
+    now,ids=chat_access(request)
+    if now["user_id"]!=user["user_id"] or eligible_scope(now)!=eligible_scope(user):return False
+    with rag_conn() as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if not allowed<=ready_scope(cur,now,set(ids)):return False
+        cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE document_id=ANY(%s)",(sorted(allowed),))
+        got=dict(cur.fetchall())
+        return set(got)==allowed and all(source.get(d)==h for d,h in got.items())
+
+
+def response_for(packet,us,claims,status,decisions,timing):
+    preview=chat_preview(status,claims,us,document_wise=True)
+    candidates=candidate_documents(us,claims,decisions)
+    # Legacy UI's docs field is a candidate inventory, NOT a citation list.
+    # Do not send raw source, token mapping, or unverified excerpts to browser.
+    docs=[]
+    for d in candidates:
+        label=("답변 근거 문서" if d["summary_status"]=="CITED" else
+               "검색 후보 — 답변 근거로 검증되지 않음")
+        docs.append(dict(doc_id=d["doc_id"],score=None,tokens=[],masked_text=label))
+    message=preview["message"]
+    if candidates:
+        if not claims:message="조회 범위에서 검색 후보를 찾았지만 검증된 요약을 제공하지 못했습니다."
+        message+="\n\n검색 후보 "+str(len(candidates))+"건 중 답변 근거로 사용한 문서는 "+str(len({c["doc_id"] for c in claims}))+"건입니다."
+        if len(candidates)>len({c["doc_id"] for c in claims}):
+            message+=" 나머지 검색 후보는 답변 근거와 구분하여 표시합니다."
+        message+=" 확인하고 싶은 업무나 날짜를 더 구체적으로 말씀해 주세요."
+    return dict(answer=message,recheck={"action":"none"},masked_query=packet["question"],
+        query_tokens=[],docs=docs,restored={},v7_status=status,synthetic_preview=True,
+        search_candidates=candidates,answer_citations=preview["sources"],timing=timing,
+        answer_authorized=False,restore_authorized=False)
+
+
+def chat(request,text):
+    from fastapi import HTTPException
+    from .business_admin import chat_access
+    from .v7_answer_replay import scan
+    target_guard()
+    if request.client is None or request.client.host not in ("127.0.0.1","::1"):
+        raise HTTPException(403,"로컬 합성 테스트 전용입니다.")
+    user,ids=chat_access(request)
+    if user.get("login_id") not in {x[0] for x in FIXTURES}:
+        raise HTTPException(403,"합성 테스트 계정으로 로그인해 주세요.")
+    if not eligible_scope(user) or not ids:return empty("NO_RETRIEVAL")
+    text=text.strip()
+    if not text or len(text)>2000:return empty("QUERY_NOT_READY")
+    need(MODELS is not None,"UI_MODELS_NOT_READY")
+    started=time.perf_counter()
+    with LOCK:
+        m=MODELS
+        scope=load_scope(user,set(ids))
+        if scope is None:return empty("NO_RETRIEVAL")
+        need(scope.allowed<=FIXTURE_DOCS,"FIXTURE_SCOPE")
+        if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
+        before=m["ce"].pairs
+        qstatus,packet=rank_scope(text,scope,**{k:m[k] for k in ("detector","dense","ce","kiwi","lr")})
+        rank_elapsed=time.perf_counter()-started
+        if packet is None:return empty("QUERY_NOT_READY")
+        if packet["status"]!="LOCAL_CONTEXT_READY":return empty(packet["status"])
+        packet,reports=sanitize_packet(packet,m["detector"],document_wise=True)
+        if packet is None:return empty("INPUT_RESCAN_REVIEW")
+        us=units(packet);claims=[];decisions={};attempts=0;trace=[]
+        if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
+        def attempt():
+            nonlocal attempts
+            attempts+=1
+        if text in m["queries"] and hcx_config_check()["ready"]:
+            status,claims,reject,diag,reviews,limited=document_answer(packet["question"],us,m["detector"],attempt,trace,compact=True)
+            decisions=diag.get("document_decisions",{})
+        else:status="LOCAL_VALIDATED_NO_EGRESS"
+        if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
+        timing=dict(retrieval_seconds=round(rank_elapsed,3),total_seconds=round(time.perf_counter()-started,3),
+                    ce_pairs=m["ce"].pairs-before,http_attempts=attempts)
+        response=response_for(packet,us,claims,status,decisions,timing)
+        # The actual displayed answer is checked again. On failure, preserve
+        # only scoped candidate IDs, never the unverified answer.
+        if claims and not scan(response["answer"],m["detector"]):
+            response=response_for(packet,us,[],"OUTPUT_RESCAN_REVIEW",decisions,timing)
+        emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
+             citations=len(response["answer_citations"]),**timing,restore_authorized=False)
+        return response
+
+
+def self_test():
+    us=[dict(id="S1",doc_id="H1",quote="업무 접수",target_aliases=[]),
+        dict(id="S2",doc_id="H2",quote="업무 결과",target_aliases=[])]
+    packet={"question":"업무 조회"}
+    c=dict(doc_id="H1",answer="업무가 접수되었습니다.",evidence_ids=["S1"],identity_context_ids=[])
+    r=response_for(packet,us,[c],"GUARDED_SYNTHETIC_ANSWER",{"H1":"RELEVANT","H2":"IRRELEVANT"},{})
+    assert len(r["docs"])==2 and len(r["answer_citations"])==1
+    assert r["restored"]=={} and not r["restore_authorized"]
+    assert "업무 결과" not in str(r["docs"])
+    assert empty("ACCESS_DENIED")["answer"]==empty("NO_RETRIEVAL")["answer"]
+    assert len(FIXTURE_DOCS)==sum(len(x[5]) for x in FIXTURES)
+    print("V7_UI_PREVIEW_SELF_TEST_PASS",flush=True)
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--self-test",action="store_true")
+    p.add_argument("--apply-fixture",action="store_true")
+    a=p.parse_args();self_test()
+    if not a.self_test:fixture(a.apply_fixture)
