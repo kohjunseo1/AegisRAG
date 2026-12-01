@@ -91,7 +91,7 @@ function answerHtml(res){
   const docs = res.docs || [], qt = new Set(res.query_tokens || []);
   const list = docs.map((d, i) => {
     const hit = (d.tokens || []).some(t => qt.has(t));
-    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b> · score ${Number(d.score).toFixed(3)} ${hit ? '<span class="key">토큰 일치</span>' : ""}<pre>${chips(d.masked_text)}</pre></div>`;
+    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · score " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">토큰 일치</span>' : ""}<pre>${chips(d.masked_text)}</pre></div>`;
   }).join("");
   const body = res.answer ? chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>") : '<span class="muted">(LLM_API_KEY 없음 — 검색 결과만 표시)</span>';
   return `${body}${Object.keys(shown).length ? '<div class="muted">초록색 값은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 것입니다.</div>' : ""}<details><summary>처리 과정 보기 (문서 ${docs.length}건)</summary>
