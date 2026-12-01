@@ -382,6 +382,7 @@ def chat(request,text,conversation_id=None):
             focused_units,omitted=project_rows(us)
             emit("V7_UI_EVIDENCE_PROJECTION",original_units=len(us),focused_units=len(focused_units),excluded_other_person_rows=omitted)
             if os.getenv("AEGIS_V7_EVIDENCE_FIRST","0")=="1":
+                import re
                 from .v7_evidence_first import validate,render
                 from .v7_answer_replay import call_hcx,parse_object
                 try:
