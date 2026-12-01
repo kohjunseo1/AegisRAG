@@ -386,9 +386,21 @@ def chat(request,text,conversation_id=None):
                 from .v7_evidence_first import validate,render
                 from .v7_answer_replay import call_hcx,parse_object
                 try:
-                    first=validate(parse_object(call_hcx(packet["question"],focused_units,attempt,interactive=True,extractive=True),max_chars=40000),focused_units)
+                    invalid={}
+                    first=validate(parse_object(call_hcx(packet["question"],focused_units,attempt,interactive=True,extractive=True),max_chars=40000),focused_units,invalid)
                     selection_audit["first"]=first
-                    final=validate(parse_object(call_hcx(packet["question"],focused_units,attempt,interactive=True,extractive=True,prior_selection=first),max_chars=40000),focused_units)
+                    selection_audit["invalid_first"]=invalid
+                    final=first
+                    if invalid:
+                        retry_units=[u for u in focused_units if u["doc_id"] in invalid]
+                        retry_invalid={}
+                        try:
+                            repaired=validate(parse_object(call_hcx(packet["question"],retry_units,attempt,interactive=True,extractive=True),max_chars=40000),retry_units,retry_invalid)
+                            replacements={row["doc_id"]:row for row in repaired if row["doc_id"] not in retry_invalid}
+                            final=[replacements.get(row["doc_id"],row) for row in first]
+                            selection_audit["invalid_retry"]=retry_invalid
+                        except Exception:
+                            reject["EXTRACT_RETRY_FAILED"]=1
                     selection_audit["final"]=final
                     decisions={row["doc_id"]:row["decision"] for row in final}
                     local=render(final,focused_units)
