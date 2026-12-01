@@ -117,11 +117,17 @@ def chat(req: Ask, request: Request):            # 일반 def → FastAPI가 스
         except HTTPException:
             raise
         except Exception as exc:
-            # No raw query, PII, provider body or credentials in server logs.
-            import re
-            code=str(exc) if type(exc) is RuntimeError and re.fullmatch("[A-Z0-9_]+",str(exc)) else type(exc).__name__
-            print("V7_UI_CHAT_FAILED",code,flush=True)
-            return {"error":"V7 합성 테스트 처리에 실패했습니다. 서버의 오류 코드를 확인해 주세요."}
+            # Keep diagnostic locations, never exception messages, source text,
+            # local variables, request contents, credentials, or provider bodies.
+            import json, re, traceback, uuid
+            code=str(exc) if type(exc) is RuntimeError and re.fullmatch("[A-Z0-9_]{1,80}",str(exc)) else type(exc).__name__
+            error_id=uuid.uuid4().hex[:12]
+            frames=[{"file":os.path.basename(fr.filename),"function":fr.name,"line":fr.lineno}
+                    for fr in traceback.extract_tb(exc.__traceback__)[-10:]]
+            state=getattr(exc,"sqlstate",None)
+            state=state if isinstance(state,str) and re.fullmatch("[0-9A-Z]{5}",state) else None
+            print("V7_UI_CHAT_FAILED",json.dumps({"error_id":error_id,"code":code,"sqlstate":state,"frames":frames},ensure_ascii=False),flush=True)
+            return {"error":f"요청을 처리하지 못했습니다. 오류 코드: {code} ({error_id})"}
     user, allowed = chat_access(request)
     if not allowed:
         raise HTTPException(403, '검색 가능한 확정 문서가 없습니다. 직원·팀·문서 권한을 확인하세요.')
