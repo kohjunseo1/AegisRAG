@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
-from .v7_record_lookup import local_record_lookup
+from .v7_record_lookup import local_record_lookup, mention_inventory
 from .v7_typed_records import complaint_records
 from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
@@ -237,7 +237,7 @@ def response_for(packet,us,claims,status,decisions,timing,*,local=None):
     return dict(answer=message,recheck={"action":"none"},masked_query=packet["question"],
         query_tokens=[],docs=docs,restored={},v7_status=status,synthetic_preview=True,
         search_candidates=candidates,answer_citations=preview["sources"],timing=timing,
-        answer_mode=("LOCAL_TYPED_RECORD" if local["sources"][0].get("source_type")=="LOCAL_TYPED_RECORD" else "LOCAL_RECORD_LOOKUP") if local is not None else "HCX_OR_CANDIDATES",
+        answer_mode=local["sources"][0].get("source_type","LOCAL_RECORD_LOOKUP") if local is not None else "HCX_OR_CANDIDATES",
         answer_authorized=False,restore_authorized=False)
 
 
@@ -347,8 +347,10 @@ def chat(request,text,conversation_id=None):
              context_documents=len(packet.get("documents",[])) if packet else 0,
              ce_pairs=m["ce"].pairs-before,retrieval_seconds=round(rank_elapsed,3),
              synthetic_query_allowlisted=text in m["queries"])
-        if packet is None:return empty("QUERY_NOT_READY")
-        if packet["status"]!="LOCAL_CONTEXT_READY":return empty(packet["status"])
+        if packet is None or packet["status"]!="LOCAL_CONTEXT_READY":
+            result=empty(packet["status"] if packet else "QUERY_NOT_READY")
+            result["conversation_mode"]=conversation_mode
+            return result
         sanitize_start=time.perf_counter()
         if focus is not None:
             packet=dict(packet,question=focused_question(packet["question"],focus))
@@ -361,7 +363,13 @@ def chat(request,text,conversation_id=None):
             nonlocal attempts
             attempts+=1
         answer_start=time.perf_counter()
-        local=(local_record_lookup(packet["question"],us) or complaint_records(packet["question"],us,documents=packet["documents"])) if focus is None else None
+        local=None
+        if focus is None:
+            local=mention_inventory(packet["question"],us) or local_record_lookup(packet["question"],us)
+            # Historical domain-specific adapter is opt-in only; evaluate
+            # the general answer path with the default configuration.
+            if local is None and os.getenv("AEGIS_V7_TYPED_RECORDS","0")=="1":
+                local=complaint_records(packet["question"],us,documents=packet["documents"])
         if local is not None and contains_config_secret(local["message"]):
             return empty("OUTPUT_RESCAN_REVIEW")
         if local is not None:
