@@ -83,6 +83,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--all",action="store_true",help="Evaluate all 88 historical queries")
+    p.add_argument("--cases",nargs="+",help="Evaluate selected query IDs")
     a=p.parse_args();self_test()
     if a.self_test:return
     import requests
@@ -99,7 +100,8 @@ def main():
         vals=[row[k] for k in ("query","question","text") if isinstance(row.get(k),str)]
         ui.need(vals and len(set(vals))==1,"QUERY_FORMAT");queries[row["qid"]]=vals[0]
     gold={r["qid"]:set(r["relevant_doc_ids"]) for r in ui.read_jsonl(ui.EVAL/"holdout_retrieval_queries_gold.jsonl")}
-    qids=sorted(queries) if a.all else QIDS
+    ui.need(not (a.all and a.cases),"CHOOSE_ONE_SCOPE")
+    qids=tuple(dict.fromkeys(a.cases)) if a.cases else sorted(queries) if a.all else QIDS
     ui.need(set(qids)<=set(queries) and set(qids)<=set(gold),"EVAL_SCOPE")
     if a.all:ui.need(len(qids)==88 and set(qids)==set(gold),"FULL88_SCOPE")
     base="http://127.0.0.1:8000";rows=[]
@@ -118,6 +120,7 @@ def main():
                 rr.raise_for_status();data=rr.json()
                 result=evaluate(data,gold[qid],"NEW_TOPIC",patterns)
                 result["answer_mode"]=data.get("answer_mode")
+                result["answer_diagnostics"]=data.get("answer_diagnostics",{})
                 result["answer_citations"]=data.get("answer_citations",[])
                 result["masked_documents"]=[{"doc_id":d["doc_id"],"masked_text":d.get("masked_text","")} for d in data.get("docs",[])]
                 if data.get("error"):result["error"]=data["error"][:180]
@@ -139,7 +142,7 @@ def main():
     summary["answer_mode_counts"]=dict(Counter(r.get("answer_mode") or "NONE" for r in rows))
     summary["pending_gold_queries"]=sum(bool(r["pending_expected_ids"]) for r in rows)
     summary["fact_probe_scope"]="partial; regex probes cover only selected questions, not semantic accuracy"
-    report=dict(schema="v7_quality_regression_v2",scope="historical_development_full88" if a.all else "historical_development_Q004_Q023",independent_test=False,
+    report=dict(schema="v7_quality_regression_v2",scope="selected_development_queries" if a.cases else "historical_development_full88" if a.all else "historical_development_Q004_Q023",independent_test=False,
                 db_writes=False,summary=summary,rows=rows)
     path=ui.AUDIT/"e2e_runtime"/("quality_regression_"+str(time.time_ns())+".json")
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
