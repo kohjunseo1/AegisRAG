@@ -361,7 +361,7 @@ def chat(request,text,conversation_id=None):
             nonlocal attempts
             attempts+=1
         answer_start=time.perf_counter()
-        local=(local_record_lookup(packet["question"],us) or complaint_records(packet["question"],us)) if focus is None else None
+        local=(local_record_lookup(packet["question"],us) or complaint_records(packet["question"],us,documents=packet["documents"])) if focus is None else None
         if local is not None and contains_config_secret(local["message"]):
             return empty("OUTPUT_RESCAN_REVIEW")
         if local is not None:
