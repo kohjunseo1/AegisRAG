@@ -32,7 +32,7 @@ PROBES={
     "Q017": [r"콜센터",r"현장\s*점검",r"녹취",r"삭제\s*(?:를\s*)?요청"],
     "Q019": [r"카드\s*해지",r"포인트\s*환급",r"위임"],
 }
-ANSWER_STATES={"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER","LOCAL_RECORD_LOOKUP","GROUNDED_EXTRACTIVE_ANSWER"}
+ANSWER_STATES={"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER","LOCAL_RECORD_LOOKUP","GROUNDED_EXTRACTIVE_ANSWER","GROUNDED_HYBRID_ANSWER"}
 
 def metrics(rows,field):
     tp=fp=fn=complete=0
@@ -48,6 +48,8 @@ def metrics(rows,field):
 def summarize(rows):
     citations=metrics(rows,"citation_ids");retrieval=metrics(rows,"candidate_ids")
     facts=[ok for row in rows for ok in row.get("fact_checks",[])]
+    natural_facts=[ok for row in rows for ok in row.get("natural_fact_checks",[])]
+    natural_rows=[dict(row,summary_ids=sorted({c["doc_id"] for c in row.get("answer_citations",[]) if c.get("source_type")=="HCX_VERIFIED_SUMMARY"} or (set(row.get("citation_ids",[])) if row.get("status") in {"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER"} else set()))) for row in rows]
     times=sorted(row["elapsed_seconds"] for row in rows)
     answer_count=sum(row.get("status") in ANSWER_STATES and bool(row.get("citation_ids")) for row in rows)
     checks=dict(no_http_errors=all(not row.get("error") for row in rows),
@@ -61,6 +63,9 @@ def summarize(rows):
                 fact_probe_rate=bool(facts) and sum(facts)/len(facts)>=.90)
     return dict(retrieval=retrieval,citations=citations,answered=answer_count,
                 natural_answered=sum(row.get("status") in {"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER"} and bool(row.get("citation_ids")) for row in rows),
+                hybrid_answered=sum(row.get("status")=="GROUNDED_HYBRID_ANSWER" and bool(row.get("citation_ids")) for row in rows),
+                natural_citations=metrics(natural_rows,"summary_ids"),
+                natural_fact_probes=dict(passed=sum(natural_facts),total=len(natural_facts),rate=sum(natural_facts)/len(natural_facts) if natural_facts else None),
                 extractive_answered=sum(row.get("status")=="GROUNDED_EXTRACTIVE_ANSWER" and bool(row.get("citation_ids")) for row in rows),
                 local_lookup_answered=sum(row.get("status")=="LOCAL_RECORD_LOOKUP" and bool(row.get("citation_ids")) for row in rows),
                 fact_probes=dict(passed=sum(facts),total=len(facts),rate=sum(facts)/len(facts) if facts else None,
@@ -124,6 +129,9 @@ def main():
                 result=evaluate(data,gold[qid],"NEW_TOPIC",patterns)
                 result["answer_mode"]=data.get("answer_mode")
                 result["answer_diagnostics"]=data.get("answer_diagnostics",{})
+                result["retrieval_diagnostics"]=data.get("retrieval_diagnostics",{})
+                result["natural_summary_text"]=data.get("natural_summary_text","")
+                result["natural_fact_checks"]=[bool(re.search(pattern,result["natural_summary_text"],re.I)) for pattern in patterns]
                 result["answer_citations"]=data.get("answer_citations",[])
                 result["masked_documents"]=[{"doc_id":d["doc_id"],"masked_text":d.get("masked_text","")} for d in data.get("docs",[])]
                 if data.get("error"):result["error"]=data["error"][:180]
