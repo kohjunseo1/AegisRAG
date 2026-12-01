@@ -1,6 +1,5 @@
 """Evidence-first alternative for sanitized packets, no generated prose.
-Model selects document-local source IDs. A second pass audits relevance and
-coverage against the original packet. The server renders source excerpts.
+Model selects document-local source IDs. Invalid rows may be retried separately. The server renders source excerpts.
 This is a distinct answer mode, not a verified abstractive summary.
 """
 import json
@@ -67,16 +66,16 @@ def validate(obj, units, diagnostics=None):
     result=[]
     for doc, available in groups.items():
         local={str(i):k for i,k in enumerate(available,1)}
-        rows=incoming[doc]; decision='UNCERTAIN'; ids=[]
+        rows=incoming[doc]; decision='UNCERTAIN'; ids=[]; valid=False
         if len(rows)==1:
             row=rows[0]; d=row.get('decision'); sel=row.get('evidence_ids')
             if (set(row)=={'doc_id','decision','evidence_ids'} and d in ('RELEVANT','IRRELEVANT','UNCERTAIN')
                 and isinstance(sel,list) and all(isinstance(i,str) and i in local for i in sel)):
                 # Repeated identical ID is redundant, not a different claim.
                 sel=list(dict.fromkeys(local[i] for i in sel))
-                if d=='RELEVANT' and 1<=len(sel)<=12:decision=d;ids=sel
-                elif d!='RELEVANT' and not sel:decision=d
-        if diagnostics is not None and (len(rows)!=1 or (decision=='UNCERTAIN' and rows[0].get('decision')!='UNCERTAIN')):
+                if d=='RELEVANT' and 1<=len(sel)<=12:decision=d;ids=sel;valid=True
+                elif d!='RELEVANT' and not sel:decision=d;valid=True
+        if diagnostics is not None and not valid:
             diagnostics[doc]='MISSING_DUPLICATE_OR_INVALID_SELECTION'
         result.append(dict(doc_id=doc,decision=decision,evidence_ids=ids))
     return result
