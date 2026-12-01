@@ -471,7 +471,7 @@ def synthesis_guard(response,us,detector,diagnostics=None,*,contextual=False,doc
         evidence_ok=all(scan(u["quote"],detector) for u in picked)
         if not answer_ok or not evidence_ok:
             rejected["OUTPUT_RESCAN_REVIEW"]+=1
-            rejected["OUTPUT_RESCAN_ANSWER" if not answer_ok else "OUTPUT_RESCAN_EVIDENCE"]+=1
+            if compact:rejected["OUTPUT_RESCAN_ANSWER" if not answer_ok else "OUTPUT_RESCAN_EVIDENCE"]+=1
             if diagnostics is not None:
                 _,_,ar=inspect_scan(answer,detector)
                 qr={u["id"]:inspect_scan(u["quote"],detector)[2] for u in picked}
