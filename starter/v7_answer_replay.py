@@ -260,7 +260,7 @@ def units(packet, *, whole_lines=False):
             part=part.strip()
             if not part:continue
             out.append(dict(id="S"+str(len(out)+1),doc_id=d["doc_id"],quote=part,
-                 target_aliases=d["target_aliases"],matched_value_aliases=d.get("matched_value_aliases",[])))
+                 target_aliases=d["target_aliases"],matched_value_aliases=d.get("matched_value_aliases",[]),matched_region_aliases=d.get("matched_region_aliases",[])))
     need(0<len(out)<=500,"EVIDENCE_UNIT_COUNT")
     return out
 
@@ -498,6 +498,7 @@ VERIFY_SYSTEM=(
     "같은 문서에 있다는 이유로 타인의 업무나 개인정보를 연결하지 마세요. "
     "검색 대상이 없으면 대상 일치 조건은 적용하지 않습니다. 날짜, 금액, 주체, 부정, 상태, 완료 여부를 확인하세요. "
     "문서별 matched_value_aliases는 로컬에서 확인된 질의 값 일치 관계입니다. 원래 값이 가명처리되어 보이지 않는다는 이유만으로 해당 문서를 무관하다고 판단하지 마세요. 단, 일치만으로 소유자나 다른 업무 사실을 추정하지 마세요. "
+    "matched_region_aliases는 로컬에서 확인한 지역 범위 일치입니다. 원래 주소가 보이지 않는다는 이유만으로 무관하다고 판단하지 마세요. 소유자와 추가 조건은 문서 근거로 확인하세요. "
     "번호 요청/제공은 본인 확인 성공을 뜻하지 않고 접수/예정은 완료가 아닙니다. "
     "근거가 없거나 과장되면 UNSUPPORTED, 대상 연결 불명확이면 AMBIGUOUS_TARGET, "
     "질문과 무관하면 IRRELEVANT, 불필요한 개인정보 값 별칭을 나열하면 EXCESS_PII입니다. "
@@ -627,6 +628,7 @@ COMPACT_SYSTEM=(
     "matched_value_aliases는 로컬 검색에서 질의의 값과 실제로 일치한 문서 내 별칭입니다. 질문에 원래 값이 보이지 않아도 이 일치 관계를 사용하세요. 단순 값 조회에는 일치하는 기록의 존재와 문맥을 답하고, 값 자체나 별칭을 답변에 재출력하지 마세요. 이 일치는 값의 소유자나 현재 상태까지 확정하지 않습니다. 추가 업무 조건은 문서 근거로 확인하세요. "
     "관련 문서는 질문이 직접 요구한 결과 또는 상태를 첫 번째 독립 claim으로 답하세요. 승인 여부를 묻는 경우 금액이나 날짜만 답하지 말고 문서에 명시된 승인·거절·보류 등 결과를 먼저 답하세요. 원문에 결론이 없으면 추측하지 마세요. 이후 필요한 업무 내용, 변경 전후 값, 적용일을 근거에 맞게 최대 3개의 추가 claim으로 작성하세요. "
     "문서 제목이나 존재 여부만 반복하지 말고 업무 사실, 처리 상태, 필요한 날짜와 금액을 안내하세요. "
+    "matched_region_aliases는 로컬에서 질의 지역 범위와 일치한 주소 별칭입니다. 주소 원문을 추정하거나 다른 인물의 거주 사실을 추정하지 마세요. 지역 일치만 묻는 질의에서는 확인된 해당 별칭의 문맥을 근거로 사용하세요. "
     "검색 대상의 역할(직원/고객/작성자 등)을 유지하고 다른 인물의 업무를 혼동하지 마세요. "
     "서로 다른 표 행이나 문서의 사실을 섞지 마세요. "
     "대상 인물이 기재된 표 행과 연결된 설명에서 질문에 해당하는 실제 사실을 답하세요. 질문에 명시된 업무·사건·문서 범위를 우선하며 같은 인물이 언급되었다는 이유만으로 다른 사건을 포함하지 마세요. 문서 제목과 대상 이름을 반복하는 claim은 업무 내용에 대한 답변을 대신할 수 없습니다. 문서의 본문과 구조에서 직접 확인되는 핵심 행위, 목적, 이유, 결과, 후속 조치를 우선하고, 단순한 문서 존재 안내로 claim 한도를 소모하지 마세요. 원문의 언어와 관계없이 사용자 질문의 언어로 답하세요. "
@@ -645,8 +647,9 @@ def compact_payload(payload):
     groups={}
     for u in payload["evidence"]:
         matches=u.get("matched_value_aliases",[])
-        d=groups.setdefault(u["doc_id"],dict(doc_id=u["doc_id"],target_aliases=u["target_aliases"],matched_value_aliases=matches,evidence=[]))
-        need(d["target_aliases"]==u["target_aliases"] and d["matched_value_aliases"]==matches,"COMPACT_TARGET_DRIFT")
+        regions=u.get("matched_region_aliases",[])
+        d=groups.setdefault(u["doc_id"],dict(doc_id=u["doc_id"],target_aliases=u["target_aliases"],matched_value_aliases=matches,matched_region_aliases=regions,evidence=[]))
+        need(d["target_aliases"]==u["target_aliases"] and d["matched_value_aliases"]==matches and d["matched_region_aliases"]==regions,"COMPACT_TARGET_DRIFT")
         d["evidence"].append(dict(id=u["id"],quote=u["quote"]))
     return dict(question=payload["question"],documents=list(groups.values()))
 
