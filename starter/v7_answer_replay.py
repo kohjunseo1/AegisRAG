@@ -308,7 +308,22 @@ INLINE_CITATION=re.compile(r"\[(?:H\d+|S\d+)\]")
 ALIAS_LIKE=re.compile(r"\[\s*D\d+\s*[_:\-]\s*[PV]\s*\d+\s*\]",re.I)
 
 
-def synthesis_request(payload,repair=False):
+ANCHOR_INSTRUCTIONS=(
+    "인용 규칙을 반드시 지키세요. 검색인물1에 대한 각 답변 항목은 "
+    "해당 문서의 target_aliases 중 하나 이상이 실제로 등장하는 근거 문장과 "
+    "질문에 대한 업무 사실을 실제로 뒷받침하는 근거 문장을 함께 evidence_ids에 넣으세요. "
+    "두 근거가 서로 다른 문장이면 양쪽 ID가 모두 필요합니다. "
+    "제목이나 고객명만 인용하지 말고 실제 업무 사실의 근거도 포함하세요. "
+    "단지 같은 문서에 등장한다는 이유만으로 타인의 업무를 검색인물1에 귀속하지 마세요. "
+    "대상과 사실의 연결이 확인되지 않으면 그 항목은 작성하지 마세요. "
+    "answer에 사용한 모든 인물/값 별칭은 인용한 문장 안에 실제로 존재해야 합니다. "
+    "answer 안에 문서 ID 또는 문장 ID를 직접 적지 말고 evidence_ids에만 넣으세요. "
+    "승인/거절/진행 중, 금액, 적용일 등 원문의 상태와 숫자를 바꾸지 마세요. "
+    "질문과 무관한 개인정보 항목은 나열하지 마세요."
+)
+
+
+def synthesis_request(payload,repair=False,anchor_prompt=False):
     ids=[u["id"] for u in payload["evidence"]]
     need(bool(ids) and len(set(ids))==len(ids),"EVIDENCE_UNIT_COUNT")
     req=structured_request(payload)
@@ -320,13 +335,13 @@ def synthesis_request(payload,repair=False):
                 "evidence_ids":{"type":"array","items":{"type":"string","enum":ids}}},
             "required":["answer","evidence_ids"],"additionalProperties":False}}},
         "required":["claims"],"additionalProperties":False}
-    req["messages"][0]["content"]=SYNTHESIS_SYSTEM
+    req["messages"][0]["content"]=SYNTHESIS_SYSTEM+(" "+ANCHOR_INSTRUCTIONS if anchor_prompt else "")
     if repair:
         req["messages"][0]["content"]+=" 이전 출력의 구조 또는 근거 ID가 검증에 실패했습니다. 이번에는 실제 입력 ID와 문서별 근거를 다시 확인하세요."
     return req
 
 
-def synthesis_guard(response,us,detector):
+def synthesis_guard(response,us,detector,diagnostics=None):
     """Local structural, citation, alias, numeric and privacy validation.
     Does not establish semantic entailment or grant permission to disclose.
     """
@@ -335,6 +350,20 @@ def synthesis_guard(response,us,detector):
     idx={u["id"]:u for u in us}
     need(len(idx)==len(us),"EVIDENCE_UNIT_COUNT")
     claims=[];seen=set();rejected=Counter()
+    if diagnostics is not None:
+        diagnostics["raw_claim_count"]=len(x["claims"])
+        diagnostics["items"]=[]
+    def record(c,reason,details=None):
+        if diagnostics is None:return
+        # This is a synthetic evaluation-only preview, never a user answer.
+        # Do not persist unscanned generated text or arbitrary invalid IDs.
+        preview=None
+        try:
+            preview,_=sanitize_again(c["answer"],detector)
+        except RuntimeError:pass
+        diagnostics["items"].append(dict(status=reason,
+            answer_preview=preview,preview_redacted=preview!=c["answer"],
+            evidence_ids=c["evidence_ids"],details=details or {}))
     for c in x["claims"]:
         need(isinstance(c,dict) and set(c)=={"answer","evidence_ids"},"OUTPUT_SCHEMA")
         answer=c["answer"];ids=c["evidence_ids"]
@@ -344,25 +373,44 @@ def synthesis_guard(response,us,detector):
         picked=[idx[i] for i in ids]
         docs={u["doc_id"] for u in picked}
         if len(docs)!=1:
-            rejected["CROSS_DOCUMENT_CLAIM"]+=1;continue
+            rejected["CROSS_DOCUMENT_CLAIM"]+=1;record(c,"CROSS_DOCUMENT_CLAIM");continue
         source="\n".join(u["quote"] for u in picked)
         answer=answer.strip()
         aliases=set(ALIAS.findall(answer))
         support=set(ALIAS.findall(source))
         targets=set(picked[0]["target_aliases"])
         # Unknown, malformed and cross-document aliases must not become PII.
-        if (not aliases<=support or set(ALIAS_LIKE.findall(answer))!=aliases
-                or INLINE_CITATION.search(answer) or RESERVED.search(answer)
-                or SECRET.search(answer) or (targets and not targets&support)):
-            rejected["OUTPUT_REFERENCE_SCOPE"]+=1;continue
+        problems=[]
+        if not aliases<=support:problems.append("ALIAS_NOT_IN_CITED_EVIDENCE")
+        if set(ALIAS_LIKE.findall(answer))!=aliases:problems.append("MALFORMED_ALIAS")
+        if INLINE_CITATION.search(answer):problems.append("INLINE_CITATION")
+        if RESERVED.search(answer):problems.append("RESERVED_TOKEN")
+        if SECRET.search(answer):problems.append("SECRET_PATTERN")
+        if targets and not targets&support:problems.append("TARGET_ANCHOR_NOT_CITED")
+        if problems:
+            rejected["OUTPUT_REFERENCE_SCOPE"]+=1
+            record(c,"OUTPUT_REFERENCE_SCOPE",dict(reasons=problems,
+                target_aliases=sorted(targets),cited_target_aliases=sorted(targets&support),
+                uncited_alias_count=len(aliases-support),
+                available_target_anchor_ids=[u["id"] for u in us if u["doc_id"] in docs
+                    and targets&set(ALIAS.findall(u["quote"]))]))
+            continue
         # Prevent unsupported literal numbers (including dates and amounts).
         # This is deliberately conservative, not a semantic correctness proof.
         numbers=lambda text:set(NUMERIC_FACT.findall(PROTECTED.sub(" ",text)))
         if not numbers(answer)<=numbers(source):
-            rejected["OUTPUT_NUMERIC_UNSUPPORTED"]+=1;continue
+            rejected["OUTPUT_NUMERIC_UNSUPPORTED"]+=1;record(c,"OUTPUT_NUMERIC_UNSUPPORTED");continue
         if not scan(answer,detector) or not all(scan(u["quote"],detector) for u in picked):
-            rejected["OUTPUT_RESCAN_REVIEW"]+=1;continue
-        if (next(iter(docs)),answer) in seen:continue
+            rejected["OUTPUT_RESCAN_REVIEW"]+=1
+            if diagnostics is not None:
+                _,_,ar=inspect_scan(answer,detector)
+                qr={u["id"]:inspect_scan(u["quote"],detector)[2] for u in picked}
+                record(c,"OUTPUT_RESCAN_REVIEW",dict(answer_scan=ar,evidence_scans=qr))
+            continue
+        if (next(iter(docs)),answer) in seen:
+            record(c,"DUPLICATE")
+            continue
+        record(c,"ACCEPTED")
         seen.add((next(iter(docs)),answer))
         claims.append(dict(doc_id=picked[0]["doc_id"],answer=answer,evidence_ids=ids,
                            quotes=[dict(doc_id=u["doc_id"],quote=u["quote"]) for u in picked]))
@@ -478,12 +526,12 @@ def structured_request(payload):
                 {"role":"user","content":json.dumps(payload,ensure_ascii=False)}]}
 
 
-def call_hcx(question,us,on_attempt,*,synthesis=False,repair=False,probe_plain=False,probe=False):
+def call_hcx(question,us,on_attempt,*,synthesis=False,repair=False,probe_plain=False,probe=False,anchor_prompt=False):
     import requests
     from . import config
     need(hcx_config_check()["ready"],"HCX_CONFIG_REQUIRED")
     payload=dict(question=question,evidence=us)
-    body=synthesis_request(payload,repair=repair) if synthesis else structured_request(payload)
+    body=synthesis_request(payload,repair=repair,anchor_prompt=anchor_prompt) if synthesis else structured_request(payload)
     if probe_plain:
         # Minimal non-PII probe only. Never use this branch for real data.
         need(probe and question=="카드 재발급이 접수됐나요?","PROBE_SCOPE")
@@ -590,6 +638,19 @@ def self_test():
     try:synthesis_guard('{"claims":[{"answer":"상담","evidence_ids":["S99"]}]}',u,Fake())
     except RuntimeError as exc:assert str(exc)=="OUTPUT_EVIDENCE_ID"
     else:raise AssertionError("UNKNOWN_SYNTHESIS_ID")
+    # Same target + fact split across lines: prove which reference rule fires.
+    diag={}
+    split='{"claims":[{"answer":"처리 완료","evidence_ids":["S2"]}]}'
+    cl,rejected=synthesis_guard(split,u,Fake(),diag)
+    assert not cl and rejected=={"OUTPUT_REFERENCE_SCOPE":1}
+    assert diag["items"][0]["details"]["reasons"]==["TARGET_ANCHOR_NOT_CITED"]
+    assert diag["items"][0]["details"]["available_target_anchor_ids"]==["S1"]
+    cl,rejected=synthesis_guard('{"claims":[{"answer":"처리 완료","evidence_ids":["S1","S2"]}]}',u,Fake())
+    assert len(cl)==1 and not rejected
+    req2=synthesis_request({"question":"업무","evidence":u},anchor_prompt=True)
+    assert ANCHOR_INSTRUCTIONS in req2["messages"][0]["content"]
+    assert req2["response_format"]==req["response_format"]
+    print("V7_TARGET_ANCHOR_SPLIT_SELF_TEST_PASS",flush=True)
     # Demonstrate the known semantic gap: an existing citation can still
     # be attached to a false claim. A structural pass is not semantic approval.
     false_claim='{"claims":[{"answer":"[D1_P1](인물) 상담 취소","evidence_ids":["S1"]}]}'
@@ -687,6 +748,7 @@ def build_quality_audit(a,rows,results,contexts):
                 abstention_appropriate=None,notes=None)))
     return dict(schema="v7_answer_quality_audit_v1",scope="SYNTHETIC_A187_DEVELOPMENT_ONLY",
         contains_original_synthetic_text=True,semantic_review_completed=False,
+        prompt_variant="explicit_target_anchor_v1" if a.anchor_prompt else "baseline",
         answer_authorized=False,restore_authorized=False,rows=output)
 
 
@@ -703,6 +765,7 @@ def main():
     p.add_argument("--synthetic-hcx",action="store_true",help="Explicitly opt in to sending rechecked synthetic A187 previews only")
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--excerpt-only",action="store_true",help="Legacy evidence-selection baseline; default is document-grounded synthesis")
+    p.add_argument("--anchor-prompt",action="store_true",help="Experimental explicit target-anchor plus fact citation instructions; guard unchanged")
     p.add_argument("--check-config",action="store_true",help="Check HCX settings without revealing values or calling API")
     p.add_argument("--probe-hcx",action="store_true",help="Two tiny non-PII plain/structured API probes; no DB or model")
     a=p.parse_args();self_test()
@@ -729,7 +792,7 @@ def main():
         calls+=1
     for i,r in enumerate(rows,1):
         started=time.perf_counter();calls_before=calls
-        packet=r["packet"];status=packet["status"];quotes=[];rescan=[];claims=[];rejected={};format_repair=False
+        packet=r["packet"];status=packet["status"];quotes=[];rescan=[];claims=[];rejected={};format_repair=False;diagnostics={}
         if status=="LOCAL_CONTEXT_READY":
             packet,rescan=sanitize_packet(packet,detector)
             emit("V7_INPUT_RESCAN",qid=r["qid"],reports=rescan,passed=packet is not None)
@@ -750,9 +813,9 @@ def main():
                         else:status="GUARDED_SYNTHETIC_EXCERPTS"
                     else:
                         for repair in (False,True):
-                            answer=call_hcx(packet["question"],us,mark_attempt,synthesis=True,repair=repair)
+                            answer=call_hcx(packet["question"],us,mark_attempt,synthesis=True,repair=repair,anchor_prompt=a.anchor_prompt)
                             try:
-                                claims,rejected=synthesis_guard(answer,us,detector)
+                                claims,rejected=synthesis_guard(answer,us,detector,diagnostics if a.quality_audit else None)
                                 break
                             except RuntimeError as e:
                                 if repair or str(e) not in ("OUTPUT_NOT_JSON","OUTPUT_SCHEMA","OUTPUT_EVIDENCE_ID"):raise
@@ -771,11 +834,13 @@ def main():
         results.append(dict(qid=r["qid"],status=status,user_message=user_message(status),quotes=quotes,claims=claims,
                             answer_preview="\n".join("["+c["doc_id"]+"] "+c["answer"] for c in claims),
                             rejected_claims=rejected,format_repair=format_repair,semantic_verified=False,input_rescan=rescan,
+                            claim_diagnostics=diagnostics if a.quality_audit else None,
                             http_attempts=calls-calls_before,elapsed_seconds=round(time.perf_counter()-started,3),
                             answer_authorized=False,restore_authorized=False))
         emit("V7_ANSWER_REPLAY_PROGRESS",done=i,total=len(rows),status=status,quotes=len(quotes))
     save(a.out,dict(schema="v7_answer_rehearsal_v2",mode="synthetic_hcx" if a.synthetic_hcx else "local_validation",
          answer_mode="excerpt_only" if a.excerpt_only else "document_grounded_synthesis",
+         prompt_variant="explicit_target_anchor_v1" if a.anchor_prompt else "baseline",
          external_calls_attempted=calls,production_egress_approved=False,answer_authorized=False,
          restore_authorized=False,db_writes=False,rows=results))
     if a.quality_audit:
