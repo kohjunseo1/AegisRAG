@@ -363,7 +363,10 @@ def chat(request,text,conversation_id=None):
             status="LOCAL_RECORD_LOOKUP"
             emit("V7_UI_LOCAL_LOOKUP",documents=len(local["sources"]),http_attempts=0)
         elif (m["free_query"] or text in m["queries"]) and hcx_config_check()["ready"] and not contains_config_secret(packet["question"]+"\n"+"\n".join(u["quote"] for u in us)):
-            status,claims,reject,diag,reviews,limited=document_answer(packet["question"],us,detector,attempt,trace,compact=True,interactive=True)
+            from .v7_row_evidence import project_rows
+            focused_units,omitted=project_rows(us)
+            emit("V7_UI_EVIDENCE_PROJECTION",original_units=len(us),focused_units=len(focused_units),excluded_other_person_rows=omitted)
+            status,claims,reject,diag,reviews,limited=document_answer(packet["question"],focused_units,detector,attempt,trace,compact=True,interactive=True)
             decisions=diag.get("document_decisions",{})
             from collections import Counter
             emit("V7_UI_ANSWER_DIAGNOSTICS",rejected=reject,decisions=dict(Counter(decisions.values())),
