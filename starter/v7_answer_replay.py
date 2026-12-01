@@ -914,6 +914,7 @@ def build_quality_audit(a,rows,results,contexts):
                 abstention_appropriate=None,notes=None)))
     return dict(schema="v7_answer_quality_audit_v1",scope="SYNTHETIC_A187_DEVELOPMENT_ONLY",
         contains_original_synthetic_text=True,semantic_review_completed=False,
+        replay_slice=dict(offset=a.query_offset,limit=a.limit,selected=len(rows)),
         prompt_variant="context_chat_v1" if a.chat_style else "context_verified_v1" if a.context_verified else "explicit_target_anchor_v1" if a.anchor_prompt else "baseline",
         answer_authorized=False,restore_authorized=False,rows=output)
 
@@ -928,6 +929,8 @@ def main():
     p.add_argument("--quality-audit",type=Path,help="Explicit local synthetic-only audit including original question, source text, gold and actual HCX input; never commit")
     p.add_argument("--gold",type=Path,default=EVAL/"holdout_retrieval_queries_gold.jsonl",help="Evaluation-only document relevance references")
     p.add_argument("--threads",type=int,default=4)
+    p.add_argument("--query-offset",type=int,default=0,help="Slice existing private replay without recomputing retrieval")
+    p.add_argument("--limit",type=int,default=0,help="Maximum queries from offset; zero means all remaining")
     p.add_argument("--synthetic-hcx",action="store_true",help="Explicitly opt in to sending rechecked synthetic A187 previews only")
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--excerpt-only",action="store_true",help="Legacy evidence-selection baseline; default is document-grounded synthesis")
@@ -952,7 +955,12 @@ def main():
         need(a.synthetic_hcx and not a.excerpt_only and a.quality_audit.resolve().is_relative_to(AUDIT.resolve())
              and a.quality_audit.resolve()!=a.out.resolve() and not a.quality_audit.exists()
              and a.gold.is_file(),"QUALITY_AUDIT_ARGUMENTS")
-    rows=read_replay(a.replay)
+    all_rows=read_replay(a.replay)
+    need(a.query_offset>=0 and a.limit>=0,"REPLAY_SLICE_ARGUMENTS")
+    rows=all_rows[a.query_offset:]
+    if a.limit:rows=rows[:a.limit]
+    need(bool(rows),"EMPTY_REPLAY_SLICE")
+    emit("V7_REPLAY_SLICE",total_available=len(all_rows),offset=a.query_offset,selected=len(rows))
     detector=load_detector(a)
     rebuild(a,rows,detector)
     counts=Counter();results=[];calls=0;hcx_limited=False;contexts={}
@@ -1035,6 +1043,7 @@ def main():
     save(a.out,dict(schema="v7_answer_rehearsal_v2",mode="synthetic_hcx" if a.synthetic_hcx else "local_validation",
          answer_mode="excerpt_only" if a.excerpt_only else "document_grounded_synthesis",
          prompt_variant="context_chat_v1" if a.chat_style else "context_verified_v1" if a.context_verified else "explicit_target_anchor_v1" if a.anchor_prompt else "baseline",
+         replay_slice=dict(offset=a.query_offset,limit=a.limit,selected=len(rows)),
          external_calls_attempted=calls,production_egress_approved=False,answer_authorized=False,
          restore_authorized=False,db_writes=False,rows=results))
     if a.quality_audit:
