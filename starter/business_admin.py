@@ -156,7 +156,11 @@ def login(body: Login, request: Request):
 def me(request: Request):
     with connection() as conn:
         user, payload = current(request, conn, changing=True)
-        return {'login_id': user['login_id'], 'csrf': payload['csrf'], 'must_change_password': user['must_change_password'],
+        synthetic_admin_preview=False
+        if os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1" and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1":
+            from .v7_acl_runtime import synthetic_admin_enabled
+            synthetic_admin_preview=bool(request.client and request.client.host in ("127.0.0.1","::1") and synthetic_admin_enabled(user))
+        return {'synthetic_admin_preview':synthetic_admin_preview, 'login_id': user['login_id'], 'csrf': payload['csrf'], 'must_change_password': user['must_change_password'],
             'can_manage_users': user['can_manage_users'], 'role_code': user['role_code'], 'team_id': user['team_id'], 'position_code': user['position_code'],
             'search_scope': user['search_scope'], 'can_restore': user['can_restore'], 'restore': restore_of(user),
             'can_review_persons': bool(user['can_manage_users'] and user['can_review_persons'])}
