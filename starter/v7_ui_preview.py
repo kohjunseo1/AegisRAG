@@ -34,6 +34,8 @@ FIXTURE_DOCS={d for *_,docs in FIXTURES for d in docs}
 MODELS=None
 LOCK=threading.Lock()
 
+READ_ONLY_SNAPSHOT="SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+
 
 def source_hashes():
     path=EVAL/"holdout_labeled.jsonl"
@@ -59,7 +61,7 @@ def preflight():
     env=target_guard();source=source_hashes()
     with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
             user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        cur.execute(READ_ONLY_SNAPSHOT)
         cur.execute("SELECT version_num FROM public.alembic_version")
         need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
         cur.execute("SELECT status,note,key_fingerprint FROM auth.data_version WHERE version='v1'")
@@ -118,7 +120,15 @@ def preload():
     from .v7_local_runtime import Dense,LocalCE,load,BGE_REV,RR_REV
     from kiwipiepy import Kiwi
     with rag_conn() as c,c.cursor() as cur:
-        cur.execute("SET TRANSACTION READ ONLY");check_sources(cur,source)
+        # Execute the exact same transaction command used by preview_access
+        # and fresh_scope on the actual runtime role before model loading.
+        cur.execute(READ_ONLY_SNAPSHOT)
+        cur.execute("SHOW transaction_isolation")
+        need(cur.fetchone()[0]=="repeatable read","UI_SNAPSHOT_ISOLATION")
+        cur.execute("SHOW transaction_read_only")
+        need(cur.fetchone()[0]=="on","UI_SNAPSHOT_READ_ONLY")
+        check_sources(cur,source)
+    emit("V7_UI_SQL_PREFLIGHT_PASS",isolation="repeatable read",read_only=True)
     if os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1":
         from .business_admin import connection
         with connection() as conn:
@@ -168,7 +178,7 @@ def preview_access(request,source):
     if admin:
         need(request.client is not None and request.client.host in ("127.0.0.1","::1"),"LOCAL_ONLY")
         with rag_conn() as conn,conn.cursor() as cur:
-            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            cur.execute(READ_ONLY_SNAPSHOT)
             ids=set(check_sources(cur,source))
     return user,set(ids),admin
 
@@ -178,7 +188,7 @@ def fresh_scope(request,user,allowed,source,*,synthetic_admin=False):
     now,ids,admin=preview_access(request,source)
     if now["user_id"]!=user["user_id"] or admin!=synthetic_admin or eligible_scope(now)!=eligible_scope(user):return False
     with rag_conn() as c,c.cursor() as cur:
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        cur.execute(READ_ONLY_SNAPSHOT)
         if not allowed<=ready_scope(cur,now,set(ids),synthetic_admin=admin):return False
         cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE document_id=ANY(%s)",(sorted(allowed),))
         got=dict(cur.fetchall())
@@ -482,7 +492,7 @@ def name_audit():
     hits={str(row["id"]) for row in read_jsonl(EVAL/"holdout_labeled.jsonl") if pattern.search(row["text"])}
     need(hits<=set(source),"SOURCE_SCOPE")
     with connection() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        conn.execute(READ_ONLY_SNAPSHOT)
         rows=conn.execute("SELECT document_id,privacy_status,metadata_status,owner_employee_id,team_id FROM rag.document_info").fetchall()
         ready={r["document_id"] for r in rows if r["privacy_status"]=="READY"}
         scoped={}
