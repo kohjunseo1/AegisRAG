@@ -1,0 +1,180 @@
+"""Local V7 evidence preparation. Ranking is unchanged; no egress or PID authorization."""
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+from .v7_reer_registry import ANCHORS
+from .v7_ranking import suffix
+
+MARKER = re.compile(r"<(?:[A-Z_]+_[0-9a-f]{24}|PERSON_[0-9a-f]{32})>")
+MENTION = re.compile(r"<PERSON_[0-9a-f]{32}>")
+RESERVED = re.compile(r"<[A-Z][A-Z0-9_]*_[A-Za-z0-9]+>")
+ALIAS = re.compile(r"\[D\d+_(?:P|V)\d+\]")
+LABELS = {"phone_number":"전화번호","email":"이메일","address":"주소",
+          "resident_registration_number":"주민등록번호","account_number":"계좌번호",
+          "card_number":"카드번호"}
+
+
+def need(ok, code):
+    if not ok:
+        raise RuntimeError(code)
+
+
+def render_doc(doc, view, evidence, mapping, number):
+    """All mention IDs and value tokens are projected to document-local aliases.
+    Values are deliberately not recoverable from the outgoing-shaped preview.
+    """
+    aliases = {}
+    owners = {}
+    counters = {"P":0,"V":0}
+    def replace(m):
+        tok = m.group()
+        if tok not in aliases:
+            if MENTION.fullmatch(tok):
+                need(tok in evidence.mentions and evidence.mentions[tok][0]==doc,
+                     "MENTION_VIEW_SCOPE")
+                kind="P"; label="인물"
+                owners[tok]=evidence.mentions[tok]
+            else:
+                need(tok in mapping and mapping[tok][0] in LABELS,"VALUE_VIEW_SCOPE")
+                kind="V";label=LABELS[mapping[tok][0]]
+            counters[kind]+=1
+            aliases[tok]=(f"[D{number}_{kind}{counters[kind]}]",label)
+        alias,label=aliases[tok]
+        return alias+"("+label+")"
+    need(not ALIAS.search(view),"RESERVED_ALIAS")
+    # Check even a marker which does not fit either supported V7 token length.
+    need(all(MARKER.fullmatch(m.group()) for m in RESERVED.finditer(view)),"UNKNOWN_MARKER")
+    text=MARKER.sub(replace,view)
+    need(not RESERVED.search(text),"MARKER_REMAINS")
+    return text,aliases,owners
+
+
+def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping):
+    """Local preview for document-scoped answers. Never an authorization decision."""
+    _,question,manifest,names,regions=prepared
+    need(len(selected)==len(set(selected)) and set(selected)<=allowed,"RANK_SCOPE")
+    names=tuple(dict.fromkeys(names))
+    attrs={(e["label"],e["token"]) for e in manifest if e["label"]!="person"}
+    anchors={x for x in attrs if x[0] in ANCHORS}
+    packet=dict(status="UNSET",question=None,documents=[],ranked_count=len(selected),
+                answer_authorized=False,restore_authorized=False,
+                external_transfer_approved=False,identity_confirmed=False)
+    def stop(reason):
+        packet["status"]=reason
+        return packet
+    if not selected:return stop("NO_RETRIEVAL")
+    if len(names)>1:return stop("CLARIFY_MULTIPLE_TARGETS")
+    group=None
+    name=None
+    if names:
+        name=names[0]
+        exact={g for d,g,n in evidence.mentions.values() if d in allowed and n==name}
+        aliases={g for d,g,n in evidence.mentions.values() if d in allowed and n!=name and suffix(n,name)}
+        if not exact:return stop("CLARIFY_NAME_NOT_EXACT")
+        possible=exact|aliases
+        if anchors:
+            for label,value in sorted(anchors):
+                hits=set();owned_docs=set()
+                for (doc,l,_,_),(v,ms) in evidence.occurrences.items():
+                    if doc not in allowed or (l,v)!=(label,value):continue
+                    gs={evidence.mentions[m][1] for m in ms}
+                    if len(gs)!=1:return stop("CLARIFY_ANCHOR_OWNERSHIP")
+                    hits.update(gs)
+                    if all(evidence.mentions[m][2]==name for m in ms):
+                        owned_docs.add(doc)
+                # A token found in a document without matching owner evidence is
+                # not safe disambiguation. Shared anchors are not identity proof.
+                if len(hits)!=1 or not owned_docs or not hits<=exact or not (hits&possible):
+                    return stop("CLARIFY_ANCHOR_OWNERSHIP")
+                if (corpus.index.get(value,set())&allowed)-owned_docs:
+                    return stop("CLARIFY_ANCHOR_SHARED_OR_UNASSIGNED")
+                possible &= hits
+        if len(possible)!=1:return stop("CLARIFY_AMBIGUOUS_PERSON")
+        group=next(iter(possible))
+    # Preserve the retrieval result. Build a separate evidence list limited to
+    # documents satisfying explicit conditions. Never use inferred group
+    # membership to manufacture an attribute or a cross-document fact.
+    for d in selected:
+        if d not in views:raise RuntimeError("MENTION_VIEW_MISSING")
+        if any(d not in corpus.index.get(t,set()) for _,t in attrs):continue
+        if any(d not in corpus.regions.get(t,set()) for t in regions):continue
+        target={m for m,(doc,g,n) in evidence.mentions.items()
+                if doc==d and g==group and n==name} if name else set()
+        if name and not target:continue
+        if name and attrs:
+            # Every explicit value must have direct, local, compatible ownership.
+            if any(not any(doc==d and (l,v)==(lab,t) and set(ms)<=target
+                           for (doc,l,_,_),(v,ms) in evidence.occurrences.items())
+                   for lab,t in attrs):continue
+        if not name and len(attrs)>1:
+            # Multiple values may belong to different people in the same doc.
+            sets=[]
+            for lab,t in attrs:
+                gs={evidence.mentions[m][1]
+                    for (doc,l,_,_),(v,ms) in evidence.occurrences.items()
+                    if doc==d and (l,v)==(lab,t) for m in ms}
+                if len(gs)!=1:break
+                sets.append(gs)
+            if len(sets)!=len(attrs) or len(set.intersection(*sets))!=1:continue
+        text,aliases,owners=render_doc(d,views[d],evidence,mapping,len(packet["documents"])+1)
+        need(target<=set(owners),"TARGET_VIEW_MISSING")
+        packet["documents"].append(dict(doc_id=d,text=text,
+             target_aliases=sorted(aliases[m][0] for m in target),
+             aliases=sorted(a for a,_ in aliases.values())))
+    if not packet["documents"]:return stop("NO_LOCAL_CONDITION_EVIDENCE")
+    # The strict mask-complement view is only a local preview; it is not an
+    # independent PII re-scan or a permission to send the text to a provider.
+    need(not RESERVED.search(question) and not ALIAS.search(question),"QUERY_MARKER")
+    packet["question"]=question
+    packet["status"]="LOCAL_CONTEXT_READY"
+    return packet
+
+
+def save_replay(path, rows):
+    root=Path.home()/"aegis_private_audit"
+    need(path.resolve().is_relative_to(root.resolve()),"PRIVATE_REPLAY_PATH")
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    need(not path.exists(),"REPLAY_EXISTS")
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".gate-")
+    try:
+        with os.fdopen(fd,"w") as f:
+            json.dump(dict(schema="v7_local_evidence_replay_v1",
+                           external_transfer_approved=False,answer_authorized=False,
+                           restore_authorized=False,rows=rows),f,ensure_ascii=False)
+        # Atomic creation; cannot overwrite an existing replay.
+        os.link(tmp,path)
+    finally:
+        os.unlink(tmp)
+
+
+def self_test():
+    from types import SimpleNamespace
+    from .v7_retrieval_evidence import Evidence
+    p="<PERSON_"+"a"*32+">";q="<PERSON_"+"b"*32+">"
+    v="<PHONE_NUMBER_"+"c"*24+">"
+    mp={"n":("person","가상민"),v:("phone_number","test")}
+    e=dict(doc_id="A",label="phone_number",start=4,end=8,value_token=v,
+           owner_mention_candidates=[p],status="PROVISIONAL",restore_authorized=False)
+    ev=Evidence([("A",p,"g1","n",{"ownership":[e]}),("B",q,"g2","n",{})],mp,{"A","B"})
+    c=SimpleNamespace(index={v:{"A"}},regions={})
+    views={"A":p+" 업무 "+v,"B":q+" 업무"}
+    prep=("","검색인물1 업무",[],["가상민"],())
+    assert prepare_packet(prep,["A","B"],{"A","B"},c,ev,views,mp)["status"]=="CLARIFY_AMBIGUOUS_PERSON"
+    prep=("","검색인물1 전화번호 업무",[{"label":"phone_number","token":v}],["가상민"],())
+    x=prepare_packet(prep,["B","A"],{"A","B"},c,ev,views,mp)
+    assert x["status"]=="LOCAL_CONTEXT_READY" and [d["doc_id"] for d in x["documents"]]==["A"]
+    assert x["documents"][0]["target_aliases"]==["[D1_P1]"] and p not in x["documents"][0]["text"]
+    assert not x["answer_authorized"] and not x["external_transfer_approved"]
+    c.index[v].add("B")
+    assert prepare_packet(prep,["A","B"],{"A","B"},c,ev,views,mp)["status"]=="CLARIFY_ANCHOR_SHARED_OR_UNASSIGNED"
+    try:render_doc("B",views["A"],ev,mp,1)
+    except RuntimeError as exc:assert str(exc)=="MENTION_VIEW_SCOPE"
+    else:raise AssertionError("WRONG_DOC_MENTION_ACCEPTED")
+    print("V7_EVIDENCE_GATE_SELF_TEST_PASS",flush=True)
+
+
+if __name__=="__main__":
+    self_test()
