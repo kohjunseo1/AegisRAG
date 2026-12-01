@@ -59,7 +59,7 @@ def preflight():
     env=target_guard();source=source_hashes()
     with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
             user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         cur.execute("SELECT version_num FROM public.alembic_version")
         need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
         cur.execute("SELECT status,note,key_fingerprint FROM auth.data_version WHERE version='v1'")
@@ -168,7 +168,7 @@ def preview_access(request,source):
     if admin:
         need(request.client is not None and request.client.host in ("127.0.0.1","::1"),"LOCAL_ONLY")
         with rag_conn() as conn,conn.cursor() as cur:
-            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ ONLY")
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             ids=set(check_sources(cur,source))
     return user,set(ids),admin
 
@@ -178,7 +178,7 @@ def fresh_scope(request,user,allowed,source,*,synthetic_admin=False):
     now,ids,admin=preview_access(request,source)
     if now["user_id"]!=user["user_id"] or admin!=synthetic_admin or eligible_scope(now)!=eligible_scope(user):return False
     with rag_conn() as c,c.cursor() as cur:
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ ONLY")
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         if not allowed<=ready_scope(cur,now,set(ids),synthetic_admin=admin):return False
         cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE document_id=ANY(%s)",(sorted(allowed),))
         got=dict(cur.fetchall())
@@ -482,7 +482,7 @@ def name_audit():
     hits={str(row["id"]) for row in read_jsonl(EVAL/"holdout_labeled.jsonl") if pattern.search(row["text"])}
     need(hits<=set(source),"SOURCE_SCOPE")
     with connection() as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         rows=conn.execute("SELECT document_id,privacy_status,metadata_status,owner_employee_id,team_id FROM rag.document_info").fetchall()
         ready={r["document_id"] for r in rows if r["privacy_status"]=="READY"}
         scoped={}
