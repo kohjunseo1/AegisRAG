@@ -15,6 +15,11 @@ TITLE_END=re.compile(r"\s+(?:기록|문서|내역|자료|사례|보고서|안내
 ALIAS=re.compile(r"\[D\d+_[PV]\d+\]")
 SAFE_TITLE=re.compile(r"[가-힣A-Za-z0-9 ()·/._-]{2,80}\Z")
 ROLE_QUERY=re.compile(r"(?:직원|담당자|담당|작성자|작성한|처리한)")
+PREFIX=r"검색인물1\s*(?:직원(?:이|가|의)?\s*)?(?:처리한|담당한|작성한)\s*"
+END=r"\s*(?:관련\s*)?(?:기록|문서|내역|자료|사례|보고서|건)?\s*(?:있어|있나요|있습니까|있나|있는지|찾아(?:주세요|줘)?|조회(?:해\s*주세요|해줘)?|보여(?:주세요|줘)?)\s*[?.!]*"
+
+def topic_matches(question,subject):
+    return len(subject.split())>=2 and bool(re.fullmatch(PREFIX+re.escape(subject)+END,question))
 
 
 def local_record_lookup(question,us):
@@ -30,7 +35,7 @@ def local_record_lookup(question,us):
         if not SAFE_TITLE.fullmatch(title):return None
         subject=TITLE_END.sub("",title).strip()
         # Require a literal multi-word topic, not a generic one-word match.
-        if len(subject.split())<2 or subject not in q:return None
+        if not topic_matches(q,subject):return None
         targets=set(rows[0]["target_aliases"])
         if not targets:return None
         found=[]
@@ -38,7 +43,8 @@ def local_record_lookup(question,us):
             m=ROLE.match(u["quote"])
             if not m:continue
             aliases=set(ALIAS.findall(u["quote"]))
-            if aliases and aliases<=targets:
+            first=ALIAS.match(u["quote"][m.end():])
+            if first and aliases<=targets:
                 role=m.group(1)
                 if ("작성" in q and role!="작성자") or ("작성" not in q and role=="작성자"):continue
                 found.append((u,role))
@@ -65,8 +71,6 @@ def exact_record_candidates(packet):
     """
     q=" ".join(packet["question"].split())
     if FACT.search(q):return []
-    prefix=r"검색인물1\s*(?:직원(?:이|가|의)?\s*)?(?:처리한|담당한|작성한)\s*"
-    end=r"\s*(?:관련\s*)?(?:기록|문서|내역|자료|사례|보고서|건)?\s*(?:있어|있나요|있습니까|있나|있는지|찾아(?:주세요|줘)?|조회(?:해\s*주세요|해줘)?|보여(?:주세요|줘)?)\s*[?.!]*"
     matched=[]
     for d in packet["documents"]:
         parts=[p.strip() for p in re.split(r"\n+|(?<=[.!?。])\s+",d["text"]) if p.strip()]
@@ -74,7 +78,7 @@ def exact_record_candidates(packet):
         title=parts[0]
         if not SAFE_TITLE.fullmatch(title):continue
         subject=TITLE_END.sub("",title).strip()
-        if len(subject.split())<2 or not re.fullmatch(prefix+re.escape(subject)+end,q):continue
+        if not topic_matches(q,subject):continue
         us=[dict(id="S"+str(i+1),doc_id=d["doc_id"],quote=p,target_aliases=d["target_aliases"]) for i,p in enumerate(parts)]
         if local_record_lookup(q,us):matched.append(d["doc_id"])
     return matched
@@ -101,6 +105,8 @@ def self_test():
     assert not exact_record_candidates(dict(packet,question=q.replace("분실","지난달 분실")))
     assert not exact_record_candidates(dict(packet,question=q.replace("있어","없어")))
     assert not exact_record_candidates(dict(packet,question=q+" 금액은 얼마야?"))
+    assert local_record_lookup(q.replace("분실","지난달 분실"),a) is None
+    assert local_record_lookup(q,a[:-1]+[u("S4","B","담당: 미정, 참고 [D2_P1](인물)",["[D2_P1]"])]) is None
     print("V7_RECORD_LOOKUP_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
