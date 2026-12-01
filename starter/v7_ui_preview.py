@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
 from .v7_record_lookup import local_record_lookup
+from .v7_typed_records import complaint_records
 from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
     sanitize_packet, units, document_answer, chat_preview, candidate_documents,
@@ -164,6 +165,8 @@ def preload():
         emit("V7_UI_INT8_READY",engine=engine,linear_layers=count)
     # Move the first kernel initialization out of the first user request.
     if os.getenv("AEGIS_V7_WARMUP","0")=="1":
+        MODELS["detector"].detect("업무 문서 검색 안내")
+        MODELS["kiwi"].tokenize("업무 문서 검색 안내")
         MODELS["dense"].encode(["업무 문서 검색"],"warmup")
         MODELS["ce"].score([("업무 문서 검색","업무 문서 검색 안내")])
         emit("V7_UI_WARMUP_COMPLETE",peak_rss_mib=peak_rss_mib())
@@ -234,7 +237,7 @@ def response_for(packet,us,claims,status,decisions,timing,*,local=None):
     return dict(answer=message,recheck={"action":"none"},masked_query=packet["question"],
         query_tokens=[],docs=docs,restored={},v7_status=status,synthetic_preview=True,
         search_candidates=candidates,answer_citations=preview["sources"],timing=timing,
-        answer_mode="LOCAL_RECORD_LOOKUP" if local is not None else "HCX_OR_CANDIDATES",
+        answer_mode=("LOCAL_TYPED_RECORD" if local["sources"][0].get("source_type")=="LOCAL_TYPED_RECORD" else "LOCAL_RECORD_LOOKUP") if local is not None else "HCX_OR_CANDIDATES",
         answer_authorized=False,restore_authorized=False)
 
 
@@ -358,7 +361,9 @@ def chat(request,text,conversation_id=None):
             nonlocal attempts
             attempts+=1
         answer_start=time.perf_counter()
-        local=local_record_lookup(packet["question"],us) if focus is None else None
+        local=(local_record_lookup(packet["question"],us) or complaint_records(packet["question"],us)) if focus is None else None
+        if local is not None and contains_config_secret(local["message"]):
+            return empty("OUTPUT_RESCAN_REVIEW")
         if local is not None:
             status="LOCAL_RECORD_LOOKUP"
             emit("V7_UI_LOCAL_LOOKUP",documents=len(local["sources"]),http_attempts=0)
@@ -558,6 +563,8 @@ def self_test():
     assert d.detect("same")==([],{"x":[]}) and d.calls==1 and d.hits==1
     from .v7_record_lookup import self_test as record_test
     record_test()
+    from .v7_typed_records import self_test as typed_record_test
+    typed_record_test()
     from .v7_conversation import self_test as conversation_test
     conversation_test()
     print("V7_UI_PREVIEW_SELF_TEST_PASS",flush=True)
