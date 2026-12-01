@@ -134,7 +134,8 @@ def preload():
     detector=load_detector(SimpleNamespace(threads=threads,model_dir=None))
     MODELS=dict(detector=detector,dense=Dense(4,threads),ce=LocalCE(4,threads),
                 kiwi=Kiwi(num_workers=1),lr=lr,source=source,queries=qset)
-    emit("V7_UI_MODELS_READY",seconds=round(time.perf_counter()-started,3),
+    MODELS["ce"].length_bucket=os.getenv("AEGIS_V7_CE_BUCKET","0")=="1"
+    emit("V7_UI_MODELS_READY",ce_length_bucket=MODELS["ce"].length_bucket,seconds=round(time.perf_counter()-started,3),
          query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False,peak_rss_mib=peak_rss_mib(),threads=threads,admin_preview=os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1")
 
 
@@ -267,7 +268,7 @@ def chat(request,text):
         need(scope.allowed<=set(m["source"]),"SYNTHETIC_SOURCE_SCOPE")
         if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         acl_seconds=time.perf_counter()-acl_start
-        before=m["ce"].pairs;ce_seconds=m["ce"].seconds
+        before=m["ce"].pairs;ce_seconds=m["ce"].seconds;ce_padding=getattr(m["ce"],"padded_tokens",0)
         ranking_start=time.perf_counter()
         qstatus,packet=rank_scope(text,scope,detector=detector,**{k:m[k] for k in ("dense","ce","kiwi","lr")})
         ranking_only_seconds=time.perf_counter()-ranking_start
@@ -309,7 +310,7 @@ def chat(request,text):
             emit("V7_UI_DISPLAY_RESCAN",accepted=len(claims),rejected=len(display_reject),reports=display_reject)
         timing=dict(retrieval_seconds=round(rank_elapsed,3),queue_seconds=round(queue_seconds,3),
                     acl_seconds=round(acl_seconds,3),ranking_only_seconds=round(ranking_only_seconds,3),
-                    query_detector_seconds=round(query_detector_seconds,3),ce_seconds=round(m["ce"].seconds-ce_seconds,3),
+                    query_detector_seconds=round(query_detector_seconds,3),ce_seconds=round(m["ce"].seconds-ce_seconds,3),ce_padded_tokens=getattr(m["ce"],"padded_tokens",0)-ce_padding,ce_length_bucket=m["ce"].length_bucket,
                     input_rescan_seconds=round(sanitize_seconds,3),answer_seconds=round(answer_seconds,3),
                     display_seconds=round(time.perf_counter()-display_start,3),
                     detector_seconds=round(detector.seconds,3),detector_calls=detector.calls,detector_cache_hits=detector.hits,
