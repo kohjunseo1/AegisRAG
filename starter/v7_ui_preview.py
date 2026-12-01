@@ -230,6 +230,67 @@ def chat(request,text):
         return response
 
 
+def smoke():
+    """Real HTTP session/CSRF checks against the running loopback server.
+    No credentials, raw query, or response body in logs.
+    """
+    import requests
+    import stat
+    need(FIXTURE_FILE.is_file() and not FIXTURE_FILE.is_symlink() and
+         stat.S_IMODE(FIXTURE_FILE.stat().st_mode)&0o077==0,"PRIVATE_FIXTURE_REQUIRED")
+    data=json.loads(FIXTURE_FILE.read_text())
+    need(data.get("synthetic_only") is True,"FIXTURE_SCOPE")
+    creds=data["accounts"]
+    need(set(creds)=={x[0] for x in FIXTURES},"FIXTURE_ACCOUNT_SCOPE")
+    queries={}
+    for row in read_jsonl(EVAL/"holdout_retrieval_queries.jsonl"):
+        vals=[row[k] for k in ("query","question","text") if isinstance(row.get(k),str)]
+        need(vals and len(set(vals))==1,"QUERY_FORMAT")
+        queries[row["qid"]]=vals[0].strip()
+    base="http://127.0.0.1:8000"
+    own=set(FIXTURES[0][5]);team=own|set(FIXTURES[1][5]);other=set(FIXTURES[2][5])
+    checks=[("v7_demo_own","Q002",own,{"H0141"}),
+            ("v7_demo_team","Q016",team,{"H0121","H0100","H0036","H0162","H0111","H0026","H0127","H0065","H0154"}),
+            ("v7_demo_other","Q002",other,set()),
+            ("v7_demo_none","Q002",set(),set())]
+    failures=0
+    for login,qid,allowed,expected in checks:
+        with requests.Session() as c:
+            c.trust_env=False;c.headers.update({"Origin":base})
+            try:
+                info=c.get(base+"/api/info",timeout=10)
+                need(info.ok and info.json().get("synthetic_preview") is True,"UI_MODE_REQUIRED")
+                rr=c.post(base+"/api/login",json={"login_id":login,"password":creds[login]},timeout=20)
+                need(rr.ok and rr.json().get("ok") is True,"SMOKE_LOGIN_FAILED")
+                rr=c.get(base+"/api/me",timeout=10);need(rr.ok,"SMOKE_SESSION_FAILED")
+                csrf=rr.json()["csrf"]
+                started=time.perf_counter()
+                rr=c.post(base+"/api/chat",json={"query":queries[qid],"k":3},
+                          headers={"X-CSRF-Token":csrf},timeout=600)
+                need(rr.ok,"SMOKE_CHAT_HTTP")
+                ans=rr.json();need(ans.get("synthetic_preview") is True,"SMOKE_CHAT_FAILED")
+                ids={d["doc_id"] for d in ans["docs"]}
+                cites={d["doc_id"] for d in ans.get("answer_citations",[])}
+                scope_ok=ids<=allowed and cites<=ids and not ans["restored"]
+                # This measures expected document coverage, not answer entailment.
+                coverage_ok=expected<=ids if expected else not ids
+                has_answer=bool(cites) if expected else True
+                ok=scope_ok and coverage_ok and has_answer
+                failures+=not ok
+                emit("V7_UI_SMOKE_CASE",account=login,qid=qid,scope_ok=scope_ok,
+                     candidates=len(ids),expected=len(expected),expected_found=len(ids&expected),
+                     cited_expected=len(cites&expected),answer_present=bool(cites),
+                     status=ans.get("v7_status"),passed=ok,
+                     elapsed_seconds=round(time.perf_counter()-started,3),timing=ans.get("timing",{}))
+            except Exception as e:
+                failures+=1
+                reason=str(e) if type(e) is RuntimeError and str(e).replace("_","").isalnum() else type(e).__name__
+                emit("V7_UI_SMOKE_CASE",account=login,qid=qid,passed=False,error=reason)
+    emit("V7_UI_SMOKE_COMPLETE",cases=len(checks),failures=failures,
+         semantic_accuracy_verified=False,restoration_tested=False)
+    if failures:raise SystemExit(1)
+
+
 def self_test():
     us=[dict(id="S1",doc_id="H1",quote="업무 접수",target_aliases=[]),
         dict(id="S2",doc_id="H2",quote="업무 결과",target_aliases=[])]
@@ -248,5 +309,8 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--apply-fixture",action="store_true")
+    p.add_argument("--http-smoke",action="store_true")
     a=p.parse_args();self_test()
-    if not a.self_test:fixture(a.apply_fixture)
+    if a.self_test:pass
+    elif a.http_smoke:smoke()
+    else:fixture(a.apply_fixture)
