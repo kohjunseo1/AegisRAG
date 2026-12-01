@@ -105,7 +105,7 @@ def combine_summary(rows,units,claims,preview_fn):
     selected={r['doc_id'] for r in rows if r['decision']=='RELEVANT'}
     if not set(by_doc)<=selected:raise RuntimeError('SUMMARY_SELECTION_SCOPE')
     if not by_doc:return render(rows,units)
-    parts=[];sources=[];summary_docs=[]
+    parts=[];sources=[];summary_docs=[];summary_parts=[]
     for r in rows:
         if r['decision']!='RELEVANT':continue
         doc=r['doc_id']
@@ -114,15 +114,19 @@ def combine_summary(rows,units,claims,preview_fn):
             ids=list(dict.fromkeys(i for c in preview['sources'] for i in c['evidence_ids']))
             anchors=list(dict.fromkeys(i for c in preview['sources'] for i in c.get('identity_context_ids',[])))
             if not ids or not preview['parts']:raise RuntimeError('SUMMARY_EMPTY')
-            parts.append('문서 '+doc+'\n'+'\n'.join(preview['parts']))
-            sources.append(dict(doc_id=doc,evidence_ids=ids,identity_context_ids=anchors,source_type='HCX_VERIFIED_SUMMARY'))
+            text='\n'.join(preview['parts'])
+            summary_parts.append(text)
+            excerpt=render([r],units)
+            if excerpt is None:raise RuntimeError('SUMMARY_FALLBACK_SCOPE')
+            parts.append('문서 '+doc+'\n'+text+'\n\n원문 발췌:\n'+excerpt['message'].split('\n\n',1)[1])
+            sources.append(dict(doc_id=doc,evidence_ids=list(dict.fromkeys(ids+r['evidence_ids'])),identity_context_ids=anchors,source_type='HCX_VERIFIED_SUMMARY',summary_evidence_ids=ids,excerpt_evidence_ids=r['evidence_ids']))
             summary_docs.append(doc)
         else:
             excerpt=render([r],units)
             if excerpt is None:raise RuntimeError('SUMMARY_FALLBACK_SCOPE')
             parts.append('요약 미확인 — '+excerpt['message'].split('\n\n',1)[1])
             sources.extend(excerpt['sources'])
-    return dict(message='조회된 문서의 검증된 요약과, 요약을 확인하지 못한 문서의 가명처리 원문 발췌를 구분하여 제공합니다.\n\n'+'\n\n'.join(parts),sources=sources,summary_doc_ids=summary_docs)
+    return dict(message='조회된 문서의 검증된 요약과, 요약을 확인하지 못한 문서의 가명처리 원문 발췌를 구분하여 제공합니다.\n\n'+'\n\n'.join(parts),sources=sources,summary_doc_ids=summary_docs,summary_text='\n\n'.join(summary_parts))
 
 
 def self_test():
