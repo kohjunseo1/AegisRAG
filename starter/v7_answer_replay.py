@@ -262,7 +262,11 @@ def guard(response, us):
             if k in d:raise ValueError("duplicate key")
             d[k]=v
         return d
-    try:x=json.loads(response,object_pairs_hook=unique)
+    # Tolerate only a single Markdown JSON wrapper, never surrounding prose.
+    text=response.strip()
+    fenced=re.fullmatch(r"\x60\x60\x60(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n\x60\x60\x60",text,re.I)
+    if fenced:text=fenced.group(1)
+    try:x=json.loads(text,object_pairs_hook=unique)
     except (ValueError,TypeError):raise RuntimeError("OUTPUT_NOT_JSON") from None
     need(isinstance(x,dict) and set(x)=={"evidence_ids"} and isinstance(x["evidence_ids"],list),"OUTPUT_SCHEMA")
     ids=x["evidence_ids"];idx={u["id"]:u for u in us}
@@ -348,14 +352,26 @@ def safe_http_report(r,attempt):
                 rate_limits=limits,retry_after_seconds=retry_delay(r.headers,attempt) if r.status_code==429 else None)
 
 
+def structured_request(payload):
+    # HCX-007 OpenAI-compatible structured output does not support thinking.
+    # This stage selects evidence IDs only; natural-language synthesis is separate.
+    return {"model":"HCX-007","temperature":0,"reasoning_effort":"none",
+            "max_completion_tokens":1024,
+            "response_format":{"type":"json_schema","json_schema":{
+                "name":"evidence_selection","strict":True,
+                "schema":{"type":"object","properties":{
+                    "evidence_ids":{"type":"array","items":{"type":"string"}}},
+                    "required":["evidence_ids"],"additionalProperties":False}}},
+            "messages":[{"role":"system","content":SYSTEM},
+                {"role":"user","content":json.dumps(payload,ensure_ascii=False)}]}
+
+
 def call_hcx(question,us,on_attempt):
     import requests
     from . import config
     need(hcx_config_check()["ready"],"HCX_CONFIG_REQUIRED")
     payload=dict(question=question,evidence=us)
-    body={"model":"HCX-007","temperature":0,"messages":[
-        {"role":"system","content":SYSTEM},
-        {"role":"user","content":json.dumps(payload,ensure_ascii=False)}]}
+    body=structured_request(payload)
     with requests.Session() as session:
         session.trust_env=False
         for attempt in range(3):
@@ -372,7 +388,18 @@ def call_hcx(question,us,on_attempt):
             emit("V7_HCX_RETRY",wait_seconds=delay,next_attempt=attempt+2)
             time.sleep(delay)
     need(r.status_code==200,"HCX_HTTP_"+str(r.status_code))
-    content=r.json()["choices"][0]["message"]["content"]
+    data=r.json()
+    choice=data["choices"][0]
+    content=choice["message"].get("content")
+    usage=data.get("usage") or {}
+    counts={k:usage[k] for k in ("prompt_tokens","completion_tokens","total_tokens")
+            if type(usage.get(k)) is int and 0<=usage[k]<=10000000}
+    finish=choice.get("finish_reason")
+    emit("V7_HCX_OUTPUT_META",finish_reason=finish if finish in ("stop","length","content_filter","tool_calls") else "UNKNOWN",
+         content_chars=len(content) if isinstance(content,str) else 0,
+         usage=counts,max_completion_tokens=1024,reasoning_effort="none")
+    need(finish!="length","OUTPUT_TRUNCATED")
+    need(finish not in ("content_filter","tool_calls"),"OUTPUT_INCOMPLETE")
     need(isinstance(content,str),"HCX_CONTENT")
     return content
 
@@ -394,6 +421,14 @@ def self_test():
     u=units(p)
     assert guard('{"evidence_ids":["S1"]}',u)==[{"doc_id":"A","quote":"[D1_P1](인물) 상담 접수."}]
     assert guard('{"evidence_ids":[]}',u)==[]
+    assert guard("\x60\x60\x60json\n{\"evidence_ids\":[\"S1\"]}\n\x60\x60\x60",u)==guard('{"evidence_ids":["S1"]}',u)
+    req=structured_request({"question":"업무","evidence":u})
+    assert req["max_completion_tokens"]==1024 and req["reasoning_effort"]=="none"
+    assert req["response_format"]["type"]=="json_schema"
+    for malformed in ('prefix {"evidence_ids":["S1"]}', '{"evidence_ids":["S1"]} trailing'):
+        try:guard(malformed,u)
+        except RuntimeError:pass
+        else:raise AssertionError("FREE_TEXT_ACCEPTED")
     for bad in ('{"evidence_ids":["S99"]}','{"evidence_ids":["S1","S1"]}',
                 '{"evidence_ids":[],"answer":"raw"}','{"evidence_ids":[],"evidence_ids":["S1"]}'):
         try:guard(bad,u)
