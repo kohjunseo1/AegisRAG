@@ -97,6 +97,34 @@ def render(rows, units):
     return dict(message='질문과 관련된 원문 근거를 발췌했습니다. 아래는 가명처리된 문서의 실제 기재 내용이며, 별도로 생성한 요약은 아닙니다.\n\n'+'\n\n'.join(parts),sources=sources)
 
 
+def combine_summary(rows,units,claims,preview_fn):
+    """Keep exact excerpts for unverified documents; only guarded claims
+    may replace an excerpt. Distinguish summary and excerpt citations."""
+    by_doc=defaultdict(list)
+    for c in claims:by_doc[c['doc_id']].append(c)
+    selected={r['doc_id'] for r in rows if r['decision']=='RELEVANT'}
+    if not set(by_doc)<=selected:raise RuntimeError('SUMMARY_SELECTION_SCOPE')
+    if not by_doc:return render(rows,units)
+    parts=[];sources=[];summary_docs=[]
+    for r in rows:
+        if r['decision']!='RELEVANT':continue
+        doc=r['doc_id']
+        if doc in by_doc:
+            preview=preview_fn('GUARDED_SYNTHETIC_ANSWER',by_doc[doc],units,document_wise=True)
+            ids=list(dict.fromkeys(i for c in preview['sources'] for i in c['evidence_ids']))
+            anchors=list(dict.fromkeys(i for c in preview['sources'] for i in c.get('identity_context_ids',[])))
+            if not ids or not preview['parts']:raise RuntimeError('SUMMARY_EMPTY')
+            parts.append('문서 '+doc+'\n'+'\n'.join(preview['parts']))
+            sources.append(dict(doc_id=doc,evidence_ids=ids,identity_context_ids=anchors,source_type='HCX_VERIFIED_SUMMARY'))
+            summary_docs.append(doc)
+        else:
+            excerpt=render([r],units)
+            if excerpt is None:raise RuntimeError('SUMMARY_FALLBACK_SCOPE')
+            parts.append('요약 미확인 — '+excerpt['message'].split('\n\n',1)[1])
+            sources.extend(excerpt['sources'])
+    return dict(message='조회된 문서의 검증된 요약과, 요약을 확인하지 못한 문서의 가명처리 원문 발췌를 구분하여 제공합니다.\n\n'+'\n\n'.join(parts),sources=sources,summary_doc_ids=summary_docs)
+
+
 def self_test():
     u=[dict(doc_id='A',id='S1',quote='제목'),dict(doc_id='A',id='S2',quote='처리 완료'),dict(doc_id='B',id='S3',quote='다른 기록')]
     x={'documents':[dict(doc_id='A',decision='RELEVANT',evidence_ids=['2','2']),dict(doc_id='B',decision='IRRELEVANT',evidence_ids=[])]}
@@ -112,6 +140,13 @@ def self_test():
     validate({'documents':[]},u,diag)
     assert set(diag)=={'A','B'}
     assert json.loads(req['messages'][1]['content'])['documents'][0]['evidence'][1]['id']=='2'
+    rows=[dict(doc_id='A',decision='RELEVANT',evidence_ids=['S2']),dict(doc_id='B',decision='RELEVANT',evidence_ids=['S3'])]
+    def preview(status,claims,units,**kw):
+        return dict(parts=['검증된 요약'],sources=[dict(doc_id='A',evidence_ids=['S2'],identity_context_ids=[])])
+    hybrid=combine_summary(rows,u,[dict(doc_id='A')],preview)
+    assert hybrid['summary_doc_ids']==['A'] and [x['source_type'] for x in hybrid['sources']]==['HCX_VERIFIED_SUMMARY','HCX_SELECTED_EXCERPT']
+    assert '다른 기록' in hybrid['message'] and '검증된 요약' in hybrid['message']
+    assert combine_summary(rows,u,[],preview)==render(rows,u)
     print('V7_EVIDENCE_FIRST_SELF_TEST_PASS')
 
 
