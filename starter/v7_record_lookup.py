@@ -84,6 +84,31 @@ def exact_record_candidates(packet):
     return matched
 
 
+
+# Generic mention inventory: not a claim about a person's role, actions,
+# verified identity, or the relevance of every document to a narrower task.
+MENTION_LIST = re.compile(r"검색인물1\s*(?:(?:직원|고객|님)(?:의)?\s*)?(?:(?:이름이\s*나오는|이름이\s*등장하는|관련|언급된)\s*)?(?:문서|기록|자료)(?:를|을)?\s*(?:(?:전부|모두|다|전체)\s*)?(?:찾아\s*(?:줘|주세요)|보여\s*(?:줘|주세요)|조회(?:해\s*(?:줘|주세요))?)\s*[?.!]*\Z")
+
+def mention_inventory_intent(question):
+    q=" ".join(question.split())
+    return q=="검색인물1" or bool(MENTION_LIST.fullmatch(q))
+
+def mention_inventory(question,us):
+    if not mention_inventory_intent(question):return None
+    groups={}
+    for u in us:groups.setdefault(u["doc_id"],[]).append(u)
+    if not groups:return None
+    sources=[]
+    for doc,rows in groups.items():
+        targets=set(rows[0]["target_aliases"])
+        if not targets:return None
+        ids=[u["id"] for u in rows if targets & set(ALIAS.findall(u["quote"]))]
+        if not ids:return None
+        sources.append(dict(doc_id=doc,evidence_ids=ids[:8],identity_context_ids=ids[:8],
+                            source_type="LOCAL_MENTION_INVENTORY"))
+    return dict(message="조회된 문서에서 검색 대상의 이름이 확인되는 기록 "+str(len(sources))+"건을 찾았습니다. 문서별 언급 맥락은 아래 가명처리 문서에서 확인할 수 있습니다. 이름이 등장한다는 사실만으로 해당 인물이 모든 업무를 수행했다고 판단하지 않습니다.",sources=sources)
+
+
 def self_test():
     def u(i,d,q,t):return dict(id=i,doc_id=d,quote=q,target_aliases=t)
     a=[u("S1","A","분실 카드 접수 기록",["[D1_P1]"]),
@@ -107,6 +132,13 @@ def self_test():
     assert not exact_record_candidates(dict(packet,question=q+" 금액은 얼마야?"))
     assert local_record_lookup(q.replace("분실","지난달 분실"),a) is None
     assert local_record_lookup(q,a[:-1]+[u("S4","B","담당: 미정, 참고 [D2_P1](인물)",["[D2_P1]"])]) is None
+    assert mention_inventory_intent("검색인물1")
+    assert mention_inventory_intent("검색인물1 관련 문서 다 보여줘")
+    assert mention_inventory_intent("검색인물1 직원 이름이 나오는 문서 전부 찾아주세요")
+    assert not mention_inventory_intent("검색인물1 관련 지난달 문서 다 보여줘")
+    assert not mention_inventory_intent("검색인물1 직원이 처리한 분실 카드 접수 건 있어?")
+    assert len(mention_inventory("검색인물1",a)["sources"])==2
+    assert mention_inventory("검색인물1",a[:-1]) is None
     print("V7_RECORD_LOOKUP_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
