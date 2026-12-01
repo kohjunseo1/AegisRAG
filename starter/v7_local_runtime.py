@@ -12,13 +12,16 @@ from .v7_adaptive_relevance import features, variable_metrics
 from .v7_relevance_runtime import load, predict, select, self_test as runtime_test
 
 
-def rank_prepared(prepared, corpus, dids, mapping, ds, lex, kiwi, ce, lr):
+def rank_prepared(prepared, corpus, dids, mapping, ds, lex, kiwi, ce, lr, *, eligible_docs=None):
     qp_,qm,manifest,names,regs=prepared
     kl=lex.score(kiwi_terms(kiwi,qp_))
     dr=ranked(dids,ds,{})
     kr=ranked([d for d,v in kl.items() if v>0],kl,{})
     req,ns,exact,rs,route=corpus.conditions(manifest,names,regs)
     base,_=condition_ranks(fusion([(dr,2),(kr,1)],20),ns,req,rs,exact)
+    if eligible_docs is not None:
+        require(set(eligible_docs)<=set(dids),"FAST_RANK_SCOPE")
+        base=[d for d in base if d in eligible_docs]
     ps={};ms={}
     if qp_ and base:
         ps=dict(zip(base,ce.score([(qp_,corpus.plain[d]) for d in base])))
