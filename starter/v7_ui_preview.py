@@ -156,6 +156,15 @@ def preload():
     MODELS=dict(detector=detector,dense=Dense(4,threads),ce=LocalCE(4,threads),
                 kiwi=Kiwi(num_workers=1),lr=lr,source=source,queries=qset)
     MODELS["ce"].length_bucket=os.getenv("AEGIS_V7_CE_BUCKET","0")=="1"
+    if os.getenv("AEGIS_V7_CE_INT8","0")=="1":
+        from .v7_cpu_compare import quantize_linear
+        MODELS["ce"].model,engine,count=quantize_linear(MODELS["ce"].model)
+        emit("V7_UI_INT8_READY",engine=engine,linear_layers=count)
+    # Move the first kernel initialization out of the first user request.
+    if os.getenv("AEGIS_V7_WARMUP","0")=="1":
+        MODELS["dense"].encode(["업무 문서 검색"],"warmup")
+        MODELS["ce"].score([("업무 문서 검색","업무 문서 검색 안내")])
+        emit("V7_UI_WARMUP_COMPLETE",peak_rss_mib=peak_rss_mib())
     MODELS["gate_prune"]=os.getenv("AEGIS_V7_GATE_PRUNE","0")=="1"
     MODELS["free_query"]=os.getenv("AEGIS_V7_FREE_QUERY","0")=="1"
     emit("V7_UI_MODELS_READY",ce_length_bucket=MODELS["ce"].length_bucket,gate_prune=MODELS["gate_prune"],free_query=MODELS["free_query"],seconds=round(time.perf_counter()-started,3),
