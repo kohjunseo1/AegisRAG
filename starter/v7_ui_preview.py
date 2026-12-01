@@ -212,7 +212,7 @@ def fresh_scope(request,user,allowed,source,*,synthetic_admin=False):
 def response_for(packet,us,claims,status,decisions,timing,*,local=None):
     preview=chat_preview(status,claims,us,document_wise=True)
     if local is not None:
-        need(not claims and status in ("LOCAL_RECORD_LOOKUP","GROUNDED_EXTRACTIVE_ANSWER"),"LOCAL_LOOKUP_SCOPE")
+        need(not claims and status in ("LOCAL_RECORD_LOOKUP","GROUNDED_EXTRACTIVE_ANSWER","GROUNDED_HYBRID_ANSWER"),"LOCAL_LOOKUP_SCOPE")
         preview=local
     cited=claims if local is None else local["sources"]
     candidates=candidate_documents(us,cited,decisions)
@@ -237,7 +237,7 @@ def response_for(packet,us,claims,status,decisions,timing,*,local=None):
     return dict(answer=message,recheck={"action":"none"},masked_query=packet["question"],
         query_tokens=[],docs=docs,restored={},v7_status=status,synthetic_preview=True,
         search_candidates=candidates,answer_citations=preview["sources"],timing=timing,
-        answer_mode=local["sources"][0].get("source_type","LOCAL_RECORD_LOOKUP") if local is not None else "HCX_OR_CANDIDATES",
+        answer_mode=("HCX_HYBRID_SUMMARY" if local.get("summary_doc_ids") else local["sources"][0].get("source_type","LOCAL_RECORD_LOOKUP")) if local is not None else "HCX_OR_CANDIDATES",
         answer_authorized=False,restore_authorized=False)
 
 
@@ -350,6 +350,7 @@ def chat(request,text,conversation_id=None):
         if packet is None or packet["status"]!="LOCAL_CONTEXT_READY":
             result=empty(packet["status"] if packet else "QUERY_NOT_READY")
             result["conversation_mode"]=conversation_mode
+            result["retrieval_diagnostics"]=packet.get("retrieval_diagnostics",{}) if packet else {}
             return result
         sanitize_start=time.perf_counter()
         if focus is not None:
@@ -404,12 +405,26 @@ def chat(request,text,conversation_id=None):
                     selection_audit["final"]=final
                     decisions={row["doc_id"]:row["decision"] for row in final}
                     local=render(final,focused_units)
+                    if local is not None and os.getenv("AEGIS_V7_GROUNDED_SUMMARY","0")=="1":
+                        from .v7_evidence_first import combine_summary
+                        selected_docs={r["doc_id"] for r in final if r["decision"]=="RELEVANT"}
+                        summary_units=[u for u in focused_units if u["doc_id"] in selected_docs]
+                        if fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):
+                            try:
+                                ss,sc,sr,sd,sv,sl=document_answer(packet["question"],summary_units,detector,attempt,trace,compact=True,interactive=True)
+                                sc,display_errors=verified_display_claims(sc,summary_units,detector)
+                                selection_audit["summary"]=dict(status=ss,rejections=sr,display_rejections=len(display_errors),verified_doc_ids=sorted({c["doc_id"] for c in sc}),decisions=sd.get("document_decisions",{}))
+                                local=combine_summary(final,focused_units,sc,chat_preview) or local
+                            except Exception:
+                                selection_audit["summary"]=dict(status="SUMMARY_FALLBACK")
+                        else:
+                            return empty("NO_RETRIEVAL")
                     if local is not None and contains_config_secret(local["message"]):
                         local=None
                         reject["EXTRACT_SECRET_GUARD"]=1
                         status="OUTPUT_RESCAN_REVIEW"
                     else:
-                        status="GROUNDED_EXTRACTIVE_ANSWER" if local is not None else "MODEL_NO_EVIDENCE"
+                        status=("GROUNDED_HYBRID_ANSWER" if local.get("summary_doc_ids") else "GROUNDED_EXTRACTIVE_ANSWER") if local is not None else "MODEL_NO_EVIDENCE"
                 except Exception as exc:
                     reason=str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r"[A-Z0-9_]+",str(exc)) else "EXTRACT_STAGE_ERROR"
                     reject[reason]=1
@@ -441,11 +456,13 @@ def chat(request,text,conversation_id=None):
                     total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts,peak_rss_mib=peak_rss_mib())
         response=response_for(packet,us,claims,status,decisions,timing,local=local)
         response["conversation_mode"]=conversation_mode
+        response["retrieval_diagnostics"]=packet.get("retrieval_diagnostics",{})
         response["answer_diagnostics"]=dict(rejection_counts=reject,document_decisions=decisions,
             pre_semantic_review_doc_ids=sorted({c["doc_id"] for rv in reviews for c in rv.get("candidates",[])}),
             pre_display_doc_ids=sorted(before_display),display_rejection_count=len(display_reject),
             exact_condition_documents=sum(bool(d.get("matched_value_aliases")) for d in packet["documents"]),
-            selection_audit=selection_audit)
+            selection_audit=selection_audit,
+            document_targets={d["doc_id"]:dict(target_aliases=d["target_aliases"],matched_value_aliases=d.get("matched_value_aliases",[])) for d in packet["documents"]})
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
              citations=len(response["answer_citations"]),**timing,restore_authorized=False)
         return response
