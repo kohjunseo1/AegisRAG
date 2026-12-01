@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from starlette.concurrency import run_in_threadpool
 
 os.environ.setdefault("SEARCH_MODE", "v3")
+V7_SYNTHETIC_UI = os.getenv("AEGIS_V7_SYNTHETIC_UI") == "1"
 
 import requests
 from fastapi import FastAPI, Request, HTTPException
@@ -44,6 +45,13 @@ def _preload_v6():
 
 @asynccontextmanager
 async def lifespan(app):
+    if V7_SYNTHETIC_UI:
+        # Explicit isolated BUILDING-mode preview. Never migrate, activate, or
+        # fall back to legacy V6 on this path.
+        from starter.v7_ui_preview import preload
+        await run_in_threadpool(preload)
+        yield
+        return
     await run_in_threadpool(migrate)
     # .env 의 HMAC_KEY 와 DATA_VERSION 이 짝이 맞지 않으면 시작하지 않습니다. (키 교체 중 잘못된 설정 차단)
     await run_in_threadpool(verify_runtime)
@@ -93,12 +101,27 @@ def start(request: Request):
 
 @app.get("/api/info")
 def info():
+    if V7_SYNTHETIC_UI:
+        return {"search_mode":"V7 합성 테스트 · Adaptive", "embed_model":"BAAI/bge-m3",
+                "llm_model":"HCX-007", "data_version":config.DATA_VERSION, "synthetic_preview":True}
     return {"search_mode": SEARCH_MODE, "embed_model": config.EMBED_MODEL, "llm_model": config.LLM_MODEL,
             "data_version": config.DATA_VERSION}
 
 
 @app.post("/api/chat")
 def chat(req: Ask, request: Request):            # 일반 def → FastAPI가 스레드에서 실행 (탐지·API 호출이 블로킹이라)
+    if V7_SYNTHETIC_UI:
+        from starter.v7_ui_preview import chat as v7_chat
+        try:
+            return v7_chat(request,req.query)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            # No raw query, PII, provider body or credentials in server logs.
+            import re
+            code=str(exc) if type(exc) is RuntimeError and re.fullmatch("[A-Z0-9_]+",str(exc)) else type(exc).__name__
+            print("V7_UI_CHAT_FAILED",code,flush=True)
+            return {"error":"V7 합성 테스트 처리에 실패했습니다. 서버의 오류 코드를 확인해 주세요."}
     user, allowed = chat_access(request)
     if not allowed:
         raise HTTPException(403, '검색 가능한 확정 문서가 없습니다. 직원·팀·문서 권한을 확인하세요.')
@@ -165,6 +188,8 @@ window.fetch=async function(input,options={}){if(typeof input==='string'&&input=
 if(!businessCsrf){const r=await originalFetch('/api/me',{cache:'no-store'});if(!r.ok){location.href='/login';throw Error('로그인이 필요합니다.')}businessCsrf=(await r.json()).csrf}
 options={...options,headers:{...options.headers,'X-CSRF-Token':businessCsrf}};}
 const response=await originalFetch(input,options);if(typeof input==='string'&&input==='/api/chat'&&!response.ok){let d;try{d=await response.clone().json()}catch{}return new Response(JSON.stringify({error:d?.detail||'요청을 처리하지 못했습니다.'}),{status:200,headers:{'Content-Type':'application/json'}})}return response};</script>"""
+    if V7_SYNTHETIC_UI:
+        bootstrap += '<style>label:has(#k){display:none}</style>'
     with open(path, encoding='utf-8') as handle:
         html = handle.read()
     return HTMLResponse(html.replace('<head>', '<head>' + bootstrap, 1), headers={'Cache-Control': 'no-store'})
@@ -173,6 +198,8 @@ const response=await originalFetch(input,options);if(typeof input==='string'&&in
 @app.middleware('http')
 async def business_headers(request, call_next):
     import psycopg
+    if V7_SYNTHETIC_UI and (request.client is None or request.client.host not in ('127.0.0.1','::1')):
+        return JSONResponse({'detail':'로컬 합성 테스트 전용입니다.'},status_code=403)
     try:
         response = await call_next(request)
     except (psycopg.Error, FileNotFoundError):
