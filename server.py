@@ -71,6 +71,7 @@ START = os.path.join(WEB_DIR, "start.html")   # 로그인 후 시작 화면 (챗
 class Ask(BaseModel):
     query: str
     k: int = 3
+    conversation_id: str | None = None
 
 
 @app.get("/")
@@ -113,7 +114,7 @@ def chat(req: Ask, request: Request):            # 일반 def → FastAPI가 스
     if V7_SYNTHETIC_UI:
         from starter.v7_ui_preview import chat as v7_chat
         try:
-            return v7_chat(request,req.query)
+            return v7_chat(request,req.query,req.conversation_id)
         except HTTPException:
             raise
         except Exception as exc:
