@@ -51,7 +51,7 @@ def main():
     plan=[('Q002',queries['Q002'],'Q002','NEW_TOPIC',[r'승인',r'500\s*만',r'1[,]?200\s*만',date]),
           ('FOLLOWUP_DATE','적용일은 언제야?','Q002','DETAIL',[date]),
           ('Q010',queries['Q010'],'Q010','NEW_TOPIC',[r'포인트\s*소멸',r'처리\s*중']),
-          ('Q004',queries['Q004'],'Q004','NEW_TOPIC',[]),
+          ('Q004',queries['Q004'],'Q004','NEW_TOPIC',[r'포인트\s*소멸',r'처리\s*중',r'앱\s*로그인\s*오류',r'처리\s*완료']),
           ('Q016',queries['Q016'],'Q016','NEW_TOPIC',[r'9\s*건']),
           ('FREE_QUERY','김성호 직원이 담당한 보이스피싱 피해 접수 기록 있나요?','Q016','NEW_TOPIC',[r'9\s*건']),
           ('RETRY','다시 조회해줘','Q016','RETRY',[r'9\s*건'])]
