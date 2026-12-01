@@ -134,18 +134,31 @@ class LocalCE:
         emit("RR_MODEL_READY",repo=RR_REPO,revision=RR_REV,device="cpu")
     def score(self,pairs):
         if not pairs:return []
-        t=time.perf_counter();out=[]
+        t=time.perf_counter();out=[0.0]*len(pairs)
+        # Optional synthetic UI experiment: preserve every pair, checkpoint,
+        # tokenization, truncation, and original score ordering; only batch
+        # together similar sequence lengths to reduce padding computation.
+        bucket=getattr(self,"length_bucket",False)
+        order=list(range(len(pairs)))
+        if bucket:
+            raw=self.tokenizer([q for q,d in pairs],[d for q,d in pairs],truncation=False,verbose=False)
+            lengths=[len(x) for x in raw["input_ids"]]
+            self.truncated+=sum(n>512 for n in lengths)
+            order.sort(key=lambda i:(min(lengths[i],512),i))
         with self.torch.inference_mode():
-            for i in range(0,len(pairs),self.batch):
-                p=pairs[i:i+self.batch];q=[x[0] for x in p];d=[x[1] for x in p]
-                raw=self.tokenizer(q,d,truncation=False,verbose=False)
-                self.truncated+=sum(len(x)>512 for x in raw["input_ids"])
+            for i in range(0,len(order),self.batch):
+                ix=order[i:i+self.batch];p=[pairs[j] for j in ix];q=[x[0] for x in p];d=[x[1] for x in p]
+                if not bucket:
+                    raw=self.tokenizer(q,d,truncation=False,verbose=False)
+                    self.truncated+=sum(len(x)>512 for x in raw["input_ids"])
                 z=self.tokenizer(q,d,padding=True,truncation="only_second",max_length=512,return_tensors="pt")
+                self.padded_tokens=getattr(self,"padded_tokens",0)+int(z["input_ids"].numel())
                 scores=self.model(**z).logits.reshape(-1).tolist()
                 require(len(scores)==len(p) and all(math.isfinite(v) for v in scores),"RR_INVALID_SCORES")
-                out.extend(scores)
+                for j,v in zip(ix,scores):out[j]=v
         self.pairs+=len(pairs);self.seconds+=time.perf_counter()-t
         return out
+
 
 def rerank_modes(base,ce,plain_q,marked_q,plain_docs,marked_docs,conditions,route,k,has_text):
     # Preserve high performing exact identifier/address routes. No qid or
