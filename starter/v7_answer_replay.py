@@ -668,8 +668,54 @@ def document_request(payload,*,compact=False):
     req["response_format"]["json_schema"]["schema"]={"type":"object","properties":{"documents":{"type":"array","items":row}},"required":["documents"],"additionalProperties":False}
     return req
 
+def parse_compact_batch(raw,us,detector):
+    """Isolate bad rows and bad claims; do not relax citation/privacy checks."""
+    x=parse_object(raw,max_chars=40000);groups=defaultdict(list)
+    for u in us:groups[u["doc_id"]].append(u)
+    need(set(x)=={"documents"} and isinstance(x["documents"],list) and len(x["documents"])<=40,"DOCWISE_OUTPUT_SCHEMA")
+    by_doc=defaultdict(list);reject=Counter();items=[];decisions={};valid={}
+    for row in x["documents"]:
+        if not isinstance(row,dict) or not isinstance(row.get("doc_id"),str) or row["doc_id"] not in groups:
+            reject["DOCWISE_OUTPUT_SCOPE"]+=1;continue
+        by_doc[row["doc_id"]].append(row)
+    for d in groups:
+        rows=by_doc[d]
+        if len(rows)!=1:
+            reject["DOCWISE_MISSING_OR_DUPLICATE"]+=1;decisions[d]="UNCERTAIN";continue
+        row=rows[0]
+        if set(row)!={"doc_id","decision","claims"} or row["decision"] not in ("RELEVANT","IRRELEVANT","UNCERTAIN") or not isinstance(row["claims"],list):
+            reject["DOCWISE_OUTPUT_SCHEMA"]+=1;decisions[d]="UNCERTAIN";continue
+        decision=row["decision"];cs=row["claims"];decisions[d]=decision
+        if decision!="RELEVANT":
+            if cs:reject["DOCWISE_CONTRADICTORY_DECISION"]+=1;decisions[d]="UNCERTAIN"
+            continue
+        if not cs:
+            reject["DOCWISE_EMPTY_RELEVANT"]+=1;continue
+        # A model may produce three useful short claims despite the requested two.
+        # Bound work without throwing away other documents or valid claims.
+        if len(cs)>4:reject["DOCWISE_CLAIM_CAP"]+=len(cs)-4
+        out=[];seen=set()
+        for c in cs[:4]:
+            diag={}
+            try:
+                good,bad=synthesis_guard(json.dumps({"claims":[c]},ensure_ascii=False),
+                    groups[d],detector,diag,contextual=True,document_wise=True,compact=True)
+            except RuntimeError as e:
+                code=str(e) if re.fullmatch("[A-Z0-9_]+",str(e)) else "DOCWISE_CLAIM_ERROR"
+                reject[code]+=1;continue
+            reject.update(bad);items.extend(dict(item,doc_id=d) for item in diag.get("items",[]))
+            for claim in good:
+                key=(claim["answer"],tuple(claim["evidence_ids"]))
+                if key not in seen:seen.add(key);out.append(claim)
+        valid[d]=out
+    # Keep at least the first valid claim from every document before extras.
+    claims=[valid[d][i] for i in range(4) for d in groups if i<len(valid.get(d,[]))]
+    if len(claims)>40:reject["DOCWISE_REVIEW_CAP"]+=len(claims)-40
+    return claims[:40],reject,dict(raw_claim_count=len(items),items=items,document_decisions=decisions)
+
 def parse_document_batch(raw,us,detector,*,compact=False):
-    x=parse_object(raw,max_chars=40000 if compact else 10000);groups=defaultdict(list)
+    if compact:return parse_compact_batch(raw,us,detector)
+    x=parse_object(raw);groups=defaultdict(list)
     for u in us:groups[u["doc_id"]].append(u)
     need(set(x)=={"documents"} and isinstance(x["documents"],list) and len(x["documents"])==len(groups),"DOCWISE_OUTPUT_SCHEMA")
     seen=set();claims=[];reject=Counter();items=[];decisions={}
@@ -853,7 +899,7 @@ def call_hcx(question,us,on_attempt,*,synthesis=False,repair=False,probe_plain=F
         body={"model":"HCX-007","temperature":0,"reasoning_effort":"none",
               "max_completion_tokens":128,"messages":[{"role":"user","content":"가상 사례: 카드 재발급 신청이 접수되었습니다. 접수됐나요?"}]}
     elif probe:body["max_completion_tokens"]=128
-    emit("V7_HCX_REQUEST_META",mode="semantic_review" if review_candidates is not None else "plain_probe" if probe_plain else "structured_probe" if probe else "contextual_synthesis" if contextual else "synthesis" if synthesis else "excerpt",
+    emit("V7_HCX_REQUEST_META",mode="semantic_review" if review_candidates is not None else "plain_probe" if probe_plain else "structured_probe" if probe else "compact_synthesis" if compact else "document_synthesis" if document_wise else "contextual_synthesis" if contextual else "synthesis" if synthesis else "excerpt",
          max_completion_tokens=body["max_completion_tokens"],
          request_bytes=len(json.dumps(body,ensure_ascii=False).encode()),evidence_units=len(us))
     waited=0
@@ -1016,6 +1062,13 @@ def self_test():
     val=u+[dict(id="S3",doc_id="A",quote="[D1_V1](계좌번호) 기재",target_aliases=["[D1_P1]"])]
     cc,rr=synthesis_guard(json.dumps({"claims":[{"answer":"[D1_V1] 기재","evidence_ids":["S3"]}]}),val,Fake(),contextual=True,document_wise=True,compact=True)
     assert not cc and rr=={"OUTPUT_REFERENCE_SCOPE":1}
+    mixed={"documents":[{"doc_id":"A","decision":"RELEVANT","claims":[
+        {"answer":"처리 완료","evidence_ids":["S2"]},
+        {"answer":"상담 접수","evidence_ids":["S1"]},
+        {"answer":"처리","evidence_ids":["S99"]}]},
+        {"doc_id":"B","decision":"RELEVANT","claims":[]}]}
+    cc,rr,dd=parse_document_batch(json.dumps(mixed),docs2,Fake(),compact=True)
+    assert len(cc)==2 and rr["OUTPUT_EVIDENCE_ID"]==1 and rr["DOCWISE_EMPTY_RELEVANT"]==1
     print("V7_COMPACT_ANSWER_SELF_TEST_PASS",flush=True)
     # Demonstrate the known semantic gap: an existing citation can still
     # be attached to a false claim. A structural pass is not semantic approval.
