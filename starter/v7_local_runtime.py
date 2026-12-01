@@ -57,6 +57,7 @@ def self_test():
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--self-test',action='store_true')
+    p.add_argument('--identity-shadow',action='store_true',help='Compare provisional identity-filtered ranks; no answer authorization')
     p.add_argument('--queries',type=Path)
     p.add_argument('--gold',type=Path,help='Optional development regression only, read after retrieval')
     p.add_argument('--limit',type=int,default=0)
@@ -85,6 +86,11 @@ def main():
         cur.execute("SELECT note FROM auth.data_version WHERE version='v1'");require(cur.fetchone()[0]=='V7 BGE-M3 indexed; runtime disabled pending integration','BGE_INDEX_GUARD')
         cur.execute("SELECT c.doc_id,c.embedding::text FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id WHERE d.privacy_status='READY' ORDER BY c.doc_id");vectors={d:json.loads(v) for d,v in cur.fetchall()};require(set(vectors)==allowed,'VECTOR_SCOPE')
         cur.execute('SELECT doc_id,mention_token,candidate_group_id,name_token,evidence FROM vault.person_mention WHERE doc_id=ANY(%s)',(sorted(allowed),));ev=Evidence(cur.fetchall(),mapping,allowed)
+        if a.identity_shadow:
+            from .v7_reer_registry import META, POLICY, decide_candidate
+            cur.execute("SELECT evidence->%s FROM vault.person_mention WHERE doc_id=ANY(%s) AND mention_token IS NOT NULL",(META,sorted(allowed)))
+            provenance=[r[0] for r in cur.fetchall()]
+            require(len(provenance)==len(ev.mentions) and all(isinstance(x,dict) and x.get('policy')==POLICY and x.get('status')=='PROVISIONAL' and x.get('restore_authorized') is False and x.get('external_transfer_approved') is False and x.get('artifact_sha256') for x in provenance) and len({x['artifact_sha256'] for x in provenance})==1,'REER_REGISTRY_REQUIRED')
         cur.execute('SELECT count(*) FROM vault.person');person_count=cur.fetchone()[0]
         cur.execute('SELECT status,count(*) FROM vault.person_mention GROUP BY status');mention_states=dict(cur.fetchall())
         cur.execute('SELECT count(*) FROM vault.person_mention WHERE pid IS NOT NULL');linked_mentions=cur.fetchone()[0]
@@ -121,13 +127,20 @@ def main():
     from kiwipiepy import Kiwi
     kiwi=Kiwi(num_workers=1);lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids});dense=Dense(a.batch,a.threads);dv=np.asarray([vectors[d] for d in dids],dtype=np.float32);require(dv.shape==(len(dids),1024) and np.isfinite(dv).all(),'VECTOR_SHAPE');qids=sorted(prepared);qv=dense.encode([prepared[q][0] for q in qids],'query');scores=qv@dv.T;del dense,qv;gc.collect();ce=LocalCE(a.batch,a.threads)
     ranks={m:{q:[] for q,_ in qs} for m in ('BASE','RR4_FULL_CE','LR_SELECTED')}
+    identity_states=Counter();shadow={q:[] for q,_ in qs}
+    if a.identity_shadow:identity_states['QUERY_NOT_READY']=len(qs)-len(qids)
     started=time.perf_counter()
     for i,q in enumerate(qids):
         ds=dict(zip(dids,map(float,scores[i])))
         base,rr4,selected=rank_prepared(prepared[q],corpus,dids,mapping,ds,lex,kiwi,ce,lr)
         for m,r in zip(ranks,(base,rr4,selected)):ranks[m][q]=r
+        if a.identity_shadow:
+            status,shadow[q]=decide_candidate(ev,prepared[q],selected,allowed)
+            identity_states[status]+=1
         emit('V7_RUNTIME_PROGRESS',done=i+1,total=len(qids),candidates=len(base),selected=len(selected),ce_pairs=ce.pairs)
     emit('V7_RUNTIME_COMPLETE',queries=len(qs),query_status=dict(states),ranked=len(qids),mean_selected=sum(map(len,ranks['LR_SELECTED'].values()))/len(qs),empty_selected=sum(not v for v in ranks['LR_SELECTED'].values()),ce_pairs=ce.pairs,ranking_seconds=round(time.perf_counter()-started,2),db_writes=False,external_model_calls=False,answer_authorized=False)
+    if a.identity_shadow:
+        emit('V7_IDENTITY_SHADOW_COMPLETE',states=dict(identity_states),queries=len(qs),selected=sum(map(len,shadow.values())),answer_authorized=False,restore_authorized=False,db_writes=False)
     if a.gold:
         gold={};confusable={};ids=set(ranks['BASE'])
         for line in a.gold.read_text(encoding='utf-8-sig').splitlines():
@@ -137,6 +150,8 @@ def main():
                 require(q not in gold,'DUP_GOLD');gold[q]=set(r['relevant_doc_ids']);confusable[q]=set(r.get('confusable_doc_ids',[]))
         require(set(gold)==ids,'GOLD_SCOPE')
         emit('V7_RUNTIME_DEV_REGRESSION',scope='development_only_in_sample_LR_not_crossfit',fixed=metrics(ranks,gold,confusable),adaptive=variable_metrics(ranks['LR_SELECTED'],gold,confusable))
+        if a.identity_shadow:
+            emit('V7_IDENTITY_SHADOW_EVAL',scope='development_only_provisional_group_filter_not_answer_accuracy',fixed=metrics({'SHADOW':shadow},gold,confusable),adaptive=variable_metrics(shadow,gold,confusable),states=dict(identity_states),answer_authorized=False)
 
 if __name__=='__main__':
     try:main()
