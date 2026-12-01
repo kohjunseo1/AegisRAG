@@ -333,7 +333,7 @@ async function loadMe(){
   if (me.must_change_password){ location.replace("/login"); return null; }  // 첫 비밀번호 변경 전
   staffCsrf = me.csrf;
   const team = [me.team_id, me.position_code].filter(Boolean).join(" ") || "팀 미지정";
-  document.getElementById("me").textContent = `👤 ${me.login_id} · ${team} · 검색: ${SCOPE[me.search_scope] || me.search_scope}`;
+  document.getElementById("me").textContent = `👤 ${me.login_id} · ${team} · 검색: ${me.synthetic_admin_preview ? "전체 합성 READY 문서 (테스트 전용)" : (SCOPE[me.search_scope] || me.search_scope)}`;
   return me;
 }
 // 서버 오류 문구를 직원이 이해하기 쉬운 말로 바꿉니다.
