@@ -170,6 +170,13 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
             emit("V7_FAST_GATE",allowed=len(dids),eligible=0,status=early["status"])
             return status,early
         eligible={d["doc_id"] for d in early["documents"]}
+        from .v7_exact_lookup import exact_value_intent
+        if (not prepared[3] and not prepared[4] and len(prepared[2])==1
+                and prepared[2][0]["label"]!="person" and exact_value_intent(early["question"])
+                and len(eligible)<=20 and all(d.get("matched_value_aliases") for d in early["documents"])):
+            early["exact_inventory"]=True
+            emit("V7_FAST_EXACT_VALUE",documents=len(eligible),ce_pairs=0)
+            return status,early
         from .v7_record_lookup import exact_record_candidates,mention_inventory_intent
         # Exhaustive mention listing is not a relevance classification task.
         # Keep strict full-scope identity resolution; never infer a person's role.
