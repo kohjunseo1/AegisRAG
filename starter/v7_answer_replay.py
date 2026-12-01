@@ -1189,7 +1189,8 @@ def main():
             packet,rescan=sanitize_packet(packet,detector,document_wise=a.document_wise)
             emit("V7_INPUT_RESCAN",qid=r["qid"],reports=rescan,passed=packet is not None)
             if packet is not None and a.quality_audit:
-                contexts[r["qid"]]=dict(question=packet["question"],evidence=units(packet))
+                us=units(packet)
+                contexts[r["qid"]]=dict(question=packet["question"],evidence=us)
             if packet is None:status="INPUT_RESCAN_REVIEW"
             elif not a.synthetic_hcx:status="LOCAL_VALIDATED_NO_EGRESS"
             elif hcx_limited:status="HCX_RATE_LIMIT_DEFERRED"
