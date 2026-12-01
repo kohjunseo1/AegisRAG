@@ -49,10 +49,35 @@ def local_record_lookup(question,us):
                             recorded_role=role))
         titles.append(title)
     # Scope the statement to the retrieved records, not the entire DB.
-    message="조회된 문서에서 요청하신 업무와 관련하여 해당 인물이 담당자 또는 작성자로 기재된 기록 "+str(len(sources))+"건을 확인했습니다."
+    role_name="작성자" if all(x["recorded_role"]=="작성자" for x in sources) else "담당자"
+    message="조회된 문서에서 제목과 "+role_name+" 항목이 요청하신 내용과 일치하는 기록 "+str(len(sources))+"건을 확인했습니다."
     if len(set(titles))==1:message+="\n\n문서 유형: "+titles[0]
     message+="\n\n아래 문서 목록에서 개별 기록을 확인하실 수 있습니다."
     return dict(message=message,sources=sources)
+
+
+def exact_record_candidates(packet):
+    """Fast exact-title listing route, only for a whole-query match.
+
+    No ignored date/amount/negative/extra conditions. A nonmatching title is
+    not declared irrelevant to general semantic questions. This route answers
+    a narrower literal record lookup, not a semantic completeness guarantee.
+    """
+    q=" ".join(packet["question"].split())
+    if FACT.search(q):return []
+    prefix=r"검색인물1\s*(?:직원(?:이|가|의)?\s*)?(?:처리한|담당한|작성한)\s*"
+    end=r"\s*(?:관련\s*)?(?:기록|문서|내역|자료|사례|보고서|건)?\s*(?:있어|있나요|있습니까|있나|있는지|찾아(?:주세요|줘)?|조회(?:해\s*주세요|해줘)?|보여(?:주세요|줘)?)\s*[?.!]*"
+    matched=[]
+    for d in packet["documents"]:
+        parts=[p.strip() for p in re.split(r"\n+|(?<=[.!?。])\s+",d["text"]) if p.strip()]
+        if not parts:continue
+        title=parts[0]
+        if not SAFE_TITLE.fullmatch(title):continue
+        subject=TITLE_END.sub("",title).strip()
+        if len(subject.split())<2 or not re.fullmatch(prefix+re.escape(subject)+end,q):continue
+        us=[dict(id="S"+str(i+1),doc_id=d["doc_id"],quote=p,target_aliases=d["target_aliases"]) for i,p in enumerate(parts)]
+        if local_record_lookup(q,us):matched.append(d["doc_id"])
+    return matched
 
 
 def self_test():
@@ -69,6 +94,13 @@ def self_test():
     assert local_record_lookup(q,a[:-1]+[u("S4","B","담당자: [D2_P2](인물)",["[D2_P1]"])]) is None
     assert local_record_lookup(q,a[:-1]+[u("S4","B","작성자: [D2_P1](인물)",["[D2_P1]"])]) is None
     assert local_record_lookup(q,a[:2]+[u("S3","B","다른 업무 접수 기록",["[D2_P1]"]),a[3]]) is None
+    packet=dict(question=q,documents=[
+        dict(doc_id="A",text="분실 카드 접수 기록\n담당: [D1_P1](인물)",target_aliases=["[D1_P1]"]),
+        dict(doc_id="B",text="다른 업무 접수 기록\n담당: [D2_P1](인물)",target_aliases=["[D2_P1]"])])
+    assert exact_record_candidates(packet)==["A"]
+    assert not exact_record_candidates(dict(packet,question=q.replace("분실","지난달 분실")))
+    assert not exact_record_candidates(dict(packet,question=q.replace("있어","없어")))
+    assert not exact_record_candidates(dict(packet,question=q+" 금액은 얼마야?"))
     print("V7_RECORD_LOOKUP_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
