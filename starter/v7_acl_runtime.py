@@ -46,7 +46,22 @@ def eligible_scope(user):
     return ("owner_employee_id",user["employee_id"]) if scope=="OWN" else ("team_id",user["team_id"])
 
 
-def ready_scope(cur,user,team_allowed):
+def synthetic_admin_enabled(user):
+    """Explicit local test privilege; never a persisted business policy."""
+    if not (os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1" and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1"
+            and user.get("role_code")=="ADMIN" and user.get("can_manage_users") is True
+            and user.get("status")=="ACTIVE" and user.get("must_change_password") is False):
+        return False
+    target_guard()
+    return True
+
+
+def ready_scope(cur,user,team_allowed,*,synthetic_admin=False):
+    if synthetic_admin:
+        need(synthetic_admin_enabled(user),"SYNTHETIC_ADMIN_REQUIRED")
+        if not team_allowed:return set()
+        cur.execute("SELECT document_id FROM rag.document_info WHERE privacy_status='READY' AND document_id=ANY(%s)",(sorted(team_allowed),))
+        return {r[0] for r in cur.fetchall()}
     criterion=eligible_scope(user)
     if not criterion or not team_allowed:return set()
     col,value=criterion
@@ -67,7 +82,7 @@ class ScopedCorpus:
     views: dict
 
 
-def load_scope(user,team_allowed):
+def load_scope(user,team_allowed,*,synthetic_admin=False):
     """Internal only: team_allowed must originate from business_admin.chat_access.
     Uses separate existing DB roles. No migration role or global vault lookup.
     """
@@ -78,11 +93,11 @@ def load_scope(user,team_allowed):
     import numpy as np
     with rag_conn() as conn,conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        allowed=ready_scope(cur,user,team_allowed)
+        allowed=ready_scope(cur,user,team_allowed,synthetic_admin=synthetic_admin)
         if not allowed:return None
         cur.execute("SELECT c.chunk_id,c.doc_id,c.chunk_idx,c.masked_text,c.tokens,c.mention_text,c.embedding::text "
                     "FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id "
-                    "WHERE d.privacy_status='READY' AND d.metadata_status='CONFIRMED' "
+                    "WHERE d.privacy_status='READY' "+("" if synthetic_admin else "AND d.metadata_status='CONFIRMED' ")+
                     "AND c.doc_id=ANY(%s) ORDER BY c.doc_id,c.chunk_idx",(sorted(allowed),))
         cr=cur.fetchall()
     need({r[1] for r in cr}==allowed,"ACL_CHUNK_SCOPE")
