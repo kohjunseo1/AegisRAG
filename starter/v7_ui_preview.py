@@ -357,7 +357,7 @@ def chat(request,text,conversation_id=None):
         packet,reports=sanitize_packet(packet,detector,document_wise=True)
         sanitize_seconds=time.perf_counter()-sanitize_start
         if packet is None:return empty("INPUT_RESCAN_REVIEW")
-        us=units(packet);claims=[];decisions={};attempts=0;trace=[]
+        us=units(packet);claims=[];decisions={};attempts=0;trace=[];reject={};reviews=[]
         if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         def attempt():
             nonlocal attempts
@@ -390,6 +390,7 @@ def chat(request,text,conversation_id=None):
         if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         answer_seconds=time.perf_counter()-answer_start
         display_start=time.perf_counter()
+        before_display={c["doc_id"] for c in claims}
         claims,display_reject=verified_display_claims(claims,us,detector)
         if display_reject:
             status="GUARDED_SYNTHETIC_PARTIAL_ANSWER" if claims else "OUTPUT_RESCAN_REVIEW"
@@ -403,6 +404,10 @@ def chat(request,text,conversation_id=None):
                     total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts,peak_rss_mib=peak_rss_mib())
         response=response_for(packet,us,claims,status,decisions,timing,local=local)
         response["conversation_mode"]=conversation_mode
+        response["answer_diagnostics"]=dict(rejection_counts=reject,document_decisions=decisions,
+            pre_semantic_review_doc_ids=sorted({c["doc_id"] for rv in reviews for c in rv.get("candidates",[])}),
+            pre_display_doc_ids=sorted(before_display),display_rejection_count=len(display_reject),
+            exact_condition_documents=sum(bool(d.get("matched_value_aliases")) for d in packet["documents"]))
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
              citations=len(response["answer_citations"]),**timing,restore_authorized=False)
         return response
