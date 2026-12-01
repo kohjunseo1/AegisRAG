@@ -212,7 +212,7 @@ def fresh_scope(request,user,allowed,source,*,synthetic_admin=False):
 def response_for(packet,us,claims,status,decisions,timing,*,local=None):
     preview=chat_preview(status,claims,us,document_wise=True)
     if local is not None:
-        need(not claims and status=="LOCAL_RECORD_LOOKUP","LOCAL_LOOKUP_SCOPE")
+        need(not claims and status in ("LOCAL_RECORD_LOOKUP","GROUNDED_EXTRACTIVE_ANSWER"),"LOCAL_LOOKUP_SCOPE")
         preview=local
     cited=claims if local is None else local["sources"]
     candidates=candidate_documents(us,cited,decisions)
@@ -357,7 +357,7 @@ def chat(request,text,conversation_id=None):
         packet,reports=sanitize_packet(packet,detector,document_wise=True)
         sanitize_seconds=time.perf_counter()-sanitize_start
         if packet is None:return empty("INPUT_RESCAN_REVIEW")
-        us=units(packet);claims=[];decisions={};attempts=0;trace=[];reject={};reviews=[]
+        us=units(packet);claims=[];decisions={};attempts=0;trace=[];reject={};reviews=[];selection_audit={}
         if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         def attempt():
             nonlocal attempts
@@ -381,8 +381,30 @@ def chat(request,text,conversation_id=None):
             from .v7_row_evidence import project_rows
             focused_units,omitted=project_rows(us)
             emit("V7_UI_EVIDENCE_PROJECTION",original_units=len(us),focused_units=len(focused_units),excluded_other_person_rows=omitted)
-            status,claims,reject,diag,reviews,limited=document_answer(packet["question"],focused_units,detector,attempt,trace,compact=True,interactive=True)
-            decisions=diag.get("document_decisions",{})
+            if os.getenv("AEGIS_V7_EVIDENCE_FIRST","0")=="1":
+                from .v7_evidence_first import validate,render
+                from .v7_answer_replay import call_hcx,parse_object
+                try:
+                    first=validate(parse_object(call_hcx(packet["question"],focused_units,attempt,interactive=True,extractive=True),max_chars=40000),focused_units)
+                    selection_audit["first"]=first
+                    final=validate(parse_object(call_hcx(packet["question"],focused_units,attempt,interactive=True,extractive=True,prior_selection=first),max_chars=40000),focused_units)
+                    selection_audit["final"]=final
+                    decisions={row["doc_id"]:row["decision"] for row in final}
+                    local=render(final,focused_units)
+                    if local is not None and contains_config_secret(local["message"]):
+                        local=None
+                        reject["EXTRACT_SECRET_GUARD"]=1
+                        status="OUTPUT_RESCAN_REVIEW"
+                    else:
+                        status="GROUNDED_EXTRACTIVE_ANSWER" if local is not None else "MODEL_NO_EVIDENCE"
+                except Exception as exc:
+                    reason=str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r"[A-Z0-9_]+",str(exc)) else "EXTRACT_STAGE_ERROR"
+                    reject[reason]=1
+                    local=None
+                    status="OUTPUT_CLAIMS_REJECTED"
+            else:
+                status,claims,reject,diag,reviews,limited=document_answer(packet["question"],focused_units,detector,attempt,trace,compact=True,interactive=True)
+                decisions=diag.get("document_decisions",{})
             from collections import Counter
             emit("V7_UI_ANSWER_DIAGNOSTICS",rejected=reject,decisions=dict(Counter(decisions.values())),
                  reviewed_claims=sum(len(x.get("candidates",[])) for x in reviews),accepted_claims=len(claims))
@@ -409,7 +431,8 @@ def chat(request,text,conversation_id=None):
         response["answer_diagnostics"]=dict(rejection_counts=reject,document_decisions=decisions,
             pre_semantic_review_doc_ids=sorted({c["doc_id"] for rv in reviews for c in rv.get("candidates",[])}),
             pre_display_doc_ids=sorted(before_display),display_rejection_count=len(display_reject),
-            exact_condition_documents=sum(bool(d.get("matched_value_aliases")) for d in packet["documents"]))
+            exact_condition_documents=sum(bool(d.get("matched_value_aliases")) for d in packet["documents"]),
+            selection_audit=selection_audit)
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
              citations=len(response["answer_citations"]),**timing,restore_authorized=False)
         return response
@@ -580,6 +603,8 @@ def self_test():
     record_test()
     from .v7_exact_lookup import self_test as exact_lookup_test
     exact_lookup_test()
+    from .v7_evidence_first import self_test as evidence_first_test
+    evidence_first_test()
     from .v7_typed_records import self_test as typed_record_test
     typed_record_test()
     from .v7_conversation import self_test as conversation_test
