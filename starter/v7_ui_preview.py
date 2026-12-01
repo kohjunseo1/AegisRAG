@@ -414,7 +414,16 @@ def chat(request,text,conversation_id=None):
                                 ss,sc,sr,sd,sv,sl=document_answer(packet["question"],summary_units,detector,attempt,trace,compact=True,interactive=True)
                                 sc,display_errors=verified_display_claims(sc,summary_units,detector)
                                 selection_audit["summary"]=dict(status=ss,rejections=sr,display_rejections=len(display_errors),verified_doc_ids=sorted({c["doc_id"] for c in sc}),decisions=sd.get("document_decisions",{}))
-                                local=combine_summary(final,focused_units,sc,chat_preview) or local
+                                # Conflicting relevance decisions are not verified citations.
+                                # Formatting/review failure alone does not discard source evidence.
+                                conflicts={d for d,v in sd.get("document_decisions",{}).items() if v=="IRRELEVANT"}
+                                revised=[dict(r,decision="UNCERTAIN",evidence_ids=[]) if r["doc_id"] in conflicts else r for r in final]
+                                sc=[c for c in sc if c["doc_id"] not in conflicts]
+                                revised_local=combine_summary(revised,focused_units,sc,chat_preview)
+                                selection_audit["summary"]["relevance_conflicts"]=sorted(conflicts)
+                                selection_audit["released"]=revised
+                                decisions={r["doc_id"]:r["decision"] for r in revised}
+                                local=revised_local
                             except Exception:
                                 selection_audit["summary"]=dict(status="SUMMARY_FALLBACK")
                         else:
