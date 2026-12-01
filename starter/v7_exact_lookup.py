@@ -12,7 +12,9 @@ ALIAS = re.compile(r'\[D\d+_V\d+\]')
 
 
 def exact_value_intent(question):
-    return bool(LOOKUP.fullmatch(' '.join(question.split())))
+    q=' '.join(question.split())
+    types={x.replace('주민등록번호','주민번호') for x in re.findall(VALUE,q)}
+    return len(types)==1 and bool(LOOKUP.fullmatch(q))
 
 
 def exact_value_inventory(question, units):
@@ -50,6 +52,7 @@ def self_test():
     assert len(exact_value_inventory('전화번호',a)['sources'])==2
     assert exact_value_intent('계좌번호가 계좌번호 인 문서 찾아주세요')
     assert exact_value_intent('이메일 관련 문서 찾아줘')
+    assert not exact_value_intent('주소 전화번호')
     for q in ['이메일 이거 누구 건지 확인 좀','주소 변경 완료된 건','전화번호 관련 문서 중 지난달 건','검색인물1 전화번호','전화번호가 없는 문서']:
         assert exact_value_inventory(q,a) is None
     assert exact_value_inventory('전화번호',[dict(a[0],matched_value_aliases=[])]) is None
