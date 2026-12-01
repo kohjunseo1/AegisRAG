@@ -365,7 +365,9 @@ def chat(request,text,conversation_id=None):
         answer_start=time.perf_counter()
         local=None
         if focus is None:
-            local=mention_inventory(packet["question"],us) or local_record_lookup(packet["question"],us)
+            from .v7_exact_lookup import exact_value_inventory
+            local=exact_value_inventory(packet["question"],us) if packet.get("exact_inventory") else None
+            local=local or mention_inventory(packet["question"],us) or local_record_lookup(packet["question"],us)
             # Historical domain-specific adapter is opt-in only; evaluate
             # the general answer path with the default configuration.
             if local is None and os.getenv("AEGIS_V7_TYPED_RECORDS","0")=="1":
@@ -576,6 +578,8 @@ def self_test():
     assert d.detect("same")==([],{"x":[]}) and d.calls==1 and d.hits==1
     from .v7_record_lookup import self_test as record_test
     record_test()
+    from .v7_exact_lookup import self_test as exact_lookup_test
+    exact_lookup_test()
     from .v7_typed_records import self_test as typed_record_test
     typed_record_test()
     from .v7_conversation import self_test as conversation_test
