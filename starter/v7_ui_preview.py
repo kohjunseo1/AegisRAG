@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope
+from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
     sanitize_packet, units, document_answer, chat_preview, candidate_documents,
     user_message, hcx_config_check, need, emit)
@@ -135,7 +135,7 @@ def preload():
     MODELS=dict(detector=detector,dense=Dense(4,threads),ce=LocalCE(4,threads),
                 kiwi=Kiwi(num_workers=1),lr=lr,source=source,queries=qset)
     emit("V7_UI_MODELS_READY",seconds=round(time.perf_counter()-started,3),
-         query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False,peak_rss_mib=peak_rss_mib(),threads=threads)
+         query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False,peak_rss_mib=peak_rss_mib(),threads=threads,admin_preview=os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1")
 
 
 def empty(status):
@@ -145,14 +145,27 @@ def empty(status):
         answer_authorized=False,restore_authorized=False)
 
 
-def fresh_scope(request,user,allowed,source):
+def preview_access(request,source):
+    """Existing authentication/CSRF, plus opt-in local admin synthetic scope."""
     from .business_admin import chat_access
     from .db import rag_conn
-    now,ids=chat_access(request)
-    if now["user_id"]!=user["user_id"] or eligible_scope(now)!=eligible_scope(user):return False
+    user,ids=chat_access(request)
+    admin=synthetic_admin_enabled(user)
+    if admin:
+        need(request.client is not None and request.client.host in ("127.0.0.1","::1"),"LOCAL_ONLY")
+        with rag_conn() as conn,conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ ONLY")
+            ids=set(check_sources(cur,source))
+    return user,set(ids),admin
+
+
+def fresh_scope(request,user,allowed,source,*,synthetic_admin=False):
+    from .db import rag_conn
+    now,ids,admin=preview_access(request,source)
+    if now["user_id"]!=user["user_id"] or admin!=synthetic_admin or eligible_scope(now)!=eligible_scope(user):return False
     with rag_conn() as c,c.cursor() as cur:
-        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        if not allowed<=ready_scope(cur,now,set(ids)):return False
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ ONLY")
+        if not allowed<=ready_scope(cur,now,set(ids),synthetic_admin=admin):return False
         cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE document_id=ANY(%s)",(sorted(allowed),))
         got=dict(cur.fetchall())
         return set(got)==allowed and all(source.get(d)==h for d,h in got.items())
@@ -161,13 +174,16 @@ def fresh_scope(request,user,allowed,source):
 def response_for(packet,us,claims,status,decisions,timing):
     preview=chat_preview(status,claims,us,document_wise=True)
     candidates=candidate_documents(us,claims,decisions)
-    # Legacy UI's docs field is a candidate inventory, NOT a citation list.
-    # Do not send raw source, token mapping, or unverified excerpts to browser.
+    # Candidate inventory is distinct from claims/citations. Only an already
+    # sanitized packet is used for display; never expose vault values or raw text.
     docs=[]
+    masked_docs={d["doc_id"]:d["text"] for d in packet.get("documents",[])}
+    need(set(masked_docs)<= {d["doc_id"] for d in candidates},"DISPLAY_DOCUMENT_SCOPE")
     for d in candidates:
         label=("답변 근거 문서" if d["summary_status"]=="CITED" else
                "검색 후보 — 답변 근거로 검증되지 않음")
-        docs.append(dict(doc_id=d["doc_id"],score=None,tokens=[],masked_text=label))
+        snippet=masked_docs.get(d["doc_id"],"")
+        docs.append(dict(doc_id=d["doc_id"],score=None,tokens=[],masked_text=label+("\n\n[가명처리 문서]\n"+snippet if snippet else "")))
     message=preview["message"]
     if candidates:
         if not claims:
@@ -232,27 +248,24 @@ def peak_rss_mib():
 
 def chat(request,text):
     from fastapi import HTTPException
-    from .business_admin import chat_access
     target_guard()
     if request.client is None or request.client.host not in ("127.0.0.1","::1"):
         raise HTTPException(403,"로컬 합성 테스트 전용입니다.")
-    user,ids=chat_access(request)
-    # Authentication and actual DB permissions are the only account policy.
-    # The isolated database/source guards, not a login-name allowlist, constrain this preview.
-    if not eligible_scope(user) or not ids:return empty("NO_RETRIEVAL")
+    need(MODELS is not None,"UI_MODELS_NOT_READY")
+    user,ids,admin=preview_access(request,MODELS["source"])
+    if (not admin and not eligible_scope(user)) or not ids:return empty("NO_RETRIEVAL")
     text=text.strip()
     if not text or len(text)>2000:return empty("QUERY_NOT_READY")
-    need(MODELS is not None,"UI_MODELS_NOT_READY")
     started=time.perf_counter()
     with LOCK:
         m=MODELS
         queue_seconds=time.perf_counter()-started
         detector=RequestDetector(m["detector"])
         acl_start=time.perf_counter()
-        scope=load_scope(user,set(ids))
+        scope=load_scope(user,set(ids),synthetic_admin=admin)
         if scope is None:return empty("NO_RETRIEVAL")
         need(scope.allowed<=set(m["source"]),"SYNTHETIC_SOURCE_SCOPE")
-        if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
+        if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         acl_seconds=time.perf_counter()-acl_start
         before=m["ce"].pairs;ce_seconds=m["ce"].seconds
         ranking_start=time.perf_counter()
@@ -273,7 +286,7 @@ def chat(request,text):
         sanitize_seconds=time.perf_counter()-sanitize_start
         if packet is None:return empty("INPUT_RESCAN_REVIEW")
         us=units(packet);claims=[];decisions={};attempts=0;trace=[]
-        if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
+        if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         def attempt():
             nonlocal attempts
             attempts+=1
@@ -281,10 +294,13 @@ def chat(request,text):
         if text in m["queries"] and hcx_config_check()["ready"]:
             status,claims,reject,diag,reviews,limited=document_answer(packet["question"],us,detector,attempt,trace,compact=True,interactive=True)
             decisions=diag.get("document_decisions",{})
+            from collections import Counter
+            emit("V7_UI_ANSWER_DIAGNOSTICS",rejected=reject,decisions=dict(Counter(decisions.values())),
+                 reviewed_claims=sum(len(x.get("candidates",[])) for x in reviews),accepted_claims=len(claims))
         else:
             status="LOCAL_VALIDATED_NO_EGRESS"
             emit("V7_UI_HCX_SKIPPED",reason="QUERY_NOT_ALLOWLISTED" if text not in m["queries"] else "HCX_CONFIG_REQUIRED")
-        if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
+        if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         answer_seconds=time.perf_counter()-answer_start
         display_start=time.perf_counter()
         claims,display_reject=verified_display_claims(claims,us,detector)
@@ -400,12 +416,13 @@ def name_audit():
 def self_test():
     us=[dict(id="S1",doc_id="H1",quote="업무 접수",target_aliases=[]),
         dict(id="S2",doc_id="H2",quote="업무 결과",target_aliases=[])]
-    packet={"question":"업무 조회"}
+    packet={"question":"업무 조회","documents":[{"doc_id":"H1","text":"업무 접수"},{"doc_id":"H2","text":"업무 결과"}]}
     c=dict(doc_id="H1",answer="업무가 접수되었습니다.",evidence_ids=["S1"],identity_context_ids=[])
     r=response_for(packet,us,[c],"GUARDED_SYNTHETIC_ANSWER",{"H1":"RELEVANT","H2":"IRRELEVANT"},{})
     assert len(r["docs"])==2 and len(r["answer_citations"])==1
     assert r["restored"]=={} and not r["restore_authorized"]
-    assert "업무 결과" not in str(r["docs"])
+    assert r["docs"][1]["masked_text"].endswith("업무 결과")
+    assert r["docs"][1]["masked_text"].startswith("검색 후보")
     assert empty("ACCESS_DENIED")["answer"]==empty("NO_RETRIEVAL")["answer"]
     assert len(FIXTURE_DOCS)==sum(len(x[5]) for x in FIXTURES)
     class Dummy:
