@@ -32,7 +32,7 @@ PROBES={
     "Q017": [r"콜센터",r"현장\s*점검",r"녹취",r"삭제\s*(?:를\s*)?요청"],
     "Q019": [r"카드\s*해지",r"포인트\s*환급",r"위임"],
 }
-ANSWER_STATES={"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER","LOCAL_RECORD_LOOKUP"}
+ANSWER_STATES={"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER","LOCAL_RECORD_LOOKUP","GROUNDED_EXTRACTIVE_ANSWER"}
 
 def metrics(rows,field):
     tp=fp=fn=complete=0
@@ -60,6 +60,9 @@ def summarize(rows):
                 complete_documents=citations["complete_rate"]>=.85,
                 fact_probe_rate=bool(facts) and sum(facts)/len(facts)>=.90)
     return dict(retrieval=retrieval,citations=citations,answered=answer_count,
+                natural_answered=sum(row.get("status") in {"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER"} and bool(row.get("citation_ids")) for row in rows),
+                extractive_answered=sum(row.get("status")=="GROUNDED_EXTRACTIVE_ANSWER" and bool(row.get("citation_ids")) for row in rows),
+                local_lookup_answered=sum(row.get("status")=="LOCAL_RECORD_LOOKUP" and bool(row.get("citation_ids")) for row in rows),
                 fact_probes=dict(passed=sum(facts),total=len(facts),rate=sum(facts)/len(facts) if facts else None,
                                  covered_cases=sum(bool(row.get("fact_checks")) for row in rows)),
                 latency=dict(median=statistics.median(times) if times else None,
