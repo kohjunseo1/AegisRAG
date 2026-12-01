@@ -126,6 +126,7 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
              # Pass the verified local exact-match relationship, never the
              # token, underlying value, or an inferred owner identity.
              matched_value_aliases=sorted({aliases[t][0] for _,t in attrs if t in aliases}),
+             matched_region_aliases=sorted({aliases[t][0] for t in aliases if regions and set(regions)<=getattr(corpus,"address_regions",{}).get(t,set())}),
              aliases=sorted(a for a,_ in aliases.values())))
     if not packet["documents"]:return stop("NO_LOCAL_CONDITION_EVIDENCE")
     # The strict mask-complement view is only a local preview; it is not an
