@@ -270,7 +270,7 @@ function answerHtml(res){
   const docs = res.docs || [], qt = new Set(res.query_tokens || []);
   const list = docs.map((d, i) => {
     const hit = (d.tokens || []).some(t => qt.has(t));
-    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b> · 점수 ${Number(d.score).toFixed(3)} ${hit ? '<span class="key">🔑 이름표 일치</span>' : ""}<pre>${chips(d.masked_text)}</pre></div>`;
+    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · 점수 " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">🔑 이름표 일치</span>' : ""}<pre>${chips(d.masked_text)}</pre></div>`;
   }).join("");
   const tokens = [...qt].map(chips).join(" ") || "없음 (의미 검색만 했어요)";
   const body = res.answer ? br(chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")) : "LLM 키가 없어서 답변 대신 찾은 자료만 보여드려요.";
