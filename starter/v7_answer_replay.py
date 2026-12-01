@@ -158,16 +158,79 @@ def rebuild(a,rows,detector):
     return rows
 
 
-def scan(text,detector):
+def inspect_scan(text,detector):
     need(isinstance(text,str) and len(text)<=20000 and not RESERVED.search(text)
          and not SECRET.search(text),"UNSAFE_PREVIEW")
-    # Do not confuse our own synthetic aliases with PII. Preserve offsets.
+    protected=list(PROTECTED.finditer(text))
     probe=PROTECTED.sub(lambda m:" "*len(m.group()),text)
-    if not probe.strip():return False
+    if not probe.strip():
+        return False,[],dict(reason="NO_SEMANTIC_TEXT",typed=0,masks=0,reviews=0,unmapped=0)
     typed,meta=detector.detect(probe)
-    return (not typed and not meta["mask_intervals"] and not meta["review_events"]
-            and meta["status"]=="READY_FOR_LOCAL_PSEUDONYMIZATION"
-            and meta.get("unmapped_non_o_uncovered_tokens",1)==0)
+    masks=meta["mask_intervals"]
+    reviews=meta["review_events"]
+    unmapped=meta.get("unmapped_non_o_uncovered_tokens",1)
+    need(type(unmapped) is int and unmapped>=0,"INVALID_SCAN_METADATA")
+    intervals=[]
+    # Preserve the full detector protection union, including unresolved and audit spans.
+    for e in [*masks,*typed,*reviews]:
+        a,b=e["start"],e["end"]
+        need(type(a) is int and type(b) is int and 0<=a<b<=len(text),"INVALID_SCAN_OFFSETS")
+        intervals.append((a,b))
+    merged=[]
+    for a,b in sorted(intervals):
+        if merged and a<=merged[-1][1]:merged[-1]=(merged[-1][0],max(b,merged[-1][1]))
+        else:merged.append((a,b))
+    report=dict(typed=len(typed),masks=len(masks),reviews=len(reviews),unmapped=unmapped,
+                typed_labels=dict(Counter(str(e.get("label","unknown")) for e in typed)),
+                review_labels=dict(Counter(str(e.get("label","unknown")) for e in reviews)))
+    clean=(not merged and not unmapped and meta["status"]=="READY_FOR_LOCAL_PSEUDONYMIZATION")
+    report["reason"]="CLEAN" if clean else "UNMAPPED" if unmapped else "PROTECTION_SPANS" if merged else "UNEXPECTED_STATUS"
+    # Never alter aliases or redact across their boundaries silently.
+    if any(a<m.end() and m.start()<b for a,b in merged for m in protected):
+        report["reason"]="PROTECTED_ALIAS_OVERLAP"
+        return False,[],report
+    return clean,merged,report
+
+
+def scan(text,detector):
+    return inspect_scan(text,detector)[0]
+
+
+def sanitize_again(text,detector,max_passes=3):
+    """Monotonic extra masking, not a false-positive whitelist.
+    A clean final rescan is mandatory. Unmapped tokens, malformed metadata,
+    alias overlap, and loss of all semantic text remain fail-closed.
+    """
+    reports=[]
+    original_aliases=PROTECTED.findall(text)
+    current=text
+    for step in range(max_passes+1):
+        clean,spans,rep=inspect_scan(current,detector)
+        reports.append(rep)
+        if clean:return current,reports
+        if step==max_passes or rep["reason"]!="PROTECTION_SPANS" or not spans:
+            return None,reports
+        for a,b in reversed(spans):
+            current=current[:a]+"[REDACTED_UNCLASSIFIED]"+current[b:]
+        need([x for x in PROTECTED.findall(current) if x!="[REDACTED_UNCLASSIFIED]"]==
+             [x for x in original_aliases if x!="[REDACTED_UNCLASSIFIED]"],"ALIAS_CHANGED")
+    return None,reports
+
+
+def sanitize_packet(packet,detector):
+    """Never mutate replay data. Preserve the verified doc/alias bindings."""
+    reports=[]
+    q,rr=sanitize_again(packet["question"],detector)
+    reports.append(dict(component="question",passes=rr,passed=q is not None))
+    docs=[]
+    for d in packet["documents"]:
+        text,rr=sanitize_again(d["text"],detector)
+        reports.append(dict(component="document",doc_id=d["doc_id"],passes=rr,passed=text is not None))
+        if text is not None:
+            docs.append(dict(d,text=text))
+    if q is None or len(docs)!=len(packet["documents"]):
+        return None,reports
+    return dict(packet,question=q,documents=docs),reports
 
 
 def units(packet):
@@ -247,6 +310,25 @@ def self_test():
         try:guard(bad,u)
         except RuntimeError:pass
         else:raise AssertionError("BAD_OUTPUT_ACCEPTED")
+    class Fake:
+        def detect(self,t):
+            i=t.find("가상값")
+            es=[] if i<0 else [dict(start=i,end=i+3,label="person")]
+            return es,dict(mask_intervals=es,review_events=[],status="READY_FOR_LOCAL_PSEUDONYMIZATION",
+                           unmapped_non_o_uncovered_tokens=0)
+    masked,rep=sanitize_again("[D1_P1](인물) 가상값 상담 완료",Fake())
+    assert masked=="[D1_P1](인물) [REDACTED_UNCLASSIFIED] 상담 완료" and len(rep)==2
+    assert scan(masked,Fake())
+    class Unmapped(Fake):
+        def detect(self,t):
+            es,m=super().detect(t);m["unmapped_non_o_uncovered_tokens"]=1;return es,m
+    assert sanitize_again("가상값 상담",Unmapped())[0] is None
+    class Overlap(Fake):
+        def detect(self,t):
+            es=[dict(start=0,end=len(t),label="person")]
+            return es,dict(mask_intervals=es,review_events=[],status="REVIEW_REQUIRED",
+                           unmapped_non_o_uncovered_tokens=0)
+    assert sanitize_again("[D1_P1] 상담",Overlap())[0] is None
     print("V7_ANSWER_REPLAY_SELF_TEST_PASS",flush=True)
 
 
@@ -269,13 +351,14 @@ def main():
     rebuild(a,rows,detector)
     counts=Counter();results=[];calls=0
     for i,r in enumerate(rows,1):
-        packet=r["packet"];status=packet["status"];quotes=[]
+        packet=r["packet"];status=packet["status"];quotes=[];rescan=[]
         if status=="LOCAL_CONTEXT_READY":
-            us=units(packet)
-            clean=scan(packet["question"],detector) and all(scan(d["text"],detector) for d in packet["documents"])
-            if not clean:status="INPUT_RESCAN_REVIEW"
+            packet,rescan=sanitize_packet(packet,detector)
+            emit("V7_INPUT_RESCAN",qid=r["qid"],reports=rescan,passed=packet is not None)
+            if packet is None:status="INPUT_RESCAN_REVIEW"
             elif not a.synthetic_hcx:status="LOCAL_VALIDATED_NO_EGRESS"
             else:
+                us=units(packet)
                 calls+=1
                 try:
                     answer=call_hcx(packet["question"],us)
@@ -290,7 +373,7 @@ def main():
                 except Exception:
                     status="HCX_OR_OUTPUT_ERROR";quotes=[]
         counts[status]+=1
-        results.append(dict(qid=r["qid"],status=status,quotes=quotes,
+        results.append(dict(qid=r["qid"],status=status,quotes=quotes,input_rescan=rescan,
                             answer_authorized=False,restore_authorized=False))
         emit("V7_ANSWER_REPLAY_PROGRESS",done=i,total=len(rows),status=status,quotes=len(quotes))
     save(a.out,dict(schema="v7_answer_rehearsal_v1",mode="synthetic_hcx" if a.synthetic_hcx else "local_validation",
