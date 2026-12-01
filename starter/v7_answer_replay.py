@@ -419,7 +419,7 @@ def synthesis_guard(response,us,detector,diagnostics=None,*,contextual=False,doc
         need(isinstance(c,dict) and set(c)=={"answer","evidence_ids"},"OUTPUT_SCHEMA")
         answer=c["answer"];ids=c["evidence_ids"]
         need(isinstance(answer,str) and 0<len(answer.strip())<=1200 and isinstance(ids,list),"OUTPUT_SCHEMA")
-        need(1<=len(ids)<=8 and all(isinstance(i,str) and i in idx for i in ids)
+        need(1<=len(ids)<=(12 if compact else 8) and all(isinstance(i,str) and i in idx for i in ids)
              and len(set(ids))==len(ids),"OUTPUT_EVIDENCE_ID")
         picked=[idx[i] for i in ids]
         docs={u["doc_id"] for u in picked}
@@ -467,8 +467,11 @@ def synthesis_guard(response,us,detector,diagnostics=None,*,contextual=False,doc
         else:numeric_ok=numbers(answer)<=numbers(source)
         if not numeric_ok:
             rejected["OUTPUT_NUMERIC_UNSUPPORTED"]+=1;record(c,"OUTPUT_NUMERIC_UNSUPPORTED");continue
-        if not scan(answer,detector) or not all(scan(u["quote"],detector) for u in picked):
+        answer_ok=scan(answer,detector)
+        evidence_ok=all(scan(u["quote"],detector) for u in picked)
+        if not answer_ok or not evidence_ok:
             rejected["OUTPUT_RESCAN_REVIEW"]+=1
+            rejected["OUTPUT_RESCAN_ANSWER" if not answer_ok else "OUTPUT_RESCAN_EVIDENCE"]+=1
             if diagnostics is not None:
                 _,_,ar=inspect_scan(answer,detector)
                 qr={u["id"]:inspect_scan(u["quote"],detector)[2] for u in picked}
@@ -633,7 +636,7 @@ COMPACT_SYSTEM=(
     "필요하면 인물을 일반적인 역할 호칭으로 표현하고 별칭이 반드시 필요하면 실제 근거의 인물 별칭만 사용하세요. "
     "관련 문서가 여러 개면 각각 독립적으로 판단하세요. 다른 문서와 내용이 비슷하거나 이미 답변했다는 이유로 IRRELEVANT를 선택하지 마세요. 각 문서의 대상 별칭은 그 문서에 한해 해석하세요. "
     "질문이 이름만 또는 전체 문서 검색이면 문서 속 실제 언급 맥락과 확인 가능한 역할을 설명하세요. 참여·언급·수신·승인·작성·처리를 구분하고, 근거 없는 역할을 부여하지 마세요. "
-    "RELEVANT에는 1~4개 claims와 각 claim을 직접 지지하는 실제 evidence_ids, 나머지 판정에는 빈 claims를 반환하세요. 숫자·날짜·결과를 각각 인용 가능한 항목으로 분리하고 관련 상태 문장을 빠뜨리지 마세요. "
+    "RELEVANT에는 1~4개 claims와 각 claim을 직접 지지하는 실제 evidence_ids(최대 12개), 나머지 판정에는 빈 claims를 반환하세요. 제목이나 단순 존재 안내만으로 답변을 끝내지 말고 문서에 있는 핵심 행위와 결과 및 후속 조치까지 포함하세요. 사건의 원인은 원문에서 명시적으로 확인될 때만 쓰세요. 숫자·날짜·결과를 각각 인용 가능한 항목으로 분리하고 관련 상태 문장을 빠뜨리지 마세요. "
     "답변에는 내부 문서 ID나 문장 ID를 적지 마세요. 출력 형식은 지정된 JSON입니다."
 )
 
