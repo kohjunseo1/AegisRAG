@@ -160,6 +160,10 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
     dids=sorted(scope.allowed)
     need(set(dids)==set(scope.corpus.plain)==set(scope.vectors),"ACL_CORPUS_SCOPE")
     eligible=None
+    audit=dict(allowed_count=len(dids),name_count=len(prepared[3]),attribute_count=sum(e['label']!='person' for e in prepared[2]),region_count=len(prepared[4]))
+    def traced(packet,**stages):
+        packet['retrieval_diagnostics']=dict(audit,**stages)
+        return packet
     if gate_prune and (prepared[2] or prepared[3] or prepared[4]):
         # Evaluate the same strict condition/identity gate on the entire
         # authenticated scope before spending CE compute. Keep full scope
@@ -168,28 +172,29 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
                              scope.evidence,scope.views,scope.mapping)
         if early["status"]!="LOCAL_CONTEXT_READY":
             emit("V7_FAST_GATE",allowed=len(dids),eligible=0,status=early["status"])
-            return status,early
+            return status,traced(early,gate_status=early['status'],eligible_ids=[])
         eligible={d["doc_id"] for d in early["documents"]}
+        audit.update(gate_status=early['status'],eligible_ids=sorted(eligible))
         from .v7_exact_lookup import exact_value_intent
         if (not prepared[3] and not prepared[4] and len(prepared[2])==1
                 and prepared[2][0]["label"]!="person" and exact_value_intent(early["question"])
                 and len(eligible)<=20 and all(d.get("matched_value_aliases") for d in early["documents"])):
             early["exact_inventory"]=True
             emit("V7_FAST_EXACT_VALUE",documents=len(eligible),ce_pairs=0)
-            return status,early
+            return status,traced(early,route="exact_value",selected_ids=sorted(eligible))
         from .v7_record_lookup import exact_record_candidates,mention_inventory_intent
         # Exhaustive mention listing is not a relevance classification task.
         # Keep strict full-scope identity resolution; never infer a person's role.
         if len(prepared[3])==1 and not prepared[4] and not any(e["label"]!="person" for e in prepared[2]) and mention_inventory_intent(early["question"]) and len(eligible)<=20:
             emit("V7_FAST_MENTION_INVENTORY",documents=len(eligible),ce_pairs=0)
-            return status,early
+            return status,traced(early,route="mention_inventory",selected_ids=sorted(eligible))
         exact=exact_record_candidates(early)
         if 0<len(exact)<=20:
             packet=prepare_packet(prepared,exact,scope.allowed,scope.corpus,
                                   scope.evidence,scope.views,scope.mapping)
             need(packet["status"]=="LOCAL_CONTEXT_READY","EXACT_RECORD_SCOPE")
             emit("V7_FAST_RECORD_LOOKUP",eligible=len(eligible),matched=len(exact),ce_pairs=0)
-            return status,packet
+            return status,traced(packet,route="record_match",selected_ids=exact)
         emit("V7_FAST_GATE",allowed=len(dids),eligible=len(eligible),status=early["status"])
     lex=Lexical({d:kiwi_terms(kiwi,scope.corpus.plain[d]) for d in dids})
     qv=dense.encode([prepared[0]],"query")
@@ -197,8 +202,9 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
     base,rr4,selected=rank_prepared(prepared,scope.corpus,dids,scope.mapping,
         dict(zip(dids,map(float,scores[0]))),lex,kiwi,ce,lr,eligible_docs=eligible)
     need(all(set(r)<=scope.allowed for r in (base,rr4,selected)),"ACL_RANK_SCOPE")
-    return status,prepare_packet(prepared,selected,scope.allowed,scope.corpus,
+    packet=prepare_packet(prepared,selected,scope.allowed,scope.corpus,
                                  scope.evidence,scope.views,scope.mapping)
+    return status,traced(packet,route="ranked",base_ids=base,rr4_ids=rr4,selected_ids=selected,final_ids=[d["doc_id"] for d in packet["documents"]])
 
 
 def request_preview(request,text,**models):
