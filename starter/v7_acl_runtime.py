@@ -127,6 +127,18 @@ def load_scope(user,team_allowed,*,synthetic_admin=False):
     return ScopedCorpus(allowed,corpus,evidence,mapping,vectors,views)
 
 
+def local_search_manifest(strict_manifest, projection):
+    """A recognized region-only address is a hierarchy condition, not an
+    additional exact full-address condition. Keep all original privacy masks.
+    Never discard an address merely because its exact token has no match."""
+    if not projection.region_keys:
+        return list(strict_manifest)
+    regional={(e["start"],e["end"]) for e in projection.released
+              if e["reason"]=="regional_typed_candidate"}
+    return [e for e in strict_manifest if not
+            (e["label"]=="address" and (e["start"],e["end"]) in regional)]
+
+
 def prepare_query(text,detector,scope):
     from .v7_db_retrieval import from_detector,project,canonicalize,marked_view
     class Capture:
@@ -142,6 +154,7 @@ def prepare_query(text,detector,scope):
     names=list(dict.fromkeys(canonicalize("person",text[e["start"]:e["end"]]) for e in m if e["label"]=="person"))
     proj=project(text,dec.output,cap.meta,key=key,query=True,region_lookup=c.regions.__contains__)
     regs=tuple(sorted(set(dec.region_keys)|set(proj.region_keys)))
+    m=local_search_manifest(m,proj)
     masks=cap.meta["mask_intervals"]
     qplain=" ".join("".join(" " if any(e["start"]<=j<e["end"] for e in masks) else ch
                            for j,ch in enumerate(text)).split())
@@ -271,6 +284,17 @@ def self_test():
     try:bounded_identity_candidates(["X"],["A"],{"A"},name_count=1)
     except RuntimeError:pass
     else:raise AssertionError("EXPANSION_SCOPE_ACCEPTED")
+    from types import SimpleNamespace
+    region=dict(label="address",start=0,end=8,token="region-shaped-address")
+    detail=dict(label="address",start=10,end=25,token="full-address")
+    phone=dict(label="phone_number",start=30,end=42,token="phone")
+    manifest=[region,detail,phone]
+    pr=SimpleNamespace(region_keys=("local-region-key",),released=(
+        dict(start=0,end=8,reason="regional_typed_candidate"),))
+    assert local_search_manifest(manifest,pr)==[detail,phone]
+    assert len(manifest)==3
+    assert local_search_manifest(manifest,SimpleNamespace(region_keys=(),released=pr.released))==manifest
+    assert local_search_manifest(manifest,SimpleNamespace(region_keys=pr.region_keys,released=()))==manifest
     print("V7_ACL_ADAPTER_SELF_TEST_PASS",flush=True)
 
 
