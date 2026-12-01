@@ -552,6 +552,12 @@ def self_test():
     try:synthesis_guard('{"claims":[{"answer":"상담","evidence_ids":["S99"]}]}',u,Fake())
     except RuntimeError as exc:assert str(exc)=="OUTPUT_EVIDENCE_ID"
     else:raise AssertionError("UNKNOWN_SYNTHESIS_ID")
+    # Demonstrate the known semantic gap: an existing citation can still
+    # be attached to a false claim. A structural pass is not semantic approval.
+    false_claim='{"claims":[{"answer":"[D1_P1](인물) 상담 취소","evidence_ids":["S1"]}]}'
+    cl,rejected=synthesis_guard(false_claim,u,Fake())
+    assert len(cl)==1 and not rejected
+    print("V7_SEMANTIC_GAP_SELF_TEST_CONFIRMED",flush=True)
     assert user_message("ACCESS_DENIED")==user_message("NO_RETRIEVAL")
     assert user_message("CLARIFY_AMBIGUOUS_PERSON")!=user_message("NO_RETRIEVAL")
     assert "HCX" not in user_message("HCX_CONFIG_REQUIRED")
@@ -567,6 +573,47 @@ def self_test():
     print("V7_ANSWER_REPLAY_SELF_TEST_PASS",flush=True)
 
 
+def build_quality_audit(a,rows,results,contexts):
+    """Evaluation only, after generation. Gold is never passed to HCX.
+    Original source and questions are local synthetic development data.
+    Exact evidence units reflect the post-rescan input, not reconstructed quotes.
+    """
+    source={str(x["id"]):x["text"] for x in read_jsonl(a.documents)}
+    queries={r["qid"]:next(r[k] for k in ("query","question","text") if isinstance(r.get(k),str))
+             for r in read_jsonl(a.queries)}
+    gold={}
+    for r in read_jsonl(a.gold):
+        need(r["qid"] not in gold and isinstance(r["relevant_doc_ids"],list),"GOLD_FORMAT")
+        gold[r["qid"]]=r
+    output=[]
+    for r,ans in zip(rows,results):
+        q=r["qid"];need(q==ans["qid"] and q in gold,"QUALITY_GOLD_SCOPE")
+        expected=set(gold[q]["relevant_doc_ids"])
+        cited={c["doc_id"] for c in ans["claims"]}
+        available={d["doc_id"] for d in r["packet"]["documents"]}
+        ctx=contexts.get(q)
+        idx={u["id"]:u for u in ctx["evidence"]} if ctx else {}
+        for c in ans["claims"]:
+            need(all(i in idx and idx[i]["doc_id"]==c["doc_id"] for i in c["evidence_ids"]),"AUDIT_CITATION_DRIFT")
+            need(c["quotes"]==[dict(doc_id=idx[i]["doc_id"],quote=idx[i]["quote"]) for i in c["evidence_ids"]],"AUDIT_QUOTE_DRIFT")
+        ds=sorted(expected|available|cited)
+        need(set(ds)<=set(source),"QUALITY_SOURCE_SCOPE")
+        output.append(dict(qid=q,original_question=queries[q],
+            gold_relevant_doc_ids=sorted(expected),
+            gold_confusable_doc_ids=gold[q].get("confusable_doc_ids",[]),
+            retrieval_rank=r["ranked"],gate_document_ids=sorted(available),
+            original_synthetic_documents=[dict(doc_id=d,text=source[d]) for d in ds],
+            actual_hcx_input=ctx,answer=ans,
+            document_citation_precision=len(cited&expected)/len(cited) if cited else None,
+            gold_document_recall=len(cited&expected)/len(expected) if expected else None,
+            semantic_review=dict(correctness=None,faithfulness=None,citation_entailment=None,
+                completeness=None,entity_consistency=None,privacy_leakage=None,
+                abstention_appropriate=None,notes=None)))
+    return dict(schema="v7_answer_quality_audit_v1",scope="SYNTHETIC_A187_DEVELOPMENT_ONLY",
+        contains_original_synthetic_text=True,semantic_review_completed=False,
+        answer_authorized=False,restore_authorized=False,rows=output)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--replay",type=Path,default=AUDIT/"e2e_runtime/gate_replay_v1.json")
@@ -574,6 +621,8 @@ def main():
     p.add_argument("--documents",type=Path,default=EVAL/"holdout_labeled.jsonl")
     p.add_argument("--queries",type=Path,default=EVAL/"holdout_retrieval_queries.jsonl")
     p.add_argument("--model-dir",type=Path)
+    p.add_argument("--quality-audit",type=Path,help="Explicit local synthetic-only audit including original question, source text, gold and actual HCX input; never commit")
+    p.add_argument("--gold",type=Path,default=EVAL/"holdout_retrieval_queries_gold.jsonl",help="Evaluation-only document relevance references")
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--synthetic-hcx",action="store_true",help="Explicitly opt in to sending rechecked synthetic A187 previews only")
     p.add_argument("--self-test",action="store_true")
@@ -588,14 +637,20 @@ def main():
         need(cfg["ready"],"HCX_CONFIG_REQUIRED")
     os.umask(0o077)
     need(a.threads>0 and a.out.resolve().is_relative_to(AUDIT.resolve()) and not a.out.exists(),"ARGUMENT_GUARD")
+    if a.quality_audit:
+        need(a.synthetic_hcx and not a.excerpt_only and a.quality_audit.resolve().is_relative_to(AUDIT.resolve())
+             and a.quality_audit.resolve()!=a.out.resolve() and not a.quality_audit.exists()
+             and a.gold.is_file(),"QUALITY_AUDIT_ARGUMENTS")
     rows=read_replay(a.replay)
     detector=load_detector(a)
     rebuild(a,rows,detector)
-    counts=Counter();results=[];calls=0;hcx_limited=False
+    counts=Counter();results=[];calls=0;hcx_limited=False;contexts={}
+    run_started=time.perf_counter()
     def mark_attempt():
         nonlocal calls
         calls+=1
     for i,r in enumerate(rows,1):
+        started=time.perf_counter();calls_before=calls
         packet=r["packet"];status=packet["status"];quotes=[];rescan=[];claims=[];rejected={};format_repair=False
         if status=="LOCAL_CONTEXT_READY":
             packet,rescan=sanitize_packet(packet,detector)
@@ -605,6 +660,7 @@ def main():
             elif hcx_limited:status="HCX_RATE_LIMIT_DEFERRED"
             else:
                 us=units(packet)
+                if a.quality_audit:contexts[r["qid"]]=dict(question=packet["question"],evidence=us)
                 try:
                     if a.excerpt_only:
                         answer=call_hcx(packet["question"],us,mark_attempt)
@@ -636,13 +692,19 @@ def main():
         results.append(dict(qid=r["qid"],status=status,user_message=user_message(status),quotes=quotes,claims=claims,
                             answer_preview="\n".join("["+c["doc_id"]+"] "+c["answer"] for c in claims),
                             rejected_claims=rejected,format_repair=format_repair,semantic_verified=False,input_rescan=rescan,
+                            http_attempts=calls-calls_before,elapsed_seconds=round(time.perf_counter()-started,3),
                             answer_authorized=False,restore_authorized=False))
         emit("V7_ANSWER_REPLAY_PROGRESS",done=i,total=len(rows),status=status,quotes=len(quotes))
     save(a.out,dict(schema="v7_answer_rehearsal_v2",mode="synthetic_hcx" if a.synthetic_hcx else "local_validation",
          answer_mode="excerpt_only" if a.excerpt_only else "document_grounded_synthesis",
          external_calls_attempted=calls,production_egress_approved=False,answer_authorized=False,
          restore_authorized=False,db_writes=False,rows=results))
+    if a.quality_audit:
+        audit=build_quality_audit(a,rows,results,contexts)
+        save(a.quality_audit,audit)
+        emit("V7_ANSWER_QUALITY_AUDIT",queries=len(rows),generated=sum(bool(r["claims"]) for r in results),semantic_review_completed=False,synthetic_only=True)
     emit("V7_ANSWER_REPLAY_COMPLETE",queries=len(rows),states=dict(counts),external_calls_attempted=calls,
+        elapsed_seconds=round(time.perf_counter()-run_started,3),
         answer_authorized=False,restore_authorized=False,db_writes=False,
         production_egress_approved=False,ce_pairs=0)
 
