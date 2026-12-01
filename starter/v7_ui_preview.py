@@ -457,6 +457,7 @@ def chat(request,text,conversation_id=None):
         response=response_for(packet,us,claims,status,decisions,timing,local=local)
         response["conversation_mode"]=conversation_mode
         response["retrieval_diagnostics"]=packet.get("retrieval_diagnostics",{})
+        response["natural_summary_text"]=local.get("summary_text","") if local is not None else (response["answer"] if claims else "")
         response["answer_diagnostics"]=dict(rejection_counts=reject,document_decisions=decisions,
             pre_semantic_review_doc_ids=sorted({c["doc_id"] for rv in reviews for c in rv.get("candidates",[])}),
             pre_display_doc_ids=sorted(before_display),display_rejection_count=len(display_reject),
