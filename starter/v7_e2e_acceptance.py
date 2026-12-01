@@ -35,7 +35,9 @@ def self_test():
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--self-test',action='store_true');a=p.parse_args();self_test()
+    p.add_argument('--self-test',action='store_true')
+    p.add_argument('--cases',nargs='+',help='Run selected independent NEW_TOPIC cases only')
+    a=p.parse_args();self_test()
     if a.self_test:return
     import requests
     from . import v7_ui_preview as ui
@@ -54,6 +56,10 @@ def main():
           ('FREE_QUERY','김성호 직원이 담당한 보이스피싱 피해 접수 기록 있나요?','Q016','NEW_TOPIC',[r'9\s*건']),
           ('RETRY','다시 조회해줘','Q016','RETRY',[r'9\s*건'])]
     ui.need(plan[5][1] not in set(queries.values()),'FREE_QUERY_NOT_NOVEL')
+    if a.cases:
+        selected=set(a.cases)
+        ui.need(len(selected)==len(a.cases) and selected<={x[0] for x in plan if x[3]=='NEW_TOPIC'},'INDEPENDENT_CASES_ONLY')
+        plan=[x for x in plan if x[0] in selected]
     base='http://127.0.0.1:8000';rows=[];conversation_id=uuid.uuid4().hex
     with requests.Session() as session:
         session.trust_env=False;session.headers.update({'Origin':base})
