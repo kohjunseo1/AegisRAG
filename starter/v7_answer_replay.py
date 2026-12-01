@@ -268,17 +268,56 @@ def guard(response, us):
     return [dict(doc_id=idx[i]["doc_id"],quote=idx[i]["quote"]) for i in ids]
 
 
-def call_hcx(question,us):
+def hcx_config_check():
+    from . import config
+    from dotenv import dotenv_values
+    env=dotenv_values(config.ROOT/".env")
+    # Never print configuration values, even a misconfigured URL.
+    model_ok=config.LLM_MODEL.strip().upper()=="HCX-007"
+    endpoint_ok=config.LLM_API_BASE.strip().rstrip("/")==ENDPOINT
+    key_present=bool(config.LLM_API_KEY.strip())
+    report=dict(model_ok=model_ok,endpoint_ok=endpoint_ok,key_present=key_present,
+        key_has_surrounding_whitespace=key_present and config.LLM_API_KEY!=config.LLM_API_KEY.strip(),
+        dotenv_exists=(config.ROOT/".env").is_file(),
+        dotenv_model_present=bool(env.get("LLM_MODEL")),
+        dotenv_endpoint_present=bool(env.get("LLM_API_BASE")),
+        dotenv_key_present=bool(env.get("LLM_API_KEY")),
+        model_env_override="LLM_MODEL" in os.environ and config.LLM_MODEL!=env.get("LLM_MODEL"),
+        endpoint_env_override="LLM_API_BASE" in os.environ and config.LLM_API_BASE!=env.get("LLM_API_BASE"),
+        key_env_override="LLM_API_KEY" in os.environ and config.LLM_API_KEY!=env.get("LLM_API_KEY"))
+    report["ready"]=model_ok and endpoint_ok and key_present and not report["key_has_surrounding_whitespace"]
+    return report
+
+
+def user_message(status):
+    # Internal security/audit reason is separate from the displayed response.
+    if status=="GUARDED_SYNTHETIC_EXCERPTS":
+        return "확인 가능한 문서의 관련 근거를 안내합니다."
+    if status in ("CLARIFY_AMBIGUOUS_PERSON","CLARIFY_NAME_NOT_EXACT","CLARIFY_MULTIPLE_TARGETS",
+                  "CLARIFY_ANCHOR_OWNERSHIP","CLARIFY_ANCHOR_SHARED_OR_UNASSIGNED"):
+        return "찾으시는 대상을 구분할 수 있도록 소속이나 업무 관련 단서를 조금 더 알려주세요."
+    if status=="QUERY_NOT_READY":
+        return "찾으시는 업무나 검색 조건을 조금 더 구체적으로 알려주세요."
+    if status in ("NO_RETRIEVAL","NO_LOCAL_CONDITION_EVIDENCE","MODEL_NO_EVIDENCE","ACCESS_DENIED"):
+        return "현재 조회 가능한 문서에서 요청하신 내용을 확인하지 못했습니다."
+    if status in ("INPUT_RESCAN_REVIEW","OUTPUT_RESCAN_REVIEW","PRIVACY_RESTRICTED"):
+        return "요청하신 내용을 안전하게 제공하기 어렵습니다. 개인정보를 제외한 업무 내용으로 질문해 주세요."
+    if status=="LOCAL_VALIDATED_NO_EGRESS":
+        return "근거 검증이 완료되었습니다. 현재는 외부 답변 생성 없이 검증만 진행했습니다."
+    return "일시적으로 답변을 생성하지 못했습니다. 잠시 후 다시 시도해 주세요."
+
+
+def call_hcx(question,us,on_attempt):
     import requests
     from . import config
-    need(config.LLM_MODEL=="HCX-007" and config.LLM_API_BASE.rstrip("/")==ENDPOINT
-         and bool(config.LLM_API_KEY),"HCX_CONFIG_REQUIRED")
+    need(hcx_config_check()["ready"],"HCX_CONFIG_REQUIRED")
     payload=dict(question=question,evidence=us)
     body={"model":"HCX-007","temperature":0,"messages":[
         {"role":"system","content":SYSTEM},
         {"role":"user","content":json.dumps(payload,ensure_ascii=False)}]}
     with requests.Session() as session:
         session.trust_env=False
+        on_attempt()
         r=session.post(ENDPOINT+"/chat/completions",
             headers={"Authorization":"Bearer "+config.LLM_API_KEY},
             json=body,timeout=(10,120),allow_redirects=False)
@@ -329,6 +368,9 @@ def self_test():
             return es,dict(mask_intervals=es,review_events=[],status="REVIEW_REQUIRED",
                            unmapped_non_o_uncovered_tokens=0)
     assert sanitize_again("[D1_P1] 상담",Overlap())[0] is None
+    assert user_message("ACCESS_DENIED")==user_message("NO_RETRIEVAL")
+    assert user_message("CLARIFY_AMBIGUOUS_PERSON")!=user_message("NO_RETRIEVAL")
+    assert "HCX" not in user_message("HCX_CONFIG_REQUIRED")
     print("V7_ANSWER_REPLAY_SELF_TEST_PASS",flush=True)
 
 
@@ -342,14 +384,23 @@ def main():
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--synthetic-hcx",action="store_true",help="Explicitly opt in to sending rechecked synthetic A187 previews only")
     p.add_argument("--self-test",action="store_true")
+    p.add_argument("--check-config",action="store_true",help="Check HCX settings without revealing values or calling API")
     a=p.parse_args();self_test()
     if a.self_test:return
+    if a.check_config or a.synthetic_hcx:
+        cfg=hcx_config_check()
+        emit("V7_HCX_CONFIG",**cfg)
+        if a.check_config:return
+        need(cfg["ready"],"HCX_CONFIG_REQUIRED")
     os.umask(0o077)
     need(a.threads>0 and a.out.resolve().is_relative_to(AUDIT.resolve()) and not a.out.exists(),"ARGUMENT_GUARD")
     rows=read_replay(a.replay)
     detector=load_detector(a)
     rebuild(a,rows,detector)
     counts=Counter();results=[];calls=0
+    def mark_attempt():
+        nonlocal calls
+        calls+=1
     for i,r in enumerate(rows,1):
         packet=r["packet"];status=packet["status"];quotes=[];rescan=[]
         if status=="LOCAL_CONTEXT_READY":
@@ -359,9 +410,8 @@ def main():
             elif not a.synthetic_hcx:status="LOCAL_VALIDATED_NO_EGRESS"
             else:
                 us=units(packet)
-                calls+=1
                 try:
-                    answer=call_hcx(packet["question"],us)
+                    answer=call_hcx(packet["question"],us,mark_attempt)
                     quotes=guard(answer,us)
                     if not quotes:status="MODEL_NO_EVIDENCE"
                     elif not all(scan(x["quote"],detector) for x in quotes):
@@ -373,7 +423,7 @@ def main():
                 except Exception:
                     status="HCX_OR_OUTPUT_ERROR";quotes=[]
         counts[status]+=1
-        results.append(dict(qid=r["qid"],status=status,quotes=quotes,input_rescan=rescan,
+        results.append(dict(qid=r["qid"],status=status,user_message=user_message(status),quotes=quotes,input_rescan=rescan,
                             answer_authorized=False,restore_authorized=False))
         emit("V7_ANSWER_REPLAY_PROGRESS",done=i,total=len(rows),status=status,quotes=len(quotes))
     save(a.out,dict(schema="v7_answer_rehearsal_v1",mode="synthetic_hcx" if a.synthetic_hcx else "local_validation",
