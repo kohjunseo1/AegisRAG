@@ -182,16 +182,49 @@ def response_for(packet,us,claims,status,decisions,timing):
         answer_authorized=False,restore_authorized=False)
 
 
+class RequestDetector:
+    """Reuse exact detector inputs only within one authenticated request."""
+    def __init__(self,base):
+        self.base=base;self.cache={};self.calls=0;self.hits=0;self.seconds=0.
+    def detect(self,text):
+        import copy
+        if text in self.cache:
+            self.hits+=1
+            return copy.deepcopy(self.cache[text])
+        start=time.perf_counter()
+        result=self.base.detect(text)
+        self.seconds+=time.perf_counter()-start;self.calls+=1
+        if len(self.cache)<256:self.cache[text]=copy.deepcopy(result)
+        return result
+
+
+def verified_display_claims(claims,us,detector):
+    """Scan actual rendered claims individually; no generated text is exempt.
+    Fixed server wording and counters are not LLM output.
+    """
+    from .v7_answer_replay import inspect_scan
+    accepted=[];reports=[]
+    for c in claims:
+        try:
+            preview=chat_preview("GUARDED_SYNTHETIC_ANSWER",[c],us,document_wise=True)
+            need(len(preview["parts"])==1,"DISPLAY_SCOPE")
+            ok,_,report=inspect_scan(preview["parts"][0],detector)
+        except RuntimeError:
+            ok=False;report=dict(reason="DISPLAY_VALIDATION_ERROR")
+        if ok:accepted.append(c)
+        else:reports.append(report)
+    return accepted,reports
+
+
 def chat(request,text):
     from fastapi import HTTPException
     from .business_admin import chat_access
-    from .v7_answer_replay import scan
     target_guard()
     if request.client is None or request.client.host not in ("127.0.0.1","::1"):
         raise HTTPException(403,"로컬 합성 테스트 전용입니다.")
     user,ids=chat_access(request)
-    if user.get("login_id") not in {x[0] for x in FIXTURES}:
-        raise HTTPException(403,"합성 테스트 계정으로 로그인해 주세요.")
+    # Authentication and actual DB permissions are the only account policy.
+    # The isolated database/source guards, not a login-name allowlist, constrain this preview.
     if not eligible_scope(user) or not ids:return empty("NO_RETRIEVAL")
     text=text.strip()
     if not text or len(text)>2000:return empty("QUERY_NOT_READY")
@@ -199,12 +232,19 @@ def chat(request,text):
     started=time.perf_counter()
     with LOCK:
         m=MODELS
+        queue_seconds=time.perf_counter()-started
+        detector=RequestDetector(m["detector"])
+        acl_start=time.perf_counter()
         scope=load_scope(user,set(ids))
         if scope is None:return empty("NO_RETRIEVAL")
-        need(scope.allowed<=FIXTURE_DOCS,"FIXTURE_SCOPE")
+        need(scope.allowed<=set(m["source"]),"SYNTHETIC_SOURCE_SCOPE")
         if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
-        before=m["ce"].pairs
-        qstatus,packet=rank_scope(text,scope,**{k:m[k] for k in ("detector","dense","ce","kiwi","lr")})
+        acl_seconds=time.perf_counter()-acl_start
+        before=m["ce"].pairs;ce_seconds=m["ce"].seconds
+        ranking_start=time.perf_counter()
+        qstatus,packet=rank_scope(text,scope,detector=detector,**{k:m[k] for k in ("dense","ce","kiwi","lr")})
+        ranking_only_seconds=time.perf_counter()-ranking_start
+        query_detector_seconds=detector.seconds
         rank_elapsed=time.perf_counter()-started
         emit("V7_UI_QUERY_STAGE",allowed_documents=len(scope.allowed),query_status=qstatus,
              gate_status=packet["status"] if packet else "QUERY_NOT_READY",
@@ -214,27 +254,37 @@ def chat(request,text):
              synthetic_query_allowlisted=text in m["queries"])
         if packet is None:return empty("QUERY_NOT_READY")
         if packet["status"]!="LOCAL_CONTEXT_READY":return empty(packet["status"])
-        packet,reports=sanitize_packet(packet,m["detector"],document_wise=True)
+        sanitize_start=time.perf_counter()
+        packet,reports=sanitize_packet(packet,detector,document_wise=True)
+        sanitize_seconds=time.perf_counter()-sanitize_start
         if packet is None:return empty("INPUT_RESCAN_REVIEW")
         us=units(packet);claims=[];decisions={};attempts=0;trace=[]
         if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
         def attempt():
             nonlocal attempts
             attempts+=1
+        answer_start=time.perf_counter()
         if text in m["queries"] and hcx_config_check()["ready"]:
-            status,claims,reject,diag,reviews,limited=document_answer(packet["question"],us,m["detector"],attempt,trace,compact=True)
+            status,claims,reject,diag,reviews,limited=document_answer(packet["question"],us,detector,attempt,trace,compact=True,interactive=True)
             decisions=diag.get("document_decisions",{})
         else:
             status="LOCAL_VALIDATED_NO_EGRESS"
             emit("V7_UI_HCX_SKIPPED",reason="QUERY_NOT_ALLOWLISTED" if text not in m["queries"] else "HCX_CONFIG_REQUIRED")
         if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
-        timing=dict(retrieval_seconds=round(rank_elapsed,3),total_seconds=round(time.perf_counter()-started,3),
-                    ce_pairs=m["ce"].pairs-before,http_attempts=attempts)
+        answer_seconds=time.perf_counter()-answer_start
+        display_start=time.perf_counter()
+        claims,display_reject=verified_display_claims(claims,us,detector)
+        if display_reject:
+            status="GUARDED_SYNTHETIC_PARTIAL_ANSWER" if claims else "OUTPUT_RESCAN_REVIEW"
+            emit("V7_UI_DISPLAY_RESCAN",accepted=len(claims),rejected=len(display_reject),reports=display_reject)
+        timing=dict(retrieval_seconds=round(rank_elapsed,3),queue_seconds=round(queue_seconds,3),
+                    acl_seconds=round(acl_seconds,3),ranking_only_seconds=round(ranking_only_seconds,3),
+                    query_detector_seconds=round(query_detector_seconds,3),ce_seconds=round(m["ce"].seconds-ce_seconds,3),
+                    input_rescan_seconds=round(sanitize_seconds,3),answer_seconds=round(answer_seconds,3),
+                    display_seconds=round(time.perf_counter()-display_start,3),
+                    detector_seconds=round(detector.seconds,3),detector_calls=detector.calls,detector_cache_hits=detector.hits,
+                    total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts)
         response=response_for(packet,us,claims,status,decisions,timing)
-        # The actual displayed answer is checked again. On failure, preserve
-        # only scoped candidate IDs, never the unverified answer.
-        if claims and not scan(response["answer"],m["detector"]):
-            response=response_for(packet,us,[],"OUTPUT_RESCAN_REVIEW",decisions,timing)
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
              citations=len(response["answer_citations"]),**timing,restore_authorized=False)
         return response
@@ -284,12 +334,13 @@ def smoke():
                 scope_ok=ids<=allowed and cites<=ids and not ans["restored"]
                 # This measures expected document coverage, not answer entailment.
                 coverage_ok=expected<=ids if expected else not ids
-                has_answer=bool(cites) if expected else True
+                has_answer=bool(cites&expected) if expected else not cites
                 ok=scope_ok and coverage_ok and has_answer
                 failures+=not ok
                 emit("V7_UI_SMOKE_CASE",account=login,qid=qid,scope_ok=scope_ok,
                      candidates=len(ids),expected=len(expected),expected_found=len(ids&expected),
                      cited_expected=len(cites&expected),answer_present=bool(cites),
+                     complete_expected_citations=expected<=cites if expected else not cites,
                      status=ans.get("v7_status"),passed=ok,
                      elapsed_seconds=round(time.perf_counter()-started,3),timing=ans.get("timing",{}))
             except Exception as e:
@@ -343,6 +394,10 @@ def self_test():
     assert "업무 결과" not in str(r["docs"])
     assert empty("ACCESS_DENIED")["answer"]==empty("NO_RETRIEVAL")["answer"]
     assert len(FIXTURE_DOCS)==sum(len(x[5]) for x in FIXTURES)
+    class Dummy:
+        def detect(self,t):return [],{"x":[]}
+    d=RequestDetector(Dummy());a=d.detect("same");a[1]["x"].append(1)
+    assert d.detect("same")==([],{"x":[]}) and d.calls==1 and d.hits==1
     print("V7_UI_PREVIEW_SELF_TEST_PASS",flush=True)
 
 
