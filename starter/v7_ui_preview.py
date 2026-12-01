@@ -135,7 +135,7 @@ def preload():
     MODELS=dict(detector=detector,dense=Dense(4,threads),ce=LocalCE(4,threads),
                 kiwi=Kiwi(num_workers=1),lr=lr,source=source,queries=qset)
     emit("V7_UI_MODELS_READY",seconds=round(time.perf_counter()-started,3),
-         query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False)
+         query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False,peak_rss_mib=peak_rss_mib(),threads=threads)
 
 
 def empty(status):
@@ -213,7 +213,21 @@ def verified_display_claims(claims,us,detector):
             ok=False;report=dict(reason="DISPLAY_VALIDATION_ERROR")
         if ok:accepted.append(c)
         else:reports.append(report)
+    # Preserve a combined generated-text safety check as well, excluding
+    # only deterministic server framing. Do not release split PII across claims.
+    if len(accepted)>1:
+        preview=chat_preview("GUARDED_SYNTHETIC_ANSWER",accepted,us,document_wise=True)
+        try:ok,_,report=inspect_scan("\n\n".join(preview["parts"]),detector)
+        except RuntimeError:ok=False;report=dict(reason="DISPLAY_COMBINED_VALIDATION_ERROR")
+        if not ok:
+            reports.append(dict(report,scope="combined_claims"));accepted=[]
     return accepted,reports
+
+
+def peak_rss_mib():
+    import resource,sys
+    n=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(n/(1024*1024 if sys.platform=="darwin" else 1024),1)
 
 
 def chat(request,text):
@@ -283,7 +297,7 @@ def chat(request,text):
                     input_rescan_seconds=round(sanitize_seconds,3),answer_seconds=round(answer_seconds,3),
                     display_seconds=round(time.perf_counter()-display_start,3),
                     detector_seconds=round(detector.seconds,3),detector_calls=detector.calls,detector_cache_hits=detector.hits,
-                    total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts)
+                    total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts,peak_rss_mib=peak_rss_mib())
         response=response_for(packet,us,claims,status,decisions,timing)
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
              citations=len(response["answer_citations"]),**timing,restore_authorized=False)
