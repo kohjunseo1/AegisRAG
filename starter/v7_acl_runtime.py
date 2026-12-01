@@ -170,6 +170,14 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
             emit("V7_FAST_GATE",allowed=len(dids),eligible=0,status=early["status"])
             return status,early
         eligible={d["doc_id"] for d in early["documents"]}
+        from .v7_record_lookup import exact_record_candidates
+        exact=exact_record_candidates(early)
+        if 0<len(exact)<=20:
+            packet=prepare_packet(prepared,exact,scope.allowed,scope.corpus,
+                                  scope.evidence,scope.views,scope.mapping)
+            need(packet["status"]=="LOCAL_CONTEXT_READY","EXACT_RECORD_SCOPE")
+            emit("V7_FAST_RECORD_LOOKUP",eligible=len(eligible),matched=len(exact),ce_pairs=0)
+            return status,packet
         emit("V7_FAST_GATE",allowed=len(dids),eligible=len(eligible),status=early["status"])
     lex=Lexical({d:kiwi_terms(kiwi,scope.corpus.plain[d]) for d in dids})
     qv=dense.encode([prepared[0]],"query")
