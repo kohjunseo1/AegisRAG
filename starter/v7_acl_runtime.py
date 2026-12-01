@@ -149,6 +149,15 @@ def prepare_query(text,detector,scope):
     return dec.status,(qplain,qm,m,names,regs)
 
 
+def bounded_identity_candidates(selected, rr4, eligible, *, name_count, limit=12):
+    """Keep all locally eligible docs for a small single-name scope.
+    Relevance still needs evidence selection; this is NOT a citation decision."""
+    if name_count!=1 or eligible is None or not 0<len(eligible)<=limit:
+        return list(selected)
+    need(set(selected)<=eligible and set(rr4)<=eligible,"EXPANSION_SCOPE")
+    return list(dict.fromkeys([*selected,*rr4,*sorted(eligible)]))
+
+
 def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
     """Same ranking as frozen offline runtime, with scope built before scoring."""
     import numpy as np
@@ -202,9 +211,10 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
     base,rr4,selected=rank_prepared(prepared,scope.corpus,dids,scope.mapping,
         dict(zip(dids,map(float,scores[0]))),lex,kiwi,ce,lr,eligible_docs=eligible)
     need(all(set(r)<=scope.allowed for r in (base,rr4,selected)),"ACL_RANK_SCOPE")
-    packet=prepare_packet(prepared,selected,scope.allowed,scope.corpus,
+    retained=bounded_identity_candidates(selected,rr4,eligible,name_count=len(prepared[3])) if os.getenv("AEGIS_V7_E2E_RECALL","0")=="1" else selected
+    packet=prepare_packet(prepared,retained,scope.allowed,scope.corpus,
                                  scope.evidence,scope.views,scope.mapping)
-    return status,traced(packet,route="ranked",base_ids=base,rr4_ids=rr4,selected_ids=selected,final_ids=[d["doc_id"] for d in packet["documents"]])
+    return status,traced(packet,route="ranked",base_ids=base,rr4_ids=rr4,selected_ids=selected,retained_ids=retained,final_ids=[d["doc_id"] for d in packet["documents"]])
 
 
 def request_preview(request,text,**models):
@@ -255,6 +265,12 @@ def self_test():
               dict(u,status="DISABLED"),dict(u,must_change_password=True)):
         assert eligible_scope(x) is None and ready_scope(None,x,{"A"})==set()
     assert ready_scope(None,u,set())==set()
+    assert bounded_identity_candidates(["A"],["B","A"],{"A","B","C"},name_count=1)==["A","B","C"]
+    assert bounded_identity_candidates(["A"],["B","A"],{"A","B"},name_count=0)==["A"]
+    assert bounded_identity_candidates(["A"],["B","A"],{"A","B"},name_count=1,limit=1)==["A"]
+    try:bounded_identity_candidates(["X"],["A"],{"A"},name_count=1)
+    except RuntimeError:pass
+    else:raise AssertionError("EXPANSION_SCOPE_ACCEPTED")
     print("V7_ACL_ADAPTER_SELF_TEST_PASS",flush=True)
 
 
