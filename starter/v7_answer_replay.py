@@ -339,7 +339,23 @@ CONTEXT_SYSTEM=(
     '출력: {"claims":[{"answer":"완결된 업무 답변","evidence_ids":["S2","S3"]}]}'
 )
 
-def synthesis_request(payload,repair=False,anchor_prompt=False,contextual=False):
+CHAT_STYLE=(
+    "금융사 내부 업무지원 챗봇의 자연스러운 존댓말로 답하세요. 결론을 먼저 안내하고 필요한 세부 정보를 이어서 설명하세요. "
+    "짧은 이름+문서명 검색 질의는 관련 문서의 핵심 업무 내용과 처리 상태를 알려 달라는 의미로 이해하세요. "
+    "문서에서 확인된 사실만 안내하고 불명확한 세부 정보는 제외하세요. 일부 사실만 확실해도 그 사실을 안내하세요. "
+    "검색 대상이 문맥상 명확하면 실명, 검색인물1, 인물 별칭을 반복할 필요가 없습니다. "
+    "해당 고객, 해당 위임인 또는 주어 생략으로 자연스럽게 작성하세요. "
+    "업무 상태를 실제 처리한 것처럼 말하지 말고 문서에 기록된 결과임을 명확히 하세요. "
+    "원문에 없는 추가 안내, 절차, 완료 보장 또는 고객 본인이라는 가정은 하지 마세요. "
+    "문서 제목만 반환하거나 개인정보 필드를 나열하지 마세요."
+)
+EMPTY_RETRY_STYLE=(
+    "첫 응답에서 확인 가능한 사실을 선택하지 못했습니다. 동일한 문서만 다시 살펴보세요. "
+    "문서가 검색 대상과 관련되고 일부 업무 사실이 명백하면 그 사실만 정중하게 안내하세요. "
+    "특정 개인정보 값이나 동일인 여부를 추정하지 마세요. 근거가 정말 없거나 대상이 불명확하면 빈 배열을 유지하세요."
+)
+
+def synthesis_request(payload,repair=False,anchor_prompt=False,contextual=False,chat_style=False,empty_retry=False):
     ids=[u["id"] for u in payload["evidence"]]
     need(bool(ids) and len(set(ids))==len(ids),"EVIDENCE_UNIT_COUNT")
     req=structured_request(payload)
@@ -352,6 +368,8 @@ def synthesis_request(payload,repair=False,anchor_prompt=False,contextual=False)
             "required":["answer","evidence_ids"],"additionalProperties":False}}},
         "required":["claims"],"additionalProperties":False}
     req["messages"][0]["content"]=CONTEXT_SYSTEM if contextual else SYNTHESIS_SYSTEM+(" "+ANCHOR_INSTRUCTIONS if anchor_prompt else "")
+    if chat_style:req["messages"][0]["content"]+=" "+CHAT_STYLE
+    if empty_retry:req["messages"][0]["content"]+=" "+EMPTY_RETRY_STYLE
     if repair:
         req["messages"][0]["content"]+=" 이전 출력의 구조 또는 근거 ID가 검증에 실패했습니다. 이번에는 실제 입력 ID와 문서별 근거를 다시 확인하세요."
     return req
@@ -492,6 +510,51 @@ def verify_claims(response,claims):
     need(set(checked)==ids,"VERIFIER_OUTPUT_SCHEMA")
     return [c for i,c in enumerate(claims,1) if checked["C"+str(i)]=="SUPPORTED"],checked
 
+# Display is deliberately separate from the verified, restorable claim.
+# No further LLM call, fact generation or PII restoration.
+DISPLAY_ALIAS=re.compile(r"\[D\d+_(?:P|V)\d+\](?:\((?:"+"|".join(re.escape(x) for x in ["인물",*LABELS.values()])+r")\))?")
+DISPLAY_TARGET_ROLE=re.compile(r"(?=\s*(?:고객|위임인|신청인|대리인|직원|담당자|수신인|상담사|회원))")
+
+def chat_preview(status,claims,us):
+    """No authorization: render only an already accepted synthetic claim set.
+    Keep machine IDs and original claims in the audit, not in conversational text.
+    Non-target aliases stay distinguishable; do not equate different people.
+    """
+    if not claims:
+        if status=="MODEL_NO_EVIDENCE":
+            return dict(message="관련 문서는 찾았지만, 요청하신 내용을 뒷받침할 수 있는 답변을 생성하지 못했습니다. 확인하고 싶은 업무 내용을 조금 더 구체적으로 말씀해 주세요.",sources=[])
+        if status=="OUTPUT_CLAIMS_REJECTED":
+            return dict(message="관련 문서는 찾았으나 확인 가능한 근거만으로 안전한 답변을 제공하기 어렵습니다. 조회하려는 업무 내용을 조금 더 구체적으로 말씀해 주세요.",sources=[])
+        return dict(message=user_message(status),sources=[])
+    idx={u["id"]:u for u in us};parts=[];sources=[]
+    for c in claims:
+        picked=[idx[i] for i in c["evidence_ids"]]
+        need(bool(picked) and all(u["doc_id"]==c["doc_id"] for u in picked),"DISPLAY_SCOPE")
+        targets=set(picked[0]["target_aliases"])
+        support=set(ALIAS.findall("\n".join(u["quote"] for u in picked)))
+        text=c["answer"]
+        need(set(ALIAS.findall(text))<=support,"DISPLAY_ALIAS_SCOPE")
+        def replace(m):
+            token=ALIAS.match(m.group()).group()
+            rest=text[m.end():]
+            if token in targets:
+                return "해당" if DISPLAY_TARGET_ROLE.match(rest) else "해당 인물"
+            if "_P" in token:return "비공개 인물 "+token.split("_P")[1].rstrip("]")
+            typ=m.group()[len(token):].strip("()")
+            return "비공개 "+(typ or "정보")+" "+token.split("_V")[1].rstrip("]")
+        text=DISPLAY_ALIAS.sub(replace,text)
+        text=re.sub(r"검색인물1(?=\s*(?:고객|위임인|신청인|직원|담당자|회원))","해당",text)
+        text=re.sub(r"검색인물1(?!\d)","해당 인물",text)
+        text=text.replace("[REDACTED_UNCLASSIFIED]","[비공개]").replace("[ROLE_REFERENCE]","해당 인물")
+        need(not ALIAS.search(text) and not RESERVED.search(text) and not re.search(r"검색인물\d+",text),"DISPLAY_MARKER")
+        parts.append(text.strip())
+        sources.append(dict(doc_id=c["doc_id"],evidence_ids=c["evidence_ids"],
+                            identity_context_ids=c.get("identity_context_ids",[])))
+    intro="조회된 문서의 내용을 안내드립니다."
+    if status=="GUARDED_SYNTHETIC_PARTIAL_ANSWER":
+        intro="조회된 문서에서 확인 가능한 내용만 안내드립니다."
+    return dict(message=intro+"\n\n"+"\n\n".join(parts),sources=sources)
+
 def hcx_config_check():
     from . import config
     from dotenv import dotenv_values
@@ -601,13 +664,13 @@ def structured_request(payload):
                 {"role":"user","content":json.dumps(payload,ensure_ascii=False)}]}
 
 
-def call_hcx(question,us,on_attempt,*,synthesis=False,repair=False,probe_plain=False,probe=False,anchor_prompt=False,contextual=False,review_candidates=None):
+def call_hcx(question,us,on_attempt,*,synthesis=False,repair=False,probe_plain=False,probe=False,anchor_prompt=False,contextual=False,review_candidates=None,chat_style=False,empty_retry=False):
     import requests
     from . import config
     need(hcx_config_check()["ready"],"HCX_CONFIG_REQUIRED")
     payload=dict(question=question,evidence=us)
     body=(verification_request(verification_payload(question,us,review_candidates)) if review_candidates is not None
-          else synthesis_request(payload,repair=repair,anchor_prompt=anchor_prompt,contextual=contextual)
+          else synthesis_request(payload,repair=repair,anchor_prompt=anchor_prompt,contextual=contextual,chat_style=chat_style,empty_retry=empty_retry)
           if synthesis else structured_request(payload))
     if probe_plain:
         # Minimal non-PII probe only. Never use this branch for real data.
@@ -744,6 +807,16 @@ def self_test():
         except RuntimeError:pass
         else:raise AssertionError("VERIFIER_FAIL_OPEN")
     print("V7_CONTEXT_VERIFICATION_SELF_TEST_PASS",flush=True)
+    assert chat_preview("GUARDED_SYNTHETIC_ANSWER",cands,u)["message"].endswith("처리 완료")
+    sample=dict(cands[0],answer="검색인물1 고객의 요청이 처리되었습니다.")
+    assert chat_preview("GUARDED_SYNTHETIC_ANSWER",[sample],u)["message"].endswith("해당 고객의 요청이 처리되었습니다.")
+    sample=dict(cands[0],answer="[D1_P1](인물) 고객님의 요청이 처리되었습니다.",evidence_ids=["S1","S2"])
+    assert chat_preview("GUARDED_SYNTHETIC_ANSWER",[sample],u)["message"].endswith("해당 고객님의 요청이 처리되었습니다.")
+    assert "관련 문서는 찾았지만" in chat_preview("MODEL_NO_EVIDENCE",[],[])["message"]
+    assert chat_preview("NO_RETRIEVAL",[],[])==chat_preview("ACCESS_DENIED",[],[])
+    req3=synthesis_request({"question":"업무","evidence":u},contextual=True,chat_style=True,empty_retry=True)
+    assert CHAT_STYLE in req3["messages"][0]["content"] and EMPTY_RETRY_STYLE in req3["messages"][0]["content"]
+    print("V7_CHAT_PRESENTATION_SELF_TEST_PASS",flush=True)
     # Demonstrate the known semantic gap: an existing citation can still
     # be attached to a false claim. A structural pass is not semantic approval.
     false_claim='{"claims":[{"answer":"[D1_P1](인물) 상담 취소","evidence_ids":["S1"]}]}'
@@ -841,7 +914,7 @@ def build_quality_audit(a,rows,results,contexts):
                 abstention_appropriate=None,notes=None)))
     return dict(schema="v7_answer_quality_audit_v1",scope="SYNTHETIC_A187_DEVELOPMENT_ONLY",
         contains_original_synthetic_text=True,semantic_review_completed=False,
-        prompt_variant="context_verified_v1" if a.context_verified else "explicit_target_anchor_v1" if a.anchor_prompt else "baseline",
+        prompt_variant="context_chat_v1" if a.chat_style else "context_verified_v1" if a.context_verified else "explicit_target_anchor_v1" if a.anchor_prompt else "baseline",
         answer_authorized=False,restore_authorized=False,rows=output)
 
 
@@ -860,11 +933,13 @@ def main():
     p.add_argument("--excerpt-only",action="store_true",help="Legacy evidence-selection baseline; default is document-grounded synthesis")
     p.add_argument("--anchor-prompt",action="store_true",help="Experimental explicit target-anchor plus fact citation instructions; guard unchanged")
     p.add_argument("--context-verified",action="store_true",help="Synthetic-only experimental identity context plus second HCX claim review")
+    p.add_argument("--chat-style",action="store_true",help="Natural business chatbot wording; one empty-generation retry; no restoration")
     p.add_argument("--check-config",action="store_true",help="Check HCX settings without revealing values or calling API")
     p.add_argument("--probe-hcx",action="store_true",help="Two tiny non-PII plain/structured API probes; no DB or model")
     a=p.parse_args();self_test()
     if a.self_test:return
     need(not a.context_verified or (a.synthetic_hcx and a.quality_audit and not a.anchor_prompt and not a.excerpt_only),"CONTEXT_REVIEW_ARGUMENTS")
+    need(not a.chat_style or a.context_verified,"CHAT_STYLE_ARGUMENTS")
     if a.check_config or a.synthetic_hcx or a.probe_hcx:
         cfg=hcx_config_check()
         emit("V7_HCX_CONFIG",**cfg)
@@ -888,7 +963,7 @@ def main():
     for i,r in enumerate(rows,1):
         started=time.perf_counter();calls_before=calls
         packet=r["packet"];status=packet["status"];quotes=[];rescan=[];claims=[];rejected={};format_repair=False;diagnostics={}
-        review_audit=None
+        review_audit=None;empty_retry=False;initial_diagnostics=None;us=[]
         if status=="LOCAL_CONTEXT_READY":
             packet,rescan=sanitize_packet(packet,detector)
             emit("V7_INPUT_RESCAN",qid=r["qid"],reports=rescan,passed=packet is not None)
@@ -909,7 +984,7 @@ def main():
                         else:status="GUARDED_SYNTHETIC_EXCERPTS"
                     else:
                         for repair in (False,True):
-                            answer=call_hcx(packet["question"],us,mark_attempt,synthesis=True,repair=repair,anchor_prompt=a.anchor_prompt,contextual=a.context_verified)
+                            answer=call_hcx(packet["question"],us,mark_attempt,synthesis=True,repair=repair,anchor_prompt=a.anchor_prompt,contextual=a.context_verified,chat_style=a.chat_style)
                             try:
                                 claims,rejected=synthesis_guard(answer,us,detector,diagnostics if a.quality_audit else None,contextual=a.context_verified)
                                 break
@@ -917,6 +992,12 @@ def main():
                                 if repair or str(e) not in ("OUTPUT_NOT_JSON","OUTPUT_SCHEMA","OUTPUT_EVIDENCE_ID"):raise
                                 format_repair=True
                                 emit("V7_HCX_FORMAT_REPAIR",qid=r["qid"],reason=str(e))
+                        if a.chat_style and not claims and not rejected and diagnostics.get("raw_claim_count")==0 and not format_repair:
+                            empty_retry=True
+                            initial_diagnostics=diagnostics;diagnostics={}
+                            emit("V7_EMPTY_GENERATION_RETRY",qid=r["qid"],reason="EMPTY_CLAIMS")
+                            answer=call_hcx(packet["question"],us,mark_attempt,synthesis=True,contextual=True,chat_style=True,empty_retry=True)
+                            claims,rejected=synthesis_guard(answer,us,detector,diagnostics,contextual=True)
                         if a.context_verified and claims:
                             review_audit=dict(candidates=claims,verdicts=None,model="HCX-007",independent=False,completed=False)
                             verdict_raw=call_hcx(packet["question"],us,mark_attempt,review_candidates=claims)
@@ -935,8 +1016,15 @@ def main():
                     if status=="HCX_HTTP_429":hcx_limited=True
                 except Exception:
                     status="HCX_OR_OUTPUT_ERROR";quotes=[];claims=[]
+        display=None
+        if a.chat_style:
+            try:display=chat_preview(status,claims,us)
+            except RuntimeError:
+                status="DISPLAY_SCOPE_FAILED";claims=[];quotes=[]
+                display=chat_preview(status,claims,[])
         counts[status]+=1
-        results.append(dict(qid=r["qid"],status=status,user_message=user_message(status),quotes=quotes,claims=claims,
+        results.append(dict(qid=r["qid"],status=status,user_message=display["message"] if display else user_message(status),quotes=quotes,claims=claims,
+                            chatbot_preview=display,empty_generation_retry=empty_retry,initial_claim_diagnostics=initial_diagnostics,
                             answer_preview="\n".join("["+c["doc_id"]+"] "+c["answer"] for c in claims),
                             rejected_claims=rejected,format_repair=format_repair,semantic_verified=False,input_rescan=rescan,
                             claim_diagnostics=diagnostics if a.quality_audit else None,
@@ -946,7 +1034,7 @@ def main():
         emit("V7_ANSWER_REPLAY_PROGRESS",done=i,total=len(rows),status=status,quotes=len(quotes))
     save(a.out,dict(schema="v7_answer_rehearsal_v2",mode="synthetic_hcx" if a.synthetic_hcx else "local_validation",
          answer_mode="excerpt_only" if a.excerpt_only else "document_grounded_synthesis",
-         prompt_variant="context_verified_v1" if a.context_verified else "explicit_target_anchor_v1" if a.anchor_prompt else "baseline",
+         prompt_variant="context_chat_v1" if a.chat_style else "context_verified_v1" if a.context_verified else "explicit_target_anchor_v1" if a.anchor_prompt else "baseline",
          external_calls_attempted=calls,production_egress_approved=False,answer_authorized=False,
          restore_authorized=False,db_writes=False,rows=results))
     if a.quality_audit:
