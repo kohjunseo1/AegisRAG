@@ -26,13 +26,14 @@ def safe_field(s):
     return bool(s and len(s)<=240 and SAFE_FIELD.fullmatch(s) and not ALIAS.search(s))
 
 
-def complaint_records(question, units):
+def complaint_records(question, units, *, documents=None):
     """Return exact row facts and citations or None. No LLM or free-text facts."""
     q=" ".join(question.split())
     if not INTENT.fullmatch(q):return None
     groups=defaultdict(list)
     for u in units:groups[u['doc_id']].append(u)
     sources=[];blocks=[];record_count=0
+    texts={d['doc_id']:d['text'] for d in (documents or [])}
     for doc, rows in groups.items():
         title=rows[0]['quote'].strip()
         if not FAMILY_TITLE.search(title):continue
@@ -42,6 +43,16 @@ def complaint_records(question, units):
         targets=set(rows[0]['target_aliases'])
         if not targets or any(set(u['target_aliases'])!=targets for u in rows):return None
         records=[];notes=[];table_count=0;seen_ids=set()
+        # Retain only continuations from the very same source line as an
+        # explicitly target-bound note; sentence adjacency alone is insufficient.
+        continuations={}
+        for line in texts.get(doc,'').splitlines():
+            parts=[p.strip() for p in re.split(r'(?<=[.!?。])\s+',line) if p.strip()]
+            if len(parts)>1 and NOTE.fullmatch(parts[0]):
+                if parts[0] in continuations:return None
+                continuations[parts[0]]=parts[1:]
+        by_quote=defaultdict(list)
+        for u in rows:by_quote[u['quote'].strip()].append(u)
         for u in rows[1:]:
             quote=u['quote'].strip()
             if '|' in quote:
@@ -58,6 +69,14 @@ def complaint_records(question, units):
                 if note and note.group(1) in targets:
                     if not safe_field(note.group(2)):return None
                     notes.append((u['id'],note.group(2)))
+                    for part in continuations.get(quote,[]):
+                        matching=by_quote.get(part,[])
+                        if len(matching)!=1:return None
+                        # Generalize the explicitly recorded handler's name,
+                        # not their action, tense, or completion status.
+                        rendered=re.sub(r'^담당(?:자)?\s*\[D\d+_P\d+\](?:\(인물\))?\s*(?:이|가)\s+', '담당자가 ',part)
+                        if not safe_field(rendered):return None
+                        notes.append((matching[0]['id'],rendered))
         if not table_count or not records:return None
         # Date belongs to the document heading, not necessarily the incident.
         date=m.group('date') or '미기재'
@@ -86,6 +105,13 @@ def self_test():
     assert complaint_records(q,a+[u(6,'C','주간 VOC 요약 (2026-03-01)',['[D3_P1]'])]) is None
     assert complaint_records(q,[dict(x,target_aliases=[]) for x in a]) is None
     assert complaint_records(q,[*a[:1],dict(a[1],quote=a[1]['quote']+' [D1_V1](전화번호)'),*a[2:]]) is None
+    extra=u(7,'A','담당 [D1_P3](인물)이 직접 회신 예정.',t)
+    b=[*a[:4],extra,a[4]]
+    raw=[dict(doc_id='A',text='\n'.join(x['quote'] for x in a[:3])+'\n'+a[3]['quote']+' '+extra['quote'])]
+    result=complaint_records(q,b,documents=raw)
+    assert result and '담당자가 직접 회신 예정.' in result['message'] and '7' in result['sources'][0]['evidence_ids']
+    raw[0]['text']=raw[0]['text'].replace(' '+extra['quote'],'\n'+extra['quote'])
+    assert '회신 예정' not in complaint_records(q,b,documents=raw)['message']
     print('V7_TYPED_RECORDS_SELF_TEST_PASS',flush=True)
 
 if __name__=='__main__':self_test()
