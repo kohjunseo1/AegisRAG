@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
+from .v7_record_lookup import local_record_lookup
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
     sanitize_packet, units, document_answer, chat_preview, candidate_documents,
     user_message, hcx_config_check, need, emit)
@@ -118,9 +119,19 @@ def preload():
     from kiwipiepy import Kiwi
     with rag_conn() as c,c.cursor() as cur:
         cur.execute("SET TRANSACTION READ ONLY");check_sources(cur,source)
+    if os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1":
+        from .business_admin import connection
+        with connection() as conn:
+            admin=conn.execute("""SELECT u.user_id,u.role_code,u.status,u.must_change_password,r.can_manage_users
+                FROM auth.user_info u JOIN auth.role_info r USING(role_code)
+                WHERE u.login_id=\'businessadmin\'""").fetchone()
+        need(admin and synthetic_admin_enabled(admin),"ADMIN_PREVIEW_ACCOUNT_NOT_READY")
+        scope=load_scope(admin,set(source),synthetic_admin=True)
+        need(scope is not None and len(scope.allowed)==184,"ADMIN_FULL_SCOPE_PREFLIGHT")
+        emit("V7_UI_ADMIN_SCOPE_READY",documents=len(scope.allowed),mentions=len(scope.evidence.mentions))
+        del scope
     qset=set()
-    # The user has confirmed this local A187 evaluation query set is synthetic.
-    # Arbitrary UI text is processed locally only, never sent to HCX in this mode.
+    # Known evaluation queries retained only as diagnostic metadata.
     for row in read_jsonl(EVAL/"holdout_retrieval_queries.jsonl"):
         vals=[row[k] for k in ("query","question","text") if isinstance(row.get(k),str)]
         need(vals and len(set(vals))==1,"QUERY_FORMAT");qset.add(vals[0].strip())
@@ -135,7 +146,9 @@ def preload():
     MODELS=dict(detector=detector,dense=Dense(4,threads),ce=LocalCE(4,threads),
                 kiwi=Kiwi(num_workers=1),lr=lr,source=source,queries=qset)
     MODELS["ce"].length_bucket=os.getenv("AEGIS_V7_CE_BUCKET","0")=="1"
-    emit("V7_UI_MODELS_READY",ce_length_bucket=MODELS["ce"].length_bucket,seconds=round(time.perf_counter()-started,3),
+    MODELS["gate_prune"]=os.getenv("AEGIS_V7_GATE_PRUNE","0")=="1"
+    MODELS["free_query"]=os.getenv("AEGIS_V7_FREE_QUERY","0")=="1"
+    emit("V7_UI_MODELS_READY",ce_length_bucket=MODELS["ce"].length_bucket,gate_prune=MODELS["gate_prune"],free_query=MODELS["free_query"],seconds=round(time.perf_counter()-started,3),
          query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False,peak_rss_mib=peak_rss_mib(),threads=threads,admin_preview=os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1")
 
 
@@ -172,9 +185,13 @@ def fresh_scope(request,user,allowed,source,*,synthetic_admin=False):
         return set(got)==allowed and all(source.get(d)==h for d,h in got.items())
 
 
-def response_for(packet,us,claims,status,decisions,timing):
+def response_for(packet,us,claims,status,decisions,timing,*,local=None):
     preview=chat_preview(status,claims,us,document_wise=True)
-    candidates=candidate_documents(us,claims,decisions)
+    if local is not None:
+        need(not claims and status=="LOCAL_RECORD_LOOKUP","LOCAL_LOOKUP_SCOPE")
+        preview=local
+    cited=claims if local is None else local["sources"]
+    candidates=candidate_documents(us,cited,decisions)
     # Candidate inventory is distinct from claims/citations. Only an already
     # sanitized packet is used for display; never expose vault values or raw text.
     docs=[]
@@ -186,7 +203,7 @@ def response_for(packet,us,claims,status,decisions,timing):
         snippet=masked_docs.get(d["doc_id"],"")
         docs.append(dict(doc_id=d["doc_id"],score=None,tokens=[],masked_text=label+("\n\n[가명처리 문서]\n"+snippet if snippet else "")))
     message=preview["message"]
-    if candidates:
+    if candidates and local is None:
         if not claims:
             message=("조회 범위에서 검색 후보를 찾았습니다. 현재 합성 테스트 설정에서는 이 요청의 외부 답변 생성이 제한되어 있습니다." if status=="LOCAL_VALIDATED_NO_EGRESS" else "조회 범위에서 검색 후보를 찾았지만 검증된 요약을 제공하지 못했습니다.")
         message+="\n\n검색 후보 "+str(len(candidates))+"건 중 답변 근거로 사용한 문서는 "+str(len({c["doc_id"] for c in claims}))+"건입니다."
@@ -196,6 +213,7 @@ def response_for(packet,us,claims,status,decisions,timing):
     return dict(answer=message,recheck={"action":"none"},masked_query=packet["question"],
         query_tokens=[],docs=docs,restored={},v7_status=status,synthetic_preview=True,
         search_candidates=candidates,answer_citations=preview["sources"],timing=timing,
+        answer_mode="LOCAL_RECORD_LOOKUP" if local is not None else "HCX_OR_CANDIDATES",
         answer_authorized=False,restore_authorized=False)
 
 
@@ -247,6 +265,16 @@ def peak_rss_mib():
     return round(n/(1024*1024 if sys.platform=="darwin" else 1024),1)
 
 
+def contains_config_secret(text):
+    """Prevent accidental credential paste from leaving the isolated preview."""
+    from . import config
+    from dotenv import dotenv_values
+    env=dotenv_values(config.ROOT/".env")
+    secret_names=("KEY","PASSWORD","SECRET","TOKEN","DSN")
+    return any(isinstance(v,str) and len(v)>=8 and v in text
+               for k,v in env.items() if any(x in k.upper() for x in secret_names))
+
+
 def chat(request,text):
     from fastapi import HTTPException
     target_guard()
@@ -256,7 +284,7 @@ def chat(request,text):
     user,ids,admin=preview_access(request,MODELS["source"])
     if (not admin and not eligible_scope(user)) or not ids:return empty("NO_RETRIEVAL")
     text=text.strip()
-    if not text or len(text)>2000:return empty("QUERY_NOT_READY")
+    if not text or len(text)>2000 or contains_config_secret(text):return empty("QUERY_NOT_READY")
     started=time.perf_counter()
     with LOCK:
         m=MODELS
@@ -270,7 +298,7 @@ def chat(request,text):
         acl_seconds=time.perf_counter()-acl_start
         before=m["ce"].pairs;ce_seconds=m["ce"].seconds;ce_padding=getattr(m["ce"],"padded_tokens",0)
         ranking_start=time.perf_counter()
-        qstatus,packet=rank_scope(text,scope,detector=detector,**{k:m[k] for k in ("dense","ce","kiwi","lr")})
+        qstatus,packet=rank_scope(text,scope,detector=detector,gate_prune=m["gate_prune"],**{k:m[k] for k in ("dense","ce","kiwi","lr")})
         ranking_only_seconds=time.perf_counter()-ranking_start
         query_detector_seconds=detector.seconds
         rank_elapsed=time.perf_counter()-started
@@ -292,7 +320,11 @@ def chat(request,text):
             nonlocal attempts
             attempts+=1
         answer_start=time.perf_counter()
-        if text in m["queries"] and hcx_config_check()["ready"]:
+        local=local_record_lookup(packet["question"],us)
+        if local is not None:
+            status="LOCAL_RECORD_LOOKUP"
+            emit("V7_UI_LOCAL_LOOKUP",documents=len(local["sources"]),http_attempts=0)
+        elif (m["free_query"] or text in m["queries"]) and hcx_config_check()["ready"] and not contains_config_secret(packet["question"]+"\n"+"\n".join(u["quote"] for u in us)):
             status,claims,reject,diag,reviews,limited=document_answer(packet["question"],us,detector,attempt,trace,compact=True,interactive=True)
             decisions=diag.get("document_decisions",{})
             from collections import Counter
@@ -315,7 +347,7 @@ def chat(request,text):
                     display_seconds=round(time.perf_counter()-display_start,3),
                     detector_seconds=round(detector.seconds,3),detector_calls=detector.calls,detector_cache_hits=detector.hits,
                     total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts,peak_rss_mib=peak_rss_mib())
-        response=response_for(packet,us,claims,status,decisions,timing)
+        response=response_for(packet,us,claims,status,decisions,timing,local=local)
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
              citations=len(response["answer_citations"]),**timing,restore_authorized=False)
         return response
@@ -383,6 +415,58 @@ def smoke():
     if failures:raise SystemExit(1)
 
 
+def admin_smoke():
+    """Use actual HTTP login. Compare candidate coverage with existing Gold
+    only after the requests. Never log password or provider response body."""
+    import getpass
+    import requests
+    base="http://127.0.0.1:8000"
+    queries={}
+    for row in read_jsonl(EVAL/"holdout_retrieval_queries.jsonl"):
+        vals=[row[k] for k in ("query","question","text") if isinstance(row.get(k),str)]
+        need(vals and len(set(vals))==1,"QUERY_FORMAT")
+        queries[row["qid"]]=vals[0]
+    expected={"Q002":{"H0141"},"Q016":{"H0121","H0100","H0036","H0162","H0111","H0026","H0127","H0065","H0154"}}
+    # Expected IDs are used only for evaluation, not sent with queries.
+    password=getpass.getpass("기존 businessadmin 비밀번호: ")
+    failures=0;rows=[]
+    with requests.Session() as session:
+        session.trust_env=False;session.headers.update({"Origin":base})
+        rr=session.post(base+"/api/login",json={"login_id":"businessadmin","password":password},timeout=20)
+        del password
+        need(rr.ok and rr.json().get("ok") is True,"ADMIN_LOGIN_FAILED")
+        me=session.get(base+"/api/me",timeout=10)
+        need(me.ok and me.json().get("synthetic_admin_preview") is True,"ADMIN_PREVIEW_NOT_ENABLED")
+        csrf=me.json()["csrf"]
+        for qid,gold in expected.items():
+            started=time.perf_counter()
+            try:
+                rr=session.post(base+"/api/chat",json={"query":queries[qid],"k":3},headers={"X-CSRF-Token":csrf},timeout=240)
+                need(rr.ok,"ADMIN_CHAT_HTTP")
+                data=rr.json()
+                if not data.get("synthetic_preview"):
+                    emit("V7_ADMIN_SMOKE_ERROR",qid=qid,error=data.get("error","UNKNOWN")[:180])
+                    failures+=1;continue
+                docs={d["doc_id"] for d in data["docs"]}
+                cited={d["doc_id"] for d in data.get("answer_citations",[])}
+                ok=gold<=docs and gold<=cited and cited<=docs
+                failures+=not ok
+                row=dict(qid=qid,expected=len(gold),found=len(docs&gold),cited=len(cited&gold),
+                    candidate_count=len(docs),citation_count=len(cited),
+                    status=data["v7_status"],answer_mode=data.get("answer_mode"),
+                    passed=ok,elapsed_seconds=round(time.perf_counter()-started,3),timing=data.get("timing",{}))
+                rows.append(dict(row,answer=data["answer"],candidate_ids=sorted(docs),citation_ids=sorted(cited)))
+                emit("V7_ADMIN_SMOKE_CASE",**row)
+            except Exception as exc:
+                failures+=1;emit("V7_ADMIN_SMOKE_ERROR",qid=qid,error=type(exc).__name__)
+    # Private synthetic answer review only; omit all session and account details.
+    path=AUDIT/"e2e_runtime"/("admin_smoke_"+str(time.time_ns())+".json")
+    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,"w") as out:json.dump(dict(rows=rows,failures=failures,semantic_accuracy_verified=False),out,ensure_ascii=False,indent=2)
+    emit("V7_ADMIN_SMOKE_COMPLETE",cases=len(expected),failures=failures,private_report=str(path))
+    if failures:raise SystemExit(1)
+
+
 def name_audit():
     """Offline developer diagnostic, not an HTTP endpoint or identity proof."""
     import getpass
@@ -430,6 +514,8 @@ def self_test():
         def detect(self,t):return [],{"x":[]}
     d=RequestDetector(Dummy());a=d.detect("same");a[1]["x"].append(1)
     assert d.detect("same")==([],{"x":[]}) and d.calls==1 and d.hits==1
+    from .v7_record_lookup import self_test as record_test
+    record_test()
     print("V7_UI_PREVIEW_SELF_TEST_PASS",flush=True)
 
 
@@ -438,9 +524,11 @@ if __name__=="__main__":
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--apply-fixture",action="store_true")
     p.add_argument("--http-smoke",action="store_true")
+    p.add_argument("--admin-smoke",action="store_true",help="Actual existing admin login, two representative queries, no repeated retrieval benchmark")
     p.add_argument("--name-audit",action="store_true",help="Read-only local synthetic corpus / fixture scope check; interactive name, aggregate output only")
     a=p.parse_args();self_test()
     if a.self_test:pass
     elif a.http_smoke:smoke()
+    elif a.admin_smoke:admin_smoke()
     elif a.name_audit:name_audit()
     else:fixture(a.apply_fixture)
