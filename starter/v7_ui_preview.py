@@ -139,6 +139,7 @@ def preload():
 
 
 def empty(status):
+    emit("V7_UI_CHAT_STOP",status=status,http_attempts=0)
     return dict(answer=user_message(status),recheck={"action":"none"},masked_query="",
         query_tokens=[],docs=[],restored={},v7_status=status,synthetic_preview=True,
         answer_authorized=False,restore_authorized=False)
@@ -169,7 +170,8 @@ def response_for(packet,us,claims,status,decisions,timing):
         docs.append(dict(doc_id=d["doc_id"],score=None,tokens=[],masked_text=label))
     message=preview["message"]
     if candidates:
-        if not claims:message="조회 범위에서 검색 후보를 찾았지만 검증된 요약을 제공하지 못했습니다."
+        if not claims:
+            message=("조회 범위에서 검색 후보를 찾았습니다. 현재 합성 테스트 설정에서는 이 요청의 외부 답변 생성이 제한되어 있습니다." if status=="LOCAL_VALIDATED_NO_EGRESS" else "조회 범위에서 검색 후보를 찾았지만 검증된 요약을 제공하지 못했습니다.")
         message+="\n\n검색 후보 "+str(len(candidates))+"건 중 답변 근거로 사용한 문서는 "+str(len({c["doc_id"] for c in claims}))+"건입니다."
         if len(candidates)>len({c["doc_id"] for c in claims}):
             message+=" 나머지 검색 후보는 답변 근거와 구분하여 표시합니다."
@@ -204,6 +206,12 @@ def chat(request,text):
         before=m["ce"].pairs
         qstatus,packet=rank_scope(text,scope,**{k:m[k] for k in ("detector","dense","ce","kiwi","lr")})
         rank_elapsed=time.perf_counter()-started
+        emit("V7_UI_QUERY_STAGE",allowed_documents=len(scope.allowed),query_status=qstatus,
+             gate_status=packet["status"] if packet else "QUERY_NOT_READY",
+             ranked_count=packet.get("ranked_count",0) if packet else 0,
+             context_documents=len(packet.get("documents",[])) if packet else 0,
+             ce_pairs=m["ce"].pairs-before,retrieval_seconds=round(rank_elapsed,3),
+             synthetic_query_allowlisted=text in m["queries"])
         if packet is None:return empty("QUERY_NOT_READY")
         if packet["status"]!="LOCAL_CONTEXT_READY":return empty(packet["status"])
         packet,reports=sanitize_packet(packet,m["detector"],document_wise=True)
@@ -216,7 +224,9 @@ def chat(request,text):
         if text in m["queries"] and hcx_config_check()["ready"]:
             status,claims,reject,diag,reviews,limited=document_answer(packet["question"],us,m["detector"],attempt,trace,compact=True)
             decisions=diag.get("document_decisions",{})
-        else:status="LOCAL_VALIDATED_NO_EGRESS"
+        else:
+            status="LOCAL_VALIDATED_NO_EGRESS"
+            emit("V7_UI_HCX_SKIPPED",reason="QUERY_NOT_ALLOWLISTED" if text not in m["queries"] else "HCX_CONFIG_REQUIRED")
         if not fresh_scope(request,user,scope.allowed,m["source"]):return empty("NO_RETRIEVAL")
         timing=dict(retrieval_seconds=round(rank_elapsed,3),total_seconds=round(time.perf_counter()-started,3),
                     ce_pairs=m["ce"].pairs-before,http_attempts=attempts)
@@ -291,6 +301,37 @@ def smoke():
     if failures:raise SystemExit(1)
 
 
+def name_audit():
+    """Offline developer diagnostic, not an HTTP endpoint or identity proof."""
+    import getpass
+    import re
+    import psycopg
+    from .business_admin import connection
+    preflight()
+    source=source_hashes()
+    name=getpass.getpass("합성 데이터의 검색 이름 (출력되지 않음): ").strip()
+    canonical=re.sub(r"\s+","",name)
+    need(bool(re.fullmatch("[가-힣]{2,6}",canonical)),"SYNTHETIC_NAME_FORMAT")
+    pattern=re.compile(r"\s*".join(map(re.escape,canonical)))
+    hits={str(row["id"]) for row in read_jsonl(EVAL/"holdout_labeled.jsonl") if pattern.search(row["text"])}
+    need(hits<=set(source),"SOURCE_SCOPE")
+    with connection() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        rows=conn.execute("SELECT document_id,privacy_status,metadata_status,owner_employee_id,team_id FROM rag.document_info").fetchall()
+        ready={r["document_id"] for r in rows if r["privacy_status"]=="READY"}
+        scoped={}
+        for login,emp,team,pos,scope,docs in FIXTURES:
+            user=conn.execute("""SELECT u.status,u.must_change_password,u.employee_id,e.team_id,e.verification_status,t.is_active AS team_active,p.search_scope
+                FROM auth.user_info u JOIN auth.employee_info e USING(employee_id)
+                JOIN auth.team_info t USING(team_id) LEFT JOIN auth.team_position_policy p ON p.team_id=e.team_id AND p.position_code=e.position_code
+                WHERE u.login_id=%s""",(login,)).fetchone()
+            criterion=eligible_scope(user) if user else None
+            allowed={r["document_id"] for r in rows if criterion and r["privacy_status"]=="READY" and r["metadata_status"]=="CONFIRMED" and r[criterion[0]]==criterion[1]}
+            scoped[login]=dict(allowed=len(allowed),literal_name_hits=len(hits&allowed))
+    emit("V7_UI_NAME_AUDIT",source_literal_matches=len(hits),ready_literal_matches=len(hits&ready),
+         accounts=scoped,identity_confirmed=False,db_writes=False,external_calls=False)
+
+
 def self_test():
     us=[dict(id="S1",doc_id="H1",quote="업무 접수",target_aliases=[]),
         dict(id="S2",doc_id="H2",quote="업무 결과",target_aliases=[])]
@@ -310,7 +351,9 @@ if __name__=="__main__":
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--apply-fixture",action="store_true")
     p.add_argument("--http-smoke",action="store_true")
+    p.add_argument("--name-audit",action="store_true",help="Read-only local synthetic corpus / fixture scope check; interactive name, aggregate output only")
     a=p.parse_args();self_test()
     if a.self_test:pass
     elif a.http_smoke:smoke()
+    elif a.name_audit:name_audit()
     else:fixture(a.apply_fixture)
