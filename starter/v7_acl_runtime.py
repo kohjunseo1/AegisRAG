@@ -149,7 +149,7 @@ def prepare_query(text,detector,scope):
     return dec.status,(qplain,qm,m,names,regs)
 
 
-def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr):
+def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
     """Same ranking as frozen offline runtime, with scope built before scoring."""
     import numpy as np
     from .v7_db_retrieval import Lexical,kiwi_terms
@@ -159,11 +159,23 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr):
     if prepared is None:return status,None
     dids=sorted(scope.allowed)
     need(set(dids)==set(scope.corpus.plain)==set(scope.vectors),"ACL_CORPUS_SCOPE")
+    eligible=None
+    if gate_prune and (prepared[2] or prepared[3] or prepared[4]):
+        # Evaluate the same strict condition/identity gate on the entire
+        # authenticated scope before spending CE compute. Keep full scope
+        # for ambiguity checks, never use a subset to resolve identity.
+        early=prepare_packet(prepared,dids,scope.allowed,scope.corpus,
+                             scope.evidence,scope.views,scope.mapping)
+        if early["status"]!="LOCAL_CONTEXT_READY":
+            emit("V7_FAST_GATE",allowed=len(dids),eligible=0,status=early["status"])
+            return status,early
+        eligible={d["doc_id"] for d in early["documents"]}
+        emit("V7_FAST_GATE",allowed=len(dids),eligible=len(eligible),status=early["status"])
     lex=Lexical({d:kiwi_terms(kiwi,scope.corpus.plain[d]) for d in dids})
     qv=dense.encode([prepared[0]],"query")
     scores=qv@np.asarray([scope.vectors[d] for d in dids],dtype=np.float32).T
     base,rr4,selected=rank_prepared(prepared,scope.corpus,dids,scope.mapping,
-        dict(zip(dids,map(float,scores[0]))),lex,kiwi,ce,lr)
+        dict(zip(dids,map(float,scores[0]))),lex,kiwi,ce,lr,eligible_docs=eligible)
     need(all(set(r)<=scope.allowed for r in (base,rr4,selected)),"ACL_RANK_SCOPE")
     return status,prepare_packet(prepared,selected,scope.allowed,scope.corpus,
                                  scope.evidence,scope.views,scope.mapping)
