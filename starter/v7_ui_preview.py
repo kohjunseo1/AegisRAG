@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
 from .v7_record_lookup import local_record_lookup
+from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
     sanitize_packet, units, document_answer, chat_preview, candidate_documents,
     user_message, hcx_config_check, need, emit)
@@ -33,6 +34,7 @@ FIXTURES=(
 FIXTURE_DOCS={d for *_,docs in FIXTURES for d in docs}
 MODELS=None
 LOCK=threading.Lock()
+CONVERSATIONS=ConversationMemory()
 
 READ_ONLY_SNAPSHOT="SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
 
@@ -294,8 +296,9 @@ def contains_config_secret(text):
                for k,v in env.items() if any(x in k.upper() for x in secret_names))
 
 
-def chat(request,text):
+def chat(request,text,conversation_id=None):
     from fastapi import HTTPException
+    from .business_admin import COOKIE
     target_guard()
     if request.client is None or request.client.host not in ("127.0.0.1","::1"):
         raise HTTPException(403,"로컬 합성 테스트 전용입니다.")
@@ -307,6 +310,20 @@ def chat(request,text):
     started=time.perf_counter()
     with LOCK:
         m=MODELS
+        key=None
+        if conversation_id is not None:
+            if not isinstance(conversation_id,str) or not CONVERSATION_ID.fullmatch(conversation_id):
+                raise HTTPException(400,"대화 식별자를 확인해 주세요.")
+            cookie=request.cookies.get(COOKIE,"")
+            key=(user["user_id"],hashlib.sha256(cookie.encode()).hexdigest(),conversation_id)
+        text,focus,conversation_mode=CONVERSATIONS.resolve(key,text)
+        if conversation_mode=="NO_CONTEXT":
+            result=empty("QUERY_NOT_READY")
+            result["answer"]="어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요."
+            result["conversation_mode"]=conversation_mode
+            return result
+        if contains_config_secret(text) or (focus and contains_config_secret(focus)):
+            return empty("QUERY_NOT_READY")
         queue_seconds=time.perf_counter()-started
         detector=RequestDetector(m["detector"])
         acl_start=time.perf_counter()
@@ -330,6 +347,8 @@ def chat(request,text):
         if packet is None:return empty("QUERY_NOT_READY")
         if packet["status"]!="LOCAL_CONTEXT_READY":return empty(packet["status"])
         sanitize_start=time.perf_counter()
+        if focus is not None:
+            packet=dict(packet,question=focused_question(packet["question"],focus))
         packet,reports=sanitize_packet(packet,detector,document_wise=True)
         sanitize_seconds=time.perf_counter()-sanitize_start
         if packet is None:return empty("INPUT_RESCAN_REVIEW")
@@ -339,7 +358,7 @@ def chat(request,text):
             nonlocal attempts
             attempts+=1
         answer_start=time.perf_counter()
-        local=local_record_lookup(packet["question"],us)
+        local=local_record_lookup(packet["question"],us) if focus is None else None
         if local is not None:
             status="LOCAL_RECORD_LOOKUP"
             emit("V7_UI_LOCAL_LOOKUP",documents=len(local["sources"]),http_attempts=0)
@@ -367,6 +386,7 @@ def chat(request,text):
                     detector_seconds=round(detector.seconds,3),detector_calls=detector.calls,detector_cache_hits=detector.hits,
                     total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts,peak_rss_mib=peak_rss_mib())
         response=response_for(packet,us,claims,status,decisions,timing,local=local)
+        response["conversation_mode"]=conversation_mode
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
              citations=len(response["answer_citations"]),**timing,restore_authorized=False)
         return response
@@ -535,6 +555,8 @@ def self_test():
     assert d.detect("same")==([],{"x":[]}) and d.calls==1 and d.hits==1
     from .v7_record_lookup import self_test as record_test
     record_test()
+    from .v7_conversation import self_test as conversation_test
+    conversation_test()
     print("V7_UI_PREVIEW_SELF_TEST_PASS",flush=True)
 
 
