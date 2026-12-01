@@ -1,4 +1,4 @@
-"""Development-only HTTP regression of Q004-Q023 (same historical slice).
+"""Development-only HTTP regression of historical slice or all 88 queries.
 
 Gold is used only after each response. Text probes flag possible omissions,
 not semantic entailment. The report deliberately requires manual review.
@@ -82,19 +82,26 @@ def self_test():
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--self-test",action="store_true")
+    p.add_argument("--all",action="store_true",help="Evaluate all 88 historical queries")
     a=p.parse_args();self_test()
     if a.self_test:return
     import requests
     from . import v7_ui_preview as ui
     from .v7_e2e_acceptance import evaluate
     # Verify source corpus; evaluation reads never modify the server or database.
-    ui.source_hashes()
+    source=ui.source_hashes()
+    from .db import rag_conn
+    with rag_conn() as conn,conn.cursor() as cur:
+        cur.execute(ui.READ_ONLY_SNAPSHOT)
+        ready=set(ui.check_sources(cur,source))
     queries={}
     for row in ui.read_jsonl(ui.EVAL/"holdout_retrieval_queries.jsonl"):
         vals=[row[k] for k in ("query","question","text") if isinstance(row.get(k),str)]
         ui.need(vals and len(set(vals))==1,"QUERY_FORMAT");queries[row["qid"]]=vals[0]
     gold={r["qid"]:set(r["relevant_doc_ids"]) for r in ui.read_jsonl(ui.EVAL/"holdout_retrieval_queries_gold.jsonl")}
-    ui.need(set(QIDS)<=set(queries) and set(QIDS)<=set(gold) and all(gold[q] for q in QIDS),"EVAL_SCOPE")
+    qids=sorted(queries) if a.all else QIDS
+    ui.need(set(qids)<=set(queries) and set(qids)<=set(gold),"EVAL_SCOPE")
+    if a.all:ui.need(len(qids)==88 and set(qids)==set(gold),"FULL88_SCOPE")
     base="http://127.0.0.1:8000";rows=[]
     with requests.Session() as session:
         session.trust_env=False;session.headers.update({"Origin":base})
@@ -104,19 +111,20 @@ def main():
         me=session.get(base+"/api/me",timeout=10)
         ui.need(me.ok and me.json().get("synthetic_admin_preview") is True,"ADMIN_PREVIEW_REQUIRED")
         csrf=me.json()["csrf"]
-        for qid in QIDS:
+        for qid in qids:
             start=time.perf_counter();patterns=PROBES.get(qid,[])
             try:
                 rr=session.post(base+"/api/chat",json={"query":queries[qid],"k":3,"conversation_id":uuid.uuid4().hex},headers={"X-CSRF-Token":csrf},timeout=180)
                 rr.raise_for_status();data=rr.json()
                 result=evaluate(data,gold[qid],"NEW_TOPIC",patterns)
+                result["answer_mode"]=data.get("answer_mode")
                 result["answer_citations"]=data.get("answer_citations",[])
                 result["masked_documents"]=[{"doc_id":d["doc_id"],"masked_text":d.get("masked_text","")} for d in data.get("docs",[])]
                 if data.get("error"):result["error"]=data["error"][:180]
                 elif not data.get("synthetic_preview"):result["error"]="NOT_SYNTHETIC_PREVIEW"
             except Exception as exc:
                 result=dict(passed=False,error=type(exc).__name__,fact_checks=[False]*len(patterns))
-            result.update(qid=qid,expected_ids=sorted(gold[qid]),query=queries[qid],
+            result.update(qid=qid,expected_ids=sorted(gold[qid]),ready_expected_ids=sorted(gold[qid]&ready),pending_expected_ids=sorted(gold[qid]-ready),query=queries[qid],
                           fact_patterns=patterns,elapsed_seconds=round(time.perf_counter()-start,3))
             rows.append(result)
             ui.emit("V7_QUALITY_CASE",qid=qid,status=result.get("status"),passed=result["passed"],
@@ -124,7 +132,14 @@ def main():
                     citation_recall=result.get("citation_recall"),fact_checks=result.get("fact_checks"),
                     elapsed_seconds=result["elapsed_seconds"],error=result.get("error"))
     summary=summarize(rows)
-    report=dict(schema="v7_quality_regression_v1",scope="historical_development_Q004_Q023",independent_test=False,
+    from collections import Counter
+    ready_rows=[dict(r,expected_ids=r["ready_expected_ids"]) for r in rows if r["ready_expected_ids"]]
+    summary["ready_only_positive_queries"]=dict(queries=len(ready_rows),retrieval=metrics(ready_rows,"candidate_ids"),citations=metrics(ready_rows,"citation_ids"))
+    summary["status_counts"]=dict(Counter(r.get("status") or "ERROR" for r in rows))
+    summary["answer_mode_counts"]=dict(Counter(r.get("answer_mode") or "NONE" for r in rows))
+    summary["pending_gold_queries"]=sum(bool(r["pending_expected_ids"]) for r in rows)
+    summary["fact_probe_scope"]="partial; regex probes cover only selected questions, not semantic accuracy"
+    report=dict(schema="v7_quality_regression_v2",scope="historical_development_full88" if a.all else "historical_development_Q004_Q023",independent_test=False,
                 db_writes=False,summary=summary,rows=rows)
     path=ui.AUDIT/"e2e_runtime"/("quality_regression_"+str(time.time_ns())+".json")
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
