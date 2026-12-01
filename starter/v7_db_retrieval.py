@@ -54,14 +54,15 @@ class Dense:
         v=np.concatenate(out);require(v.shape==(len(texts),1024) and np.isfinite(v).all(),'EMBEDDING_INVALID');return v
 class Corpus:
     def __init__(self,rows,mapping,group_rows,key,allowed):
-        self.mapping=mapping;self.text={};self.index=defaultdict(set);self.names=defaultdict(set);self.regions=defaultdict(set);self.groups=defaultdict(set);self.namegroups=defaultdict(set);self.chunk_regions={}
+        self.mapping=mapping;self.text={};self.index=defaultdict(set);self.names=defaultdict(set);self.regions=defaultdict(set);self.groups=defaultdict(set);self.namegroups=defaultdict(set);self.chunk_regions={};self.address_regions={}
         for cid,did,idx,text,tokens in rows:
             require(did in allowed,'ACL_SCOPE');self.text.setdefault(did,[]).append(text);reg=set()
             for t in tokens:
                 if t.startswith('region_v1_'):continue
                 require(t in mapping,'MAPPING_MISSING');l,n=mapping[t];self.index[t].add(did)
                 if l=='person':self.names[n].add(did)
-                if l=='address':reg.update(region_keys(n,key))
+                if l=='address':
+                    keys=region_keys(n,key);self.address_regions[t]=keys;reg.update(keys)
             self.chunk_regions[cid]=reg
             for t in reg:self.regions[t].add(did)
         self.text={d:'\n'.join(t) for d,t in self.text.items()};self.plain={d:plain(t) for d,t in self.text.items()}
