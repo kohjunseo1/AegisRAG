@@ -176,6 +176,17 @@ def self_test():
     assert y["documents"][0]["matched_value_aliases"]==["[D1_V1]"]
     assert y["documents"][0]["target_aliases"]==[]
     assert v not in str(y)
+    # A region match is not an exact value match and never reveals its token.
+    address="<ADDRESS_"+"d"*24+">"
+    mp[address]=("address","synthetic-region address")
+    c.regions={"region-key":{"A"}}
+    c.address_regions={address:{"region-key"}}
+    views["A"]+=" "+address
+    z=prepare_packet(("","지역 고객",[],[],("region-key",)),["A","B"],{"A","B"},c,ev,views,mp)
+    assert z["status"]=="LOCAL_CONTEXT_READY" and len(z["documents"])==1
+    assert z["documents"][0]["matched_region_aliases"]==["[D1_V2]"]
+    assert z["documents"][0]["matched_value_aliases"]==[] and address not in str(z)
+    assert not z["identity_confirmed"] and not z["restore_authorized"]
     assert not x["answer_authorized"] and not x["external_transfer_approved"]
     c.index[v].add("B")
     assert prepare_packet(prep,["A","B"],{"A","B"},c,ev,views,mp)["status"]=="CLARIFY_ANCHOR_SHARED_OR_UNASSIGNED"
