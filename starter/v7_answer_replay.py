@@ -248,14 +248,15 @@ def sanitize_packet(packet,detector,*,document_wise=False):
     return dict(packet,question=q,documents=docs),reports
 
 
-def units(packet):
+def units(packet, *, whole_lines=False):
     """Generate immutable, document-scoped quote units. Model selects IDs only."""
     out=[]
     for d in packet["documents"]:
         declared=set(d["aliases"])
         need(set(ALIAS.findall(d["text"]))==declared and set(d["target_aliases"])<=declared,"ALIAS_SCOPE")
         # Split at line boundaries or after complete sentences; never split aliases.
-        for part in re.split(r"\n+|(?<=[.!?。])\s+",d["text"]):
+        parts=d["text"].splitlines() if whole_lines else re.split(r"\n+|(?<=[.!?。])\s+",d["text"])
+        for part in parts:
             part=part.strip()
             if not part:continue
             out.append(dict(id="S"+str(len(out)+1),doc_id=d["doc_id"],quote=part,
@@ -959,6 +960,7 @@ def self_test():
     p=dict(documents=[dict(doc_id="A",text="[D1_P1](인물) 상담 접수. 처리 완료.",
         target_aliases=["[D1_P1]"],aliases=["[D1_P1]"])])
     u=units(p)
+    assert len(units(p,whole_lines=True))==1 and units(p,whole_lines=True)[0]["quote"]==p["documents"][0]["text"]
     assert guard('{"evidence_ids":["S1"]}',u)==[{"doc_id":"A","quote":"[D1_P1](인물) 상담 접수."}]
     assert guard('{"evidence_ids":[]}',u)==[]
     assert guard("\x60\x60\x60json\n{\"evidence_ids\":[\"S1\"]}\n\x60\x60\x60",u)==guard('{"evidence_ids":["S1"]}',u)
