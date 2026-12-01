@@ -123,6 +123,9 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
         need(target<=set(owners),"TARGET_VIEW_MISSING")
         packet["documents"].append(dict(doc_id=d,text=text,
              target_aliases=sorted(aliases[m][0] for m in target),
+             # Pass the verified local exact-match relationship, never the
+             # token, underlying value, or an inferred owner identity.
+             matched_value_aliases=sorted({aliases[t][0] for _,t in attrs if t in aliases}),
              aliases=sorted(a for a,_ in aliases.values())))
     if not packet["documents"]:return stop("NO_LOCAL_CONDITION_EVIDENCE")
     # The strict mask-complement view is only a local preview; it is not an
@@ -167,6 +170,11 @@ def self_test():
     x=prepare_packet(prep,["B","A"],{"A","B"},c,ev,views,mp)
     assert x["status"]=="LOCAL_CONTEXT_READY" and [d["doc_id"] for d in x["documents"]]==["A"]
     assert x["documents"][0]["target_aliases"]==["[D1_P1]"] and p not in x["documents"][0]["text"]
+    assert x["documents"][0]["matched_value_aliases"]==["[D1_V1]"]
+    y=prepare_packet(("","전화번호", [{"label":"phone_number","token":v}],[],()),["A"],{"A","B"},c,ev,views,mp)
+    assert y["documents"][0]["matched_value_aliases"]==["[D1_V1]"]
+    assert y["documents"][0]["target_aliases"]==[]
+    assert v not in str(y)
     assert not x["answer_authorized"] and not x["external_transfer_approved"]
     c.index[v].add("B")
     assert prepare_packet(prep,["A","B"],{"A","B"},c,ev,views,mp)["status"]=="CLARIFY_ANCHOR_SHARED_OR_UNASSIGNED"
