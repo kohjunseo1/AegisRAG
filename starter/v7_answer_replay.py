@@ -884,7 +884,7 @@ def structured_request(payload):
                 {"role":"user","content":json.dumps(payload,ensure_ascii=False)}]}
 
 
-def call_hcx(question,us,on_attempt,*,synthesis=False,repair=False,probe_plain=False,probe=False,anchor_prompt=False,contextual=False,review_candidates=None,chat_style=False,empty_retry=False,document_wise=False,compact=False,interactive=False):
+def call_hcx(question,us,on_attempt,*,synthesis=False,repair=False,probe_plain=False,probe=False,anchor_prompt=False,contextual=False,review_candidates=None,chat_style=False,empty_retry=False,document_wise=False,compact=False,interactive=False,extractive=False,prior_selection=None):
     import requests
     from . import config
     need(hcx_config_check()["ready"],"HCX_CONFIG_REQUIRED")
@@ -897,13 +897,16 @@ def call_hcx(question,us,on_attempt,*,synthesis=False,repair=False,probe_plain=F
         body["messages"][1]["content"]=json.dumps(dict(compact_payload(vp),claims=vp["claims"]),ensure_ascii=False,separators=(",",":"))
     if document_wise and review_candidates is not None:
         body["messages"][0]["content"]+=DOCWISE_VERIFY_EXTRA
+    if extractive:
+        from .v7_evidence_first import request as evidence_request
+        body=evidence_request(compact_payload(payload),prior=prior_selection)
     if probe_plain:
         # Minimal non-PII probe only. Never use this branch for real data.
         need(probe and question=="카드 재발급이 접수됐나요?","PROBE_SCOPE")
         body={"model":"HCX-007","temperature":0,"reasoning_effort":"none",
               "max_completion_tokens":128,"messages":[{"role":"user","content":"가상 사례: 카드 재발급 신청이 접수되었습니다. 접수됐나요?"}]}
     elif probe:body["max_completion_tokens"]=128
-    emit("V7_HCX_REQUEST_META",mode="semantic_review" if review_candidates is not None else "plain_probe" if probe_plain else "structured_probe" if probe else "compact_synthesis" if compact else "document_synthesis" if document_wise else "contextual_synthesis" if contextual else "synthesis" if synthesis else "excerpt",
+    emit("V7_HCX_REQUEST_META",mode=("evidence_audit" if prior_selection is not None else "evidence_selection") if extractive else "semantic_review" if review_candidates is not None else "plain_probe" if probe_plain else "structured_probe" if probe else "compact_synthesis" if compact else "document_synthesis" if document_wise else "contextual_synthesis" if contextual else "synthesis" if synthesis else "excerpt",
          max_completion_tokens=body["max_completion_tokens"],
          request_bytes=len(json.dumps(body,ensure_ascii=False).encode()),evidence_units=len(us))
     waited=0
