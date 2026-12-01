@@ -52,6 +52,8 @@ def summarize(rows):
     answer_count=sum(row.get("status") in ANSWER_STATES and bool(row.get("citation_ids")) for row in rows)
     checks=dict(no_http_errors=all(not row.get("error") for row in rows),
                 all_answered=answer_count==len(rows),
+                context_ok=all(row.get("context_ok") is True for row in rows),
+                candidate_recall=retrieval["recall"]>=.95,
                 citation_precision=citations["precision"]>=.95,
                 citation_recall=citations["recall"]>=.90,
                 citation_f1=citations["f1"]>=.90,
@@ -64,12 +66,13 @@ def summarize(rows):
                              p95=times[math.ceil(.95*len(times))-1] if times else None,
                              maximum=max(times) if times else None),
                 http_attempts=sum(row.get("timing",{}).get("http_attempts",0) for row in rows),
+                provisional_latency_pass=bool(times) and statistics.median(times)<=10 and times[math.ceil(.95*len(times))-1]<=20,
                 numeric_gate=checks,provisional_numeric_pass=all(checks.values()),
                 semantic_accuracy_verified=False,manual_review_required=True)
 
 def self_test():
     rows=[dict(expected_ids=["A"],citation_ids=["A"],candidate_ids=["A","B"],
-               status="LOCAL_RECORD_LOOKUP",fact_checks=[True],elapsed_seconds=2,timing={})]
+               status="LOCAL_RECORD_LOOKUP",context_ok=True,fact_checks=[True],elapsed_seconds=2,timing={})]
     s=summarize(rows);assert s["provisional_numeric_pass"] and s["manual_review_required"]
     rows.append(dict(expected_ids=["B"],citation_ids=[],candidate_ids=["B"],fact_checks=[False],elapsed_seconds=4,error="X"))
     s=summarize(rows);assert not s["provisional_numeric_pass"] and s["citations"]["recall"]==.5
