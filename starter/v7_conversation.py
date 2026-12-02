@@ -172,6 +172,10 @@ def self_test():
     assert identity_sensitive("가상민 연락처")
     assert not identity_sensitive("카드 이용한도 심사")
     assert known_subjects("가상민",["상민","가상민"])=={"가상민"}
+    assert person_request_scope(["가상민 정보"],["가상민"])==(None,True)
+    assert person_request_scope(["가상민 정보","고객"],["가상민"])==("customer",True)
+    assert person_request_scope(["가상민 정보","과장"],["가상민"])==("과장",True)
+    assert person_request_scope(["가상민 이름이 나오는 문서 찾아줘"],["가상민"])==(None,False)
     print("V7_CONVERSATION_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
