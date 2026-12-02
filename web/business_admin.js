@@ -965,6 +965,7 @@ async function bootLiveAdmin(){
     const me=$('meBtn');if(me){me.title=LIVE_ME.login_id;const labels=me.querySelectorAll('b,strong,.name');for(const label of labels)label.textContent=LIVE_ME.login_id}
     const meLabel=$('meBtn')?.querySelector('span:nth-of-type(2)');if(meLabel)meLabel.textContent=LIVE_ME.login_id;
     const chatLink=$('drop')?.querySelector('a');if(chatLink)chatLink.href='/chat';
+    const reviewLink=$('v7ReviewLink');if(reviewLink){const visible=!!(LIVE_ME.synthetic_admin_preview&&LIVE_ME.can_review_persons);reviewLink.hidden=!visible;reviewLink.style.display=visible?'':'none';}
     document.querySelectorAll('[data-logout]').forEach(b=>b.onclick=async()=>{try{await liveApi('/api/logout',{});location.replace('/login')}catch(e){toast(e.message)}});
   }catch(e){$('view').textContent='DB 연결을 확인하지 못했습니다: '+e.message}
 }
