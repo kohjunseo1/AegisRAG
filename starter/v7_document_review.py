@@ -242,7 +242,7 @@ def list_review(request:Request):
     from .business_admin import connection
     with connection() as c:
         authorize(request,c)
-        rows=c.execute("""SELECT document_id,doc_type,privacy_status,privacy_reason FROM rag.document_info
+        rows=c.execute("""SELECT document_id,document_type AS doc_type,privacy_status,privacy_reason FROM rag.document_info
             WHERE privacy_status='REVIEW_REQUIRED' OR privacy_reason LIKE 'manual_review_validated:%'
             ORDER BY document_id""").fetchall()
         approvals={r["after_value"]["doc_id"] for r in c.execute("SELECT after_value FROM auth.permission_change_log WHERE action=%s",(APPROVAL,)).fetchall()}
