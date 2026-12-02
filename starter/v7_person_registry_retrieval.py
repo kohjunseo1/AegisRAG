@@ -289,11 +289,11 @@ def main():
     del detector,cap;gc.collect();require(prepared,'NO_PREPARED_QUERIES')
     from kiwipiepy import Kiwi
     kiwi=Kiwi(num_workers=1);lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids});dense=Dense(a.batch,a.threads);dv=dense.encode([corpus.plain[d] for d in dids],'document');qids=sorted(prepared);qv=dense.encode([prepared[q][0] for q in qids],'query');scores=qv@dv.T;del dense,qv;gc.collect();ce=LocalCE(a.batch,a.threads)
-    modes=('RR0_DB','RR2_DB','RR4_DB','PERSON_SOFT','PERSON_TIER');ranks={m:{q:[] for q,_ in qs} for m in modes};exp=Counter()
+    modes=('RR0_DB','RR2_DB','RR4_DB','PERSON_SOFT','PERSON_TIER');ranks={m:{q:[] for q,_ in qs} for m in modes};exp=Counter();query_routes={};identity_states={};person_candidates={}
     for i,q in enumerate(qids):
         qp_,qm,manifest,names,regs=prepared[q];ds=dict(zip(dids,map(float,scores[i])));kl=lex.score(kiwi_terms(kiwi,qp_));dr=ranked(dids,ds,{});kr=ranked([d for d,v in kl.items() if v>0],kl,{});req,ns,exact,rs,route=corpus.conditions(manifest,names,regs);base,_=condition_ranks(fusion([(dr,2),(kr,1)],20),ns,req,rs,exact);cond=lambda d:(cov(d,req),cov(d,rs),cov(d,ns));marked={d:mark(corpus.text[d],mapping,names) for d in base[:8]};rr=rerank_modes(base,ce,qp_,qm,corpus.plain,marked,cond,route,8,bool(qp_));ranks['RR0_DB'][q]=base;ranks['RR2_DB'][q]=rr['RR2_condition'];ranks['RR4_DB'][q]=rr['RR4_fused']
         state,person_docs=registry.select(names,manifest,allowed)
-        exp[state]+=1
+        exp[state]+=1;query_routes[q]=route;identity_states[q]=state;person_candidates[q]=sorted(person_docs)
         sem=fusion([(dr,2),(kr,1)],20)
         soft,tier=registry_ranks(rr['RR2_condition'],sem,person_docs,req,ns,rs,exact)
         ranks['PERSON_SOFT'][q]=soft;ranks['PERSON_TIER'][q]=tier
@@ -305,9 +305,28 @@ def main():
     for line in gp.read_text(encoding='utf-8-sig').splitlines():
         if line.strip():
             r=json.loads(line);require(r['qid'] not in gold,'DUP_GOLD');gold[r['qid']]=set(r['relevant_doc_ids']);confusable[r['qid']]=set(r.get('confusable_doc_ids',[]))
-    result=dict(development_only=True,scope='all_READY_offline_no_live_ACL',query_status=dict(states),metrics=metrics(ranks,gold,confusable),candidate_expansion=dict(exp),registry_revision=registry.revision,registry=registry.counts,candidate_memberships={m:sum(len(set(ranks[m][q])&rel) for q,rel in gold.items()) for m in modes},bge_revision=BGE_REV,ce_pairs=ce.pairs,db_writes=False,runtime_enabled=False,external_model_calls=False,holdout2_accessed=False,embedding_representation='strict_rendered_tokens_removed',marked_representation='DB_placeholder_projection_not_exact_original_union')
+    # Gold is evaluation-only. Include anonymized document IDs and paired
+    # rank deltas to diagnose regressions rather than optimize a mean alone.
+    trace={};delta={}
+    for q,_ in qs:
+        rel=gold[q];cf=confusable[q]
+        trace[q]=dict(route=query_routes.get(q,"DEFERRED"),
+            registry_state=identity_states.get(q,"DEFERRED"),person_candidates=person_candidates.get(q,[]),
+            relevant_doc_ids=sorted(rel),confusable_doc_ids=sorted(cf),
+            top10={m:ranks[m][q][:10] for m in modes})
+    for m in ("PERSON_SOFT","PERSON_TIER"):
+        c=Counter()
+        for q,rel in gold.items():
+            old=ranks["RR2_DB"][q];new=ranks[m][q];cf=confusable[q]
+            for k in (1,5):
+                x=bool(set(old[:k])&rel);y=bool(set(new[:k])&rel)
+                c[f"hit{k}_gained"]+=int(y and not x);c[f"hit{k}_lost"]+=int(x and not y)
+            c["confusable_top5_delta"]+=len(set(new[:5])&cf)-len(set(old[:5])&cf)
+            c["relevant_top5_delta"]+=len(set(new[:5])&rel)-len(set(old[:5])&rel)
+        delta[m]=dict(c)
+    result=dict(development_only=True,scope='all_READY_offline_no_live_ACL',query_status=dict(states),metrics=metrics(ranks,gold,confusable),candidate_expansion=dict(exp),registry_revision=registry.revision,registry=registry.counts,paired_delta=delta,query_trace=trace,candidate_memberships={m:sum(len(set(ranks[m][q])&rel) for q,rel in gold.items()) for m in modes},bge_revision=BGE_REV,ce_pairs=ce.pairs,db_writes=False,runtime_enabled=False,external_model_calls=False,holdout2_accessed=False,embedding_representation='strict_rendered_tokens_removed',marked_representation='DB_placeholder_projection_not_exact_original_union')
     with a.out.open('x') as f:json.dump(result,f,indent=2)
-    emit('V7_PERSON_RETRIEVER_COMPLETE',metrics=result['metrics'],db_writes=result['db_writes'])
+    emit('V7_PERSON_RETRIEVER_COMPLETE',metrics=result['metrics'],paired_delta=delta,registry=registry.counts,db_writes=result['db_writes'])
 if __name__=='__main__':
     try:main()
     except Exception as e:
