@@ -430,76 +430,111 @@ const V7_REVIEW_ERRORS={
 };
 async function bindV7Detect(){
   const root=$('dList');if(!root)return;
-  let tab="pending",rows=[],busy=false,active=null;
+  let tab="pending",rows=[],busy=false;
+  const drafts=new Map(),opened=new Set(),chosen=new Set(),results=new Map();
   const alive=()=>root.isConnected;
-  $('dTiles').replaceChildren();$('dBulk').hidden=true;$('dExport').hidden=true;
+  const bulk=$('dBulk');bulk.hidden=false;$('dTiles').replaceChildren();$('dExport').hidden=true;
   const note=$('view').querySelector('.readonly');
-  if(note)note.textContent='의심 부분만 열어 검토합니다. 모든 유형을 선택한 후 승인하면 최종 가명처리·적재가 이루어집니다. 승인 전 데이터는 검색되지 않습니다.';
+  if(note)note.textContent='문서 전체를 확인하고 의심 부분의 유형과 범위를 수정하세요. 검토한 문서만 선택하여 한 번에 적재할 수 있습니다.';
   $('dNote').textContent='검토 문서를 불러오는 중…';
-  function errorText(e){return V7_REVIEW_ERRORS[e.message]||(e.message.startsWith("REVIEW_")?"검토 결과를 안전하게 적재하지 못했습니다. 문서는 검토 대기 상태로 유지됩니다.":e.message)}
+  function errorText(e){return V7_REVIEW_ERRORS[e.message]||(e.message.startsWith("REVIEW_RANGE")?"선택 범위가 다른 개인정보와 겹치거나 원래 의심 부분과 떨어져 있습니다. 범위를 다시 지정해 주세요.":e.message.startsWith("REVIEW_")?"검토 결과를 안전하게 적재하지 못했습니다. 검토 대기 상태를 유지합니다. ("+e.message+")":e.message)}
+  function node(tag,text,css){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(css)n.style.cssText=css;return n}
+  function ready(d){return !!d&&d.items.length>0&&d.items.every(i=>d.choices[i.id]?.label)}
+  function bulkState(){
+    const n=[...chosen].filter(id=>ready(drafts.get(id))).length;
+    bulk.disabled=busy||!n;bulk.textContent="선택한 "+n+"건 승인 및 자동 적재";
+  }
   function render(){
     if(!alive())return;
     const pending=rows.filter(x=>x.privacy_status==="REVIEW_REQUIRED").length;
     $('dStats').innerHTML=[["검토 문서",rows.length],["대기",pending],["적재 완료",rows.length-pending]].map(([label,n])=>'<div><b>'+n+'</b><span>'+label+'</span></div>').join('');
     $('dStatus').innerHTML=[["pending","대기"],["ready","적재 완료"],["all","전체"]].map(([key,label])=>'<button type="button" data-v7tab="'+key+'" aria-pressed="'+(tab===key)+'">'+label+'</button>').join('');
-    $('dStatus').querySelectorAll("button").forEach(b=>b.onclick=()=>{if(busy)return;tab=b.dataset.v7tab;active=null;render()});
-    const q=$('dQ').value.trim().toLowerCase();
-    root.replaceChildren();
+    $('dStatus').querySelectorAll("button").forEach(b=>b.onclick=()=>{if(!busy){tab=b.dataset.v7tab;render()}});
+    const q=$('dQ').value.trim().toLowerCase();root.replaceChildren();
     for(const x of rows.filter(x=>(tab==="all"||(tab==="ready")===(x.privacy_status==="READY"))&&(!q||(x.document_id+" "+(x.doc_type||"")).toLowerCase().includes(q)))){
-      const card=document.createElement("section");card.className="ditem";card.style.cssText="display:block;border:1px solid #ead6ad;border-radius:16px;background:#fffdf8;padding:20px;margin:12px 0";
-      const line=document.createElement("div");line.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px";
-      const head=document.createElement("div");head.textContent="문서 "+x.document_id+" · "+(x.doc_type||"업무 문서")+" · "+(x.privacy_status==="READY"?"적재 완료":"검토 대기");head.style.fontWeight="600";line.append(head);
-      if(x.privacy_status!=="READY"){
-        const b=document.createElement("button");b.type="button";b.className="ghostBtn";b.textContent="의심 부분 검토";b.disabled=busy;b.onclick=()=>open(x,card,b);line.append(b);
+      const id=x.document_id,d=drafts.get(id),done=x.privacy_status==="READY";
+      const card=node("section",undefined,"display:block;border:1px solid #ead6ad;border-radius:16px;background:#fffdf8;padding:20px;margin:12px 0");card.className="ditem";
+      const line=node("div",undefined,"display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap");
+      const left=node("div",undefined,"display:flex;align-items:center;gap:9px");
+      if(!done){const cb=node("input");cb.type="checkbox";cb.checked=chosen.has(id);cb.disabled=busy||!ready(d);cb.setAttribute("aria-label",id+" 일괄 적재 선택");cb.onchange=()=>{if(cb.checked)chosen.add(id);else chosen.delete(id);bulkState()};left.append(cb)}
+      left.append(node("strong","문서 "+id+" · "+(x.doc_type||"업무 문서")+" · "+(done?"적재 완료":ready(d)?"검토 완료 · 적재 대기":"검토 대기")));line.append(left);
+      if(!done){
+        const b=node("button",opened.has(id)?"접기":"본문 전체 보기");b.type="button";b.className="ghostBtn";b.disabled=busy;
+        b.onclick=async()=>{if(busy)return;if(opened.has(id)){opened.delete(id);render();return}if(!drafts.has(id)){b.disabled=true;b.textContent="불러오는 중…";try{const data=await liveApi("/api/v7-review/"+encodeURIComponent(id));if(!alive())return;drafts.set(id,{...data,choices:Object.fromEntries(data.items.map(i=>[i.id,{start:i.start,end:i.end,label:""}]))});}catch(e){results.set(id,errorText(e));render();return}}opened.add(id);render()};
+        line.append(b)
       }
-      card.append(line);root.append(card);
+      card.append(line);
+      if(results.has(id))card.append(node("p",results.get(id),"margin:8px 0;color:#92501f"));
+      if(!done&&d&&opened.has(id))renderEditor(card,d,id);
+      root.append(card);
     }
     if(!root.children.length)root.textContent=tab==="pending"?"검토 대기 문서가 없습니다.":"표시할 문서가 없습니다.";
+    bulkState();
   }
-  async function refresh(){
-    const data=await liveApi("/api/v7-review");
-    if(!alive())return;
-    rows=data.items||[];active=null;render();
-    $('dNote').textContent="검토 대기 "+rows.filter(x=>x.privacy_status==="REVIEW_REQUIRED").length+"건 · 승인 후 자동 적재";
+  function renderEditor(card,d,id){
+    const panel=node("div",undefined,"margin-top:16px");
+    panel.append(node("p","본문 전체에서 정확한 개인정보 부분을 드래그한 뒤 해당 의심 항목의 ‘선택 범위 적용’을 누르세요. 범위를 줄이면 제외된 부분은 개인정보 아님으로 판정됩니다.","font-size:13px;color:#785e41"));
+    const chars=Array.from(d.text);
+    const pre=node("pre",undefined,"white-space:pre-wrap;overflow-wrap:anywhere;max-height:440px;overflow:auto;background:#fff6e5;border:1px solid #ead6ad;border-radius:10px;padding:15px;line-height:1.8;user-select:text");
+    function drawText(){
+      pre.replaceChildren();let pos=0;
+      for(const i of [...d.items].sort((a,b)=>a.start-b.start)){
+        if(i.start>pos)pre.append(document.createTextNode(chars.slice(pos,i.start).join("")));
+        const m=node("mark",chars.slice(i.start,i.end).join(""),"background:#ffdb85;color:inherit;border-radius:3px");m.dataset.item=i.id;pre.append(m);pos=i.end;
+      }pre.append(document.createTextNode(chars.slice(pos).join("")));
+    }
+    drawText();panel.append(pre);
+    const status=node("p","", "color:#92501f;font-size:13px");status.setAttribute("role","status");
+    let savedSelection=null;
+    function getSelectionOffsets(){
+      const sel=window.getSelection();if(!sel||sel.rangeCount!==1||sel.isCollapsed)return null;
+      const r=sel.getRangeAt(0);
+      if(!pre.contains(r.startContainer)||!pre.contains(r.endContainer))return null;
+      const lead=document.createRange();lead.selectNodeContents(pre);lead.setEnd(r.startContainer,r.startOffset);
+      const start=Array.from(lead.toString()).length,end=start+Array.from(r.toString()).length;
+      return {start,end};
+    }
+    pre.addEventListener("mouseup",()=>{savedSelection=getSelectionOffsets()});pre.addEventListener("keyup",()=>{savedSelection=getSelectionOffsets()});
+    function updateReady(){
+      if(ready(d))chosen.add(id);else chosen.delete(id);
+      const cb=card.querySelector('input[type="checkbox"]');if(cb){cb.disabled=busy||!ready(d);cb.checked=chosen.has(id)}
+      bulkState();
+    }
+    for(const i of d.items){
+      const c=d.choices[i.id];
+      const block=node("div",undefined,"border-top:1px solid #ead6ad;padding:12px 0;display:flex;align-items:center;gap:10px;flex-wrap:wrap");
+      const label=node("div",undefined,"flex:1;min-width:190px");
+      const current=node("strong");const rest=node("div",undefined,"font-size:12px;color:#94623c;margin-top:4px");
+      function show(){current.textContent="의심 "+i.id+" · "+chars.slice(c.start,c.end).join("");const excluded=chars.slice(i.start,Math.min(c.start,i.end)).join("")+chars.slice(Math.max(c.end,i.start),i.end).join("");rest.textContent=excluded?"제외 (개인정보 아님): "+excluded:"";}
+      show();label.append(current,rest);block.append(label);
+      const select=node("select",undefined,"padding:8px 12px;border:1px solid #dcc69c;border-radius:8px;background:white");select.className="fld";select.add(new Option("판정 선택",""));
+      for(const [value,name] of V7_REVIEW_LABELS)select.add(new Option(name+(value===i.suggested_label?" (탐지 제안)":""),value));
+      select.value=c.label;select.disabled=busy;
+      select.onchange=()=>{c.label=select.value;if(["NOT_PII","MASK"].includes(c.label)){c.start=i.start;c.end=i.end;show()}updateReady()};
+      const apply=node("button","선택 범위 적용");apply.type="button";apply.className="ghostBtn";apply.disabled=busy;apply.onmousedown=e=>e.preventDefault();
+      apply.onclick=()=>{const r=getSelectionOffsets()||savedSelection;if(!r||r.start>=i.end||r.end<=i.start||!chars.slice(r.start,r.end).join("").trim()){status.textContent="본문에서 해당 의심 부분과 겹치는 정확한 범위를 먼저 드래그해 주세요.";return}
+        if(d.items.some(j=>j.id!==i.id&&r.start<j.end&&j.start<r.end)){status.textContent="다른 의심 항목과 겹치는 범위는 지정할 수 없습니다.";return}
+        c.start=r.start;c.end=r.end;if(["NOT_PII","MASK"].includes(c.label)){c.label="";select.value=""}show();status.textContent="범위를 수정했습니다. 제외된 부분과 유형을 확인해 주세요.";updateReady()};
+      const reset=node("button","원래 범위");reset.type="button";reset.className="ghostBtn";reset.disabled=busy;reset.onclick=()=>{c.start=i.start;c.end=i.end;show();updateReady()};
+      block.append(select,apply,reset);panel.append(block);
+    }
+    if(!d.items.length)panel.append(node("p","표시할 의심 부분이 없습니다. 자동 적재하지 않습니다."));
+    panel.append(status);card.append(panel);
   }
-  async function open(x,card,button){
-    if(busy||!alive())return;
-    busy=true;button.disabled=true;
-    try{
-      const d=await liveApi("/api/v7-review/"+encodeURIComponent(x.document_id));
-      if(!alive()||!card.isConnected)return;
-      if(active&&active.isConnected)active.remove();
-      const panel=document.createElement("div");active=panel;panel.style.marginTop="16px";card.append(panel);
-      if(!(d.items||[]).length){panel.textContent="표시할 의심 부분이 없습니다. 자동 적재하지 않습니다.";return}
-      const controls=[];
-      for(const item of d.items){
-        const block=document.createElement("div");block.style.cssText="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:12px 0;border-top:1px solid #ead6ad";
-        const label=document.createElement("div");label.textContent="의심 부분 "+item.id+" · ";
-        const mark=document.createElement("mark");mark.style.cssText="background:#fff0c5;border-radius:4px;padding:2px 6px;white-space:pre-wrap;overflow-wrap:anywhere";mark.textContent=item.text;
-        const context=document.createElement("div");context.className="snip";context.style.cssText="margin-top:6px;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere";context.append(document.createTextNode("… "+(item.context_before||"")),mark,document.createTextNode((item.context_after||"")+" …"));label.append(context);
-        const select=document.createElement("select");select.className="fld";select.setAttribute("aria-label","의심 부분 "+item.id+" 유형");select.style.cssText="padding:8px 12px;border:1px solid #dcc69c;border-radius:8px;background:white";
-        select.add(new Option("판정 선택",""));
-        for(const [value,name] of V7_REVIEW_LABELS)select.add(new Option(name+(value===item.suggested_label?" (탐지 제안)":""),value));
-        controls.push([item.id,select]);block.append(label,select);panel.append(block);
-      }
-      const approve=document.createElement("button");approve.type="button";approve.className="ghostBtn";approve.textContent="승인 및 자동 적재";approve.style.marginTop="12px";
-      const status=document.createElement("p");status.setAttribute("role","status");status.setAttribute("aria-live","polite");panel.append(approve,status);
-      approve.onclick=async()=>{
-        if(busy)return;
-        if(controls.some(([,sel])=>!sel.value)){status.textContent="모든 의심 부분의 유형을 선택해 주세요.";return}
-        busy=true;approve.disabled=true;controls.forEach(([,sel])=>sel.disabled=true);status.textContent="검토 결과 반영 및 가명처리·적재 중…";
-        try{
-          const res=await liveApi("/api/v7-review/approve",{doc_id:d.doc_id,source_hash:d.source_hash,choices:Object.fromEntries(controls.map(([id,sel])=>[id,sel.value])),confirmed:true});
-          if(!res.indexed||res.privacy_status!=="READY")throw Error("적재 완료를 확인하지 못했습니다.");
-          if(alive()){await refresh();tab="all";render();$('dNote').textContent=x.document_id+" · 승인 및 적재 완료";toast(x.document_id+" 문서 적재 완료")}
-        }catch(e){if(alive())status.textContent=errorText(e)}
-        finally{busy=false;approve.disabled=false;controls.forEach(([,sel])=>sel.disabled=false)}
-      };
-    }catch(e){if(alive())$('dNote').textContent=errorText(e)}
-    finally{busy=false;button.disabled=false}
-  }
-  $('dQ').oninput=()=>{if(!busy){active=null;render()}};
-  try{await refresh()}catch(e){if(alive())$('dNote').textContent=errorText(e)}
+  async function refresh(){const data=await liveApi("/api/v7-review");if(!alive())return;rows=data.items||[];for(const r of rows){if(r.privacy_status==="READY"){chosen.delete(r.document_id);drafts.delete(r.document_id);opened.delete(r.document_id)}}render()}
+  bulk.onclick=async()=>{
+    if(busy)return;const ids=[...chosen].filter(id=>ready(drafts.get(id))&&rows.some(r=>r.document_id===id&&r.privacy_status==="REVIEW_REQUIRED"));if(!ids.length)return;
+    if(!window.confirm("선택한 "+ids.length+"건의 검토 결과를 확정하고 자동 적재할까요?"))return;
+    busy=true;render();let ok=0,failed=0;
+    for(let n=0;n<ids.length;n++){
+      const id=ids[n],d=drafts.get(id);if(alive())$('dNote').textContent=(n+1)+"/"+ids.length+" · "+id+" 가명처리 및 적재 중…";
+      try{const res=await liveApi("/api/v7-review/approve",{doc_id:id,source_hash:d.source_hash,choices:d.choices,confirmed:true});if(!res.indexed||res.privacy_status!=="READY")throw Error("적재 완료를 확인하지 못했습니다.");ok++;results.set(id,"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY";}
+      catch(e){failed++;results.set(id,errorText(e))}
+    }
+    busy=false;if(alive()){tab="all";try{await refresh()}catch(e){render()}$('dNote').textContent="일괄 처리 완료 · 성공 "+ok+"건 · 실패 "+failed+"건. 실패 문서는 검토 대기로 남아 있습니다.";toast("적재 완료 "+ok+"건 / 실패 "+failed+"건")}
+  };
+  $('dQ').oninput=()=>{if(!busy)render()};
+  try{await refresh();if(alive())$('dNote').textContent="검토 대기 "+rows.filter(x=>x.privacy_status==="REVIEW_REQUIRED").length+"건 · 검토한 문서를 선택 후 일괄 적재"}catch(e){if(alive())$('dNote').textContent=errorText(e)}
 }
 bindDetect=function(){if(LIVE_ME?.synthetic_admin_preview){void bindV7Detect();return}originalBindDetect();if($('dSource'))$('dSource').textContent='실제 탐지 검토 데이터 연결 보류';};
 exportFixes=function(){unlinked('탐지 수정 저장 기능을 연결한 뒤 내보내기를 제공합니다.')};
