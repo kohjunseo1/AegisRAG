@@ -27,7 +27,9 @@ REASON_PREFIX="manual_review_validated:"
 def source_rows():
     from . import v7_ui_preview as ui
     source=ui.source_hashes()
-    return {str(r["id"]):r for r in ui.read_jsonl(ui.EVAL/"holdout_labeled.jsonl")},source
+    rows={str(r["id"]):r for r in ui.read_jsonl(ui.EVAL/"holdout_labeled.jsonl")}
+    need({d:hashlib.sha256(r["text"].encode()).hexdigest() for d,r in rows.items()}==source,"REVIEW_SOURCE_DRIFT")
+    return rows,source
 
 
 def authorize(request,conn):
