@@ -270,13 +270,6 @@ function row(who, html){
 }
 
 // 오른쪽 채팅에 넣을 답변 (LLM 답변은 그대로 표시)
-function clarificationHtml(res){
-  if(!String(res.v7_status||"").startsWith("CLARIFY_"))return "";
-  const opts=(res.clarification_options||[]).filter(x=>/^[A-Za-z0-9_-]{1,40}$/.test(x.doc_id));
-  return '<div class="meta" style="margin:10px 0">추가 단서를 입력하거나 관련 문서를 선택해 주세요.</div>'+
-    opts.map(x=>'<button type="button" class="clarifyChoice" data-clarify-doc="'+esc(x.doc_id)+'" style="margin:4px;padding:7px 10px;border:1px solid #dfc69d;border-radius:8px;background:#fff8e9;color:inherit;cursor:pointer">'+esc(x.doc_type)+' · '+esc(x.doc_id)+'</button>').join("")+
-    '<div><button type="button" data-new-topic style="margin:7px 0;padding:6px 10px;border:1px solid #dfc69d;border-radius:8px;background:white;color:inherit;cursor:pointer">새 질문 시작</button></div>';
-}
 function answerHtml(res){
   shown = res.restored || {};
   const tm = res.timing || {};
@@ -292,7 +285,7 @@ function answerHtml(res){
   }).join("");
   const tokens = [...qt].map(t => chips(t)).join(" ") || "표시된 문서별 검색 대상을 확인하세요.";
   const body = res.answer ? br(chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")) : "LLM 키가 없어서 답변 대신 찾은 자료만 보여드려요.";
-  return `<span class="who">🦁 어흥이</span>${body}${clarificationHtml(res)}${restoreNote}${timingText ? `<div class="meta">${esc(timingText)}</div>` : ""}
+  return `<span class="who">🦁 어흥이</span>${body}${restoreNote}${timingText ? `<div class="meta">${esc(timingText)}</div>` : ""}
     <span class="tail">💡 주황색 이름표는 개인정보를 숨긴 표시예요.${Object.keys(shown).length ? " 초록색은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 거예요." : ""}</span>
     <details><summary>어흥이가 찾은 자료 보기 (${docs.length}건)</summary>
       <div class="meta">가명처리된 질문: ${chips(res.masked_query, !res.synthetic_preview)}</div>
@@ -307,22 +300,9 @@ function shortLine(res){
   return first.length > 70 ? first.slice(0, 68) + "…" : first;
 }
 
-const makeConversationId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,"0")).join("");
-let conversationId=makeConversationId();
-document.addEventListener("click",e=>{
-  const choice=e.target.closest("[data-clarify-doc]");
-  if(choice&&!send.disabled){
-    const id=choice.dataset.clarifyDoc;
-    if(/^[A-Za-z0-9_-]{1,40}$/.test(id))ask("문서 "+id+" 선택");
-  }
-  if(e.target.closest("[data-new-topic]")&&!send.disabled){
-    conversationId=makeConversationId();q.value="";q.focus();
-    document.querySelectorAll("[data-clarify-doc],[data-new-topic]").forEach(b=>b.disabled=true);
-  }
-});
+const conversationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,"0")).join("");
 async function ask(text){
   text = text.trim(); if (!text || send.disabled) return;
-  document.querySelectorAll("[data-clarify-doc],[data-new-topic]").forEach(b=>b.disabled=true);
   row("me", esc(text)); q.value = ""; send.disabled = true;
   think(pick(WAIT));
   try {
@@ -333,7 +313,7 @@ async function ask(text){
     row("bot", answerHtml(res));
     const cantAnswer = /답할 수 없|답변드리기 어렵|찾을 수 없/.test(res.answer || "");
     if (String(res.v7_status||"").startsWith("CLARIFY_")){
-      await say("어흥! 찾으시는 기록을 확인할 수 있도록 단서를 조금 더 알려 주세요.", "happy");
+      await say("어흥! 오른쪽에서 확인할 내용을 안내해 드렸어요.", "happy");
     } else if (!(res.docs || []).length || cantAnswer){
       await say("어흥… 관련 기록을 잘 못 찾았어요. 다르게 물어봐 줄래요?", "sad");
     } else {
