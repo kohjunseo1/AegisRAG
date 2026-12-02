@@ -34,11 +34,11 @@ def source_rows():
 
 
 def authorize(request,conn):
-    from .business_admin import reviewer
+    from .business_admin import current
     if os.getenv("AEGIS_V7_SYNTHETIC_UI")!="1" or request.client is None or request.client.host not in ("127.0.0.1","::1"):
         raise HTTPException(403,"격리 합성 리뷰 전용입니다.")
     target_guard()
-    user=reviewer(request,conn)
+    user,_=current(request,conn,manager=True)
     if not synthetic_admin_enabled(user):
         raise HTTPException(403,"합성 관리자 미리보기 권한이 필요합니다.")
     return user
