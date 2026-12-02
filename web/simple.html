@@ -94,6 +94,9 @@ function row(who, html){
 }
 function answerHtml(res){
   shown = res.restored || {};
+  const tm = res.timing || {};
+  const timingText = Number.isFinite(tm.total_seconds) ? `처리 시간 ${tm.total_seconds.toFixed(1)}초 (검색 ${(tm.retrieval_seconds || 0).toFixed(1)}초 · 답변 ${(tm.answer_seconds || 0).toFixed(1)}초)` : '';
+  const restoreNote = res.restore_status === 'RESTORE_NOT_RELEASED' ? '<div class="meta">복원 검증을 통과하지 못해 개인정보는 가명 상태로 표시합니다.</div>' : '';
   const docs = res.docs || [], qt = new Set(res.query_tokens || []);
   const list = docs.map((d, i) => {
     const hit = (d.tokens || []).some(t => qt.has(t));
@@ -103,13 +106,13 @@ function answerHtml(res){
     return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · score " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">토큰 일치</span>' : ""}${targets ? `<div class="key">검색 대상: ${targets}</div>` : ""}<pre>${chips(docText, canShow)}</pre></div>`;
   }).join("");
   const body = res.answer ? chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>") : '<span class="muted">(LLM_API_KEY 없음 — 검색 결과만 표시)</span>';
-  return `${body}${Object.keys(shown).length ? '<div class="muted">초록색 값은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 것입니다.</div>' : ""}<details><summary>처리 과정 보기 (문서 ${docs.length}건)</summary>
+  return `${body}${restoreNote}${timingText ? `<div class="meta">${esc(timingText)}</div>` : ""}${Object.keys(shown).length ? '<div class="muted">초록색 값은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 것입니다.</div>' : ""}<details><summary>처리 과정 보기 (문서 ${docs.length}건)</summary>
     <div class="meta">가명처리된 질의: ${chips(res.masked_query, !res.synthetic_preview)}</div>
     <div class="meta">질의 토큰: ${[...qt].map(t => chips(t)).join(" ") || "표시된 문서별 검색 대상을 확인하세요."}</div>${list}</details>`;
 }
 const conversationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,"0")).join("");
 async function ask(text){
-  text = text.trim(); if (!text) return;
+  text = text.trim(); if (!text || send.disabled) return;
   row("me", esc(text)); q.value = ""; send.disabled = true;
   const t = row("bot", '<span class="dots"><span></span><span></span><span></span></span>');
   try {
