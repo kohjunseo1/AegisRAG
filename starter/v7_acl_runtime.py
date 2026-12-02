@@ -203,6 +203,13 @@ def combine_turn_queries(prepared_parts,known_names,*,record_mode=False):
 
 def prepare_query(text,detector,scope,*,record_mode=False):
     from .v7_db_retrieval import from_detector,project,canonicalize,marked_view
+    if record_mode:
+        from .v7_record_lookup import explicit_status_term
+        term=explicit_status_term(text)
+        if term:
+            # Exact public vocabulary and whole-query literal intent only.
+            # No arbitrary unknown name or identifier is released.
+            return "SEARCH_READY",(term,term+" 관련 문서 조회",[],[],())
     class Capture:
         def detect(self,text):
             self.typed,self.meta=detector.detect(text)
@@ -252,6 +259,13 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False,allow_unr
     def traced(packet,**stages):
         packet['retrieval_diagnostics']=dict(audit,**stages)
         return packet
+    from .v7_record_lookup import explicit_status_term,status_spans
+    term=explicit_status_term(text) if allow_unresolved_mentions else None
+    if term and not (prepared[2] or prepared[3] or prepared[4]):
+        matched=[d for d in dids if status_spans(scope.views[d],term)]
+        packet=prepare_packet(prepared,matched[:20],scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping)
+        packet["literal_status_inventory"]={"term":term,"total":len(matched)}
+        return status,traced(packet,route="literal_business_status",selected_ids=matched[:20],match_count=len(matched))
     if gate_prune and (prepared[2] or prepared[3] or prepared[4]):
         # Evaluate the same strict condition/identity gate on the entire
         # authenticated scope before spending CE compute. Keep full scope
