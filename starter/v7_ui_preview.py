@@ -227,7 +227,10 @@ def response_for(packet,us,claims,status,decisions,timing,*,local=None):
         snippet=masked_docs.get(d["doc_id"],"")
         docs.append(dict(doc_id=d["doc_id"],score=None,tokens=[],masked_text=label+("\n\n[가명처리 문서]\n"+snippet if snippet else "")))
     message=preview["message"]
-    if candidates and local is None:
+    alias_preview=bool(claims) and all(c.get("preserve_aliases") is True for c in claims)
+    if alias_preview and status=="GUARDED_SYNTHETIC_PARTIAL_ANSWER":
+        message+="\n\n일부 검색 기록은 추가 확인이 필요합니다."
+    if candidates and local is None and not alias_preview:
         if not claims:
             message=("조회 범위에서 검색 후보를 찾았습니다. 현재 합성 테스트 설정에서는 이 요청의 외부 답변 생성이 제한되어 있습니다." if status=="LOCAL_VALIDATED_NO_EGRESS" else "조회 범위에서 검색 후보를 찾았지만 검증된 요약을 제공하지 못했습니다.")
         message+="\n\n검색 후보 "+str(len(candidates))+"건 중 답변 근거로 사용한 문서는 "+str(len({c["doc_id"] for c in claims}))+"건입니다."
@@ -423,12 +426,13 @@ def chat(request,text,conversation_id=None):
                         status,claims,reject,diag,reviews,limited=document_answer(
                             packet["question"],focused_units,detector,attempt,trace,
                             compact=True,interactive=True,direct=True,
-                            plain=os.getenv("AEGIS_V7_PLAIN_ANSWER","0")=="1")
+                            plain=os.getenv("AEGIS_V7_PLAIN_ANSWER","0")=="1",
+                            alias_answer=os.getenv("AEGIS_V7_ALIAS_ANSWER","0")=="1")
                 decisions=diag.get("document_decisions",{})
                 # Keep only sanitized diagnostics and reason codes; raw model text
                 # must never be returned as an unverified answer.
                 selection_audit["direct_generation"]={
-                    "generation_mode":"plain_grounded" if os.getenv("AEGIS_V7_PLAIN_ANSWER","0")=="1" else "structured_direct",
+                    "generation_mode":"alias_structured" if os.getenv("AEGIS_V7_ALIAS_ANSWER","0")=="1" else "plain_grounded" if os.getenv("AEGIS_V7_PLAIN_ANSWER","0")=="1" else "structured_direct",
                     "input_docs":list(dict.fromkeys(u["doc_id"] for u in focused_units)),
                     "context_blocks":[dict(doc_id=u["doc_id"],id=u["id"],source_unit_ids=u.get("source_unit_ids",[u["id"]])) for u in focused_units],
                     "claim_diagnostics":[dict(doc_id=x["doc_id"],status=x["status"],
