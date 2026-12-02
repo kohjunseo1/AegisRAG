@@ -222,7 +222,19 @@ def conversation_preflight(scope,detector):
     m=ConversationMemory();key=("startup-regression","local")
     try:
         # Reported synthetic reproduction, not a production routing rule.
-        for i,q in enumerate(("김민수 관련 업무","카드 관련 고객","처리 결과는?"),1):
+        # Raw source is consulted ONLY in this isolated developer audit.
+        import re
+        from .v7_conversation import person_request_scope
+        src=read_jsonl(EVAL/"holdout_labeled.jsonl")
+        for name in ("김민수","윤선영"):
+            pattern=re.compile(r"\s*".join(map(re.escape,name)))
+            raw_ids={str(r["id"]) for r in src if pattern.search(r["text"])}
+            mention_ids={d for d,g,n in scope.evidence.mentions.values() if n==name}
+            emit("V7_NAME_INDEX_CHECK",case="reported_1" if name=="김민수" else "reported_2",
+                raw_documents=len(raw_ids),ready_raw_documents=len(raw_ids&scope.allowed),
+                exact_mention_documents=len(mention_ids),exact_token_documents=len(scope.corpus.names.get(name,())),
+                raw_ready_not_in_mention_index=len((raw_ids&scope.allowed)-mention_ids))
+        for i,q in enumerate(("김민수 정보","김민수","카드 관련 고객","처리 결과는?"),1):
             base,focus,mode=m.resolve(key,q,known_names=known)
             parts=m.parts.get(key,(base,))
             ps=[];status="QUERY_NOT_READY"
@@ -233,7 +245,8 @@ def conversation_preflight(scope,detector):
             packet=None
             prep=combine_turn_queries(ps,known,record_mode=True) if len(ps)==len(parts) else None
             if prep is not None:
-                packet=prepare_packet(prep,sorted(scope.allowed),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=True)
+                role,broad=person_request_scope(parts,prep[3])
+                packet=prepare_packet(prep,sorted(scope.allowed),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=True,role_filter=role,require_person_choice=broad)
                 status=packet["status"]
             if status.startswith("CLARIFY"):m.clarify(key,base,[])
             else:m.pending.pop(key,None)
@@ -516,7 +529,8 @@ def chat(request,text,conversation_id=None):
                 CONVERSATIONS.clarify(key,text,[])
                 state=packet["status"]
                 if state=="CLARIFY_NAME_NOT_EXACT":
-                    result["answer"]="현재 조회 권한이 있는 문서에서 입력한 이름과 정확히 일치하는 기록을 확인하지 못했습니다. 이름을 확인하거나 찾으시는 업무를 알려주세요."
+                    result["answer"]="인물사전에서 이름을 정확히 연결하지 못했습니다. 문서가 존재하지 않는다는 의미는 아닙니다. 찾으시는 분의 직책, 소속 또는 관련 업무를 알려주세요."
+                    emit("V7_NAME_LINK_FAILED",query_names=len(prepared[3]),dictionary_hits=sum(n in known_names for n in prepared[3]),token_index_hits=sum(n in scope.corpus.names for n in prepared[3]),allowed_documents=len(scope.allowed))
                 elif state=="CLARIFY_MULTIPLE_TARGETS":
                     result["answer"]="질문에서 여러 인물 조건이 감지되었습니다. 인물별로 확인할 업무를 구분해 알려주세요."
                 elif state in ("CLARIFY_AMBIGUOUS_PERSON","CLARIFY_ROLE_NOT_FOUND"):
