@@ -16,5 +16,6 @@ export AEGIS_V7_SYNTHETIC_RESTORE=1 AEGIS_V7_AUTO_REVIEW=1
 python -m compileall -q starter server.py
 python -m starter.v7_restore --prepare-audit
 python -m starter.v7_conversation
+python -m starter.v7_evidence_gate
 python -m starter.v7_document_review --check-storage
 exec python -m uvicorn server:app --host 127.0.0.1 --port 8000 --workers 1
