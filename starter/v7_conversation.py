@@ -30,10 +30,15 @@ SENSITIVE_IDENTITY=re.compile(r"개인\s*정보|신상|실명|성명|주민(?:�
 def identity_sensitive(text):
     return bool(SENSITIVE_IDENTITY.search(text or "") or private_detail_kind(text or ""))
 
+def known_subjects(text,known_names):
+    matches={n for n in known_names if n and n in text}
+    # A shortened name inside a longer known name is not a second subject.
+    return {n for n in matches if not any(n!=m and n in m for m in matches)}
+
 def route_turn(text,base,*,pending=False,known_names=()):
     # Exact names from the already scoped local corpus are never transmitted.
-    old={n for n in known_names if n and n in base}
-    new={n for n in known_names if n and n in text}
+    old=known_subjects(base,known_names)
+    new=known_subjects(text,known_names)
     if new and new-old:return "NEW_TOPIC"
     if RETRY.fullmatch(text):return "RETRY"
     if DETAIL.fullmatch(text) or PRIVATE_DETAIL.fullmatch(text) or REFERENCE.search(text):return "DETAIL"
@@ -43,10 +48,13 @@ def route_turn(text,base,*,pending=False,known_names=()):
 
 class ConversationMemory:
     def __init__(self,limit=128,ttl=1800):
-        self.limit=limit;self.ttl=ttl;self.entries=OrderedDict();self.pending={};self.selected={};self.citations={}
+        self.limit=limit;self.ttl=ttl;self.entries=OrderedDict();self.pending={};self.citations={};self.subjects={}
 
     def discard(self,key):
-        self.entries.pop(key,None);self.pending.pop(key,None);self.selected.pop(key,None);self.citations.pop(key,None)
+        self.entries.pop(key,None);self.pending.pop(key,None);self.citations.pop(key,None);self.subjects.pop(key,None)
+
+    def record_subjects(self,key,names):
+        if key is not None and key in self.entries:self.subjects[key]=frozenset(names)
 
     def record_citations(self,key,docs):
         if key is not None and key in self.entries:self.citations[key]=tuple(dict.fromkeys(docs))
@@ -55,7 +63,7 @@ class ConversationMemory:
         if key is None:return
         now=time.monotonic() if now is None else now
         self.entries[key]=(base,now);self.entries.move_to_end(key)
-        self.pending[key]=frozenset(docs);self.selected.pop(key,None);self.citations.pop(key,None)
+        self.pending[key]=frozenset(docs);self.citations.pop(key,None)
         while len(self.entries)>self.limit:self.discard(next(iter(self.entries)))
 
     def resolve(self,key,text,now=None,*,known_names=()):
@@ -78,6 +86,7 @@ class ConversationMemory:
                     combined=base+"\n추가 조건: "+text
                     if len(combined)>2000:return base,None,"NO_CONTEXT"
                     self.entries[key]=(combined,now)
+                    self.citations.pop(key,None)
                     return combined,None,"REFINE"
                 self.entries[key]=(base,now)
                 return base,text if mode=="DETAIL" else None,mode
@@ -109,16 +118,18 @@ def self_test():
     c.clarify(a,"가상민 관련 업무",[],0)
     base,_,mode=c.resolve(a,"카드 관련 고객",1)
     assert mode=="REFINE" and "가상민" in base and "카드 관련 고객" in base
+    c.record_subjects(a,["가상민"])
     c.record_citations(a,["H1"])
     assert c.resolve(a,"승인 여부는?",2)[2]=="DETAIL" and c.citations[a]==("H1",)
     assert c.resolve(a,"그 사람 전화번호도 알려줘",3)[2]=="DETAIL"
-    assert c.resolve(a,"신규 발급 심사 메모 정리해줘",4)[2]=="NEW_TOPIC" and a not in c.citations
+    assert c.resolve(a,"신규 발급 심사 메모 정리해줘",4)[2]=="NEW_TOPIC" and a not in c.citations and a not in c.subjects
     c.clarify(a,"가상민 관련 업무",[],4)
     assert c.resolve(a,"가상연",5,known_names=["가상민","가상연"])[2]=="NEW_TOPIC"
     assert c.resolve(b,"승인 여부는?",5)[2]=="NO_CONTEXT"
     assert private_detail_kind("그 사람 전화번호도 알려줘")=="phone"
     assert identity_sensitive("가상민 연락처")
     assert not identity_sensitive("카드 이용한도 심사")
+    assert known_subjects("가상민",["상민","가상민"])=={"가상민"}
     print("V7_CONVERSATION_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
