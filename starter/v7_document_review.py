@@ -1,7 +1,7 @@
 """Isolated A187 manual document review and incremental local ingestion.
 
-Web process only records reviewer decisions. Maintenance CLI atomically writes
-approved, revalidated documents, vectors and vault mappings. Existing READY
+The opt-in local synthetic UI atomically commits reviewer approval, validated
+chunks, vectors and vault mappings. CLI remains for recovery of prior approvals. Existing READY
 documents and candidate groups are never rewritten. No automatic ownership or
 cross-document identity assertion for newly reviewed records.
 """
@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from collections import defaultdict
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -176,26 +177,126 @@ class Approve(BaseModel):
 
 @router.post("/api/v7-review/approve")
 def approve(body:Approve,request:Request):
-    from .business_admin import connection,log,LOCK_ID
+    """Opt-in local synthetic UI: approval + indexing commit together.
+    Reuse resident models, never accept raw document text or DB targets from UI.
+    """
+    from .business_admin import connection,LOCK_ID
     from . import v7_ui_preview as ui
+    from .v7_db_retrieval import plain
+    from .data_version import fingerprint
+    from psycopg.rows import dict_row,tuple_row
+    from psycopg.types.json import Jsonb
+    import psycopg
     raw,source=source_rows()
     with connection() as c:
         authorize(request,c);pending_row(c,body.doc_id,source)
+    if os.getenv("AEGIS_V7_AUTO_REVIEW","0")!="1":
+        raise HTTPException(503,"합성 자동 적재 설정이 비활성화되어 있습니다.")
     if not body.confirmed or body.source_hash!=source.get(body.doc_id):
         raise HTTPException(400,"원문 전체 검토와 해시 확인이 필요합니다.")
+    doc=body.doc_id;env=target_guard();key=bytes.fromhex(config.HMAC_KEY)
     try:
-        text=raw[body.doc_id]["text"]
+        text=raw[doc]["text"]
         typed=safe_spans(body.typed,len(text),typed=True);extra=safe_spans(body.extra_masks,len(text))
-        with ui.LOCK:prepare_document(body.doc_id,raw[body.doc_id],typed,extra,ui.MODELS["detector"],bytes.fromhex(config.HMAC_KEY))
+        # No database writes occur during validation or embedding.
+        with ui.LOCK:
+            need(ui.MODELS is not None,"REVIEW_MODELS_NOT_READY")
+            _,chunks,mapping,mentions=prepare_document(doc,raw[doc],typed,extra,ui.MODELS["detector"],key)
+            chunk=chunks[0]
+            vector=ui.MODELS["dense"].encode([plain(chunk[4])],"review_document")[0]
+            # Deliberately isolated maintenance connection, never a generic
+            # SQL endpoint; production needs a separate scoped writer role.
+            with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
+                    user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5,
+                    row_factory=dict_row) as c,c.cursor(row_factory=tuple_row) as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
+                cur.execute("SELECT pg_advisory_xact_lock(738219461083)")
+                user=authorize(request,c);pending_row(c,doc,source)
+                cur.execute("SELECT version_num FROM public.alembic_version")
+                need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
+                cur.execute("SELECT status,key_fingerprint FROM auth.data_version WHERE version='v1'")
+                need(cur.fetchall()==[("BUILDING",fingerprint(config.HMAC_KEY))],"VERSION_GUARD")
+                audit_storage(cur,raw,source)
+                cur.execute("SELECT privacy_status,source_hash FROM rag.document_info WHERE document_id=%s FOR UPDATE",(doc,))
+                need(cur.fetchall()==[("REVIEW_REQUIRED",source[doc])],"REVIEW_STATE_CHANGED")
+                cur.execute("""INSERT INTO auth.permission_change_log
+                    (actor_user_id,target_role_code,action,reason,after_value)
+                    VALUES (%s,'ADMIN',%s,%s,%s) RETURNING log_id""",
+                    (user["user_id"],APPROVAL,"원문 전체 및 보호 범위 검토 완료",
+                    Jsonb(dict(doc_id=doc,source_hash=body.source_hash,typed=typed,extra_masks=extra,confirmed=True))))
+                approval_id=cur.fetchone()[0]
+                persist_prepared(cur,doc,chunk,mapping,mentions,vector,approval_id,raw,source,key)
+            # Commit completed: next chat loads the fresh DB scope.
+    except HTTPException:
+        raise
     except Exception as e:
-        code=str(e) if type(e) is RuntimeError and str(e).replace("_","").isalnum() else "REVIEW_VALIDATION_FAILED"
+        code=str(e) if type(e) is RuntimeError and re.fullmatch("[A-Z0-9_]{1,100}",str(e)) else "REVIEW_INDEX_TRANSACTION_FAILED"
+        print("V7_REVIEW_AUTO_FAILED",code,flush=True)
         raise HTTPException(409,code) from None
-    with connection() as c:
-        c.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
-        user=authorize(request,c);pending_row(c,body.doc_id,source)
-        log(c,user["user_id"],APPROVAL,"원문 전체 및 보호 범위 검토 완료",
-            after=dict(doc_id=body.doc_id,source_hash=body.source_hash,typed=typed,extra_masks=extra,confirmed=True))
-    return {"approved":True,"indexed":False}
+    print("V7_REVIEW_INDEXED",doc,flush=True)
+    return {"approved":True,"indexed":True,"doc_id":doc,"privacy_status":"READY"}
+
+
+def audit_storage(cur,raw,source):
+    """Read-only cross-schema invariant: no unapproved document data or orphan
+    value token. Original variants must belong to a ready document using it.
+    Does not prove that detection labels are semantically correct.
+    """
+    from . import v7_ui_preview as ui
+    ready=ui.check_sources(cur,source)
+    cur.execute("SELECT count(*) FROM vault.person_mention m LEFT JOIN rag.document_info d ON d.document_id=m.doc_id WHERE d.document_id IS NULL OR d.privacy_status<>'READY'")
+    need(cur.fetchone()[0]==0,"REVIEW_UNAPPROVED_MENTION")
+    cur.execute("SELECT doc_id,tokens FROM rag.chunks")
+    refs=defaultdict(set)
+    for d,ts in cur.fetchall():
+        need(d in ready,"REVIEW_UNAPPROVED_CHUNK")
+        for t in ts:
+            if not t.startswith("region_v1_"):refs[t].add(d)
+    cur.execute("SELECT token,originals FROM vault.token_map")
+    seen=set()
+    for t,originals in cur.fetchall():
+        need(t in refs and t not in seen,"REVIEW_ORPHAN_VAULT_TOKEN")
+        seen.add(t)
+        need(bool(originals) and all(isinstance(o,str) and o and any(o in raw[d]["text"] for d in refs[t]) for o in originals),"REVIEW_ORIGINAL_SCOPE")
+    need(seen==set(refs),"REVIEW_MISSING_VAULT_TOKEN")
+    return dict(ready=len(ready),pending=len(source)-len(ready),vault_tokens=len(seen),
+                unapproved_chunks=0,unapproved_mentions=0,orphan_vault_tokens=0)
+
+
+def check_storage():
+    import psycopg
+    from . import v7_ui_preview as ui
+    env=target_guard();raw,source=source_rows()
+    with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
+        cur.execute(ui.READ_ONLY_SNAPSHOT)
+        result=audit_storage(cur,raw,source)
+    print("V7_REVIEW_STORAGE_OK",json.dumps(result,sort_keys=True),flush=True)
+    return result
+
+
+def persist_prepared(cur,doc,chunk,mapping,mentions,vector,approval_id,raw,source,key):
+    """One transaction, shared by the isolated UI and legacy recovery CLI."""
+    from psycopg.types.json import Jsonb
+    from .v7_ingestion_stage import COLS
+    from .v7_db_retrieval import region_keys
+    tokens=set(chunk[5])
+    for t,(l,n,_) in mapping.items():
+        if l=="address":tokens.update(region_keys(n,key))
+    for table in ("rag.chunks","vault.person_mention"):
+        cur.execute("SELECT count(*) FROM "+table+" WHERE doc_id=%s",(doc,));need(cur.fetchone()[0]==0,"REVIEW_ALREADY_INDEXED")
+    for t,(l,n,o) in mapping.items():
+        cur.execute("SELECT label,normalized,originals FROM vault.token_map WHERE token=%s FOR UPDATE",(t,))
+        old=cur.fetchone()
+        if old:
+            need(old[:2]==(l,n),"REVIEW_TOKEN_COLLISION")
+            cur.execute("UPDATE vault.token_map SET originals=%s WHERE token=%s",(sorted(set(old[2])|o),t))
+        else:cur.execute("INSERT INTO vault.token_map(token,label,normalized,originals) VALUES (%s,%s,%s,%s)",(t,l,n,sorted(o)))
+    cols=["doc_id","owner_key","role","name_token",*COLS,"source_hash","reason","start_offset","end_offset","mention_token","candidate_group_id","evidence"]
+    cur.executemany("INSERT INTO vault.person_mention("+",".join(cols)+",status,policy_version,sensitivity) VALUES ("+",".join(["%s"]*len(cols))+",'held',%s,'strict')",[tuple(Jsonb(m[k]) if k=="evidence" else m[k] for k in cols)+(POLICY,) for m in mentions])
+    cur.execute("INSERT INTO rag.chunks(chunk_id,doc_id,chunk_idx,doc_type,masked_text,tokens,mention_text,embedding) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::vector)",(*chunk[:5],sorted(tokens),chunk[6],"["+",".join(map(str,vector.tolist()))+"]"))
+    cur.execute("UPDATE rag.document_info SET privacy_status='READY',privacy_reason=%s,pipeline_version=%s,updated_at=now() WHERE document_id=%s AND privacy_status='REVIEW_REQUIRED'",(REASON_PREFIX+str(approval_id),POLICY,doc))
+    need(cur.rowcount==1,"REVIEW_UPDATE_COUNT")
+    audit_storage(cur,raw,source)
 
 
 def apply(threads):
@@ -233,26 +334,12 @@ def apply(threads):
             cur.execute("SELECT pg_advisory_xact_lock(738219461083)")
             cur.execute("SELECT version_num FROM public.alembic_version");need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
             cur.execute("SELECT status,key_fingerprint FROM auth.data_version WHERE version='v1'");need(cur.fetchall()==[("BUILDING",fingerprint(config.HMAC_KEY))],"VERSION_GUARD")
-            ui.check_sources(cur,source)
+            audit_storage(cur,raw,source)
             cur.execute("SELECT privacy_status,source_hash FROM rag.document_info WHERE document_id=%s FOR UPDATE",(doc,))
             need(cur.fetchall()==[("REVIEW_REQUIRED",source[doc])],"REVIEW_STATE_CHANGED")
             cur.execute("SELECT l.log_id FROM auth.permission_change_log l JOIN auth.user_info u ON u.user_id=l.actor_user_id JOIN auth.role_info r USING(role_code) WHERE l.action=%s AND l.after_value->>'doc_id'=%s AND u.status='ACTIVE' AND u.can_review_persons AND r.can_manage_users ORDER BY l.log_id DESC LIMIT 1",(APPROVAL,doc))
             need(cur.fetchall()==[(r["log_id"],)],"REVIEW_APPROVAL_CHANGED")
-            for table in ("rag.chunks","vault.person_mention"):
-                cur.execute("SELECT count(*) FROM "+table+" WHERE doc_id=%s",(doc,));need(cur.fetchone()[0]==0,"REVIEW_ALREADY_INDEXED")
-            for t,(l,n,o) in mapping.items():
-                cur.execute("SELECT label,normalized,originals FROM vault.token_map WHERE token=%s FOR UPDATE",(t,))
-                old=cur.fetchone()
-                if old:
-                    need(old[:2]==(l,n),"REVIEW_TOKEN_COLLISION")
-                    cur.execute("UPDATE vault.token_map SET originals=%s WHERE token=%s",(sorted(set(old[2])|o),t))
-                else:cur.execute("INSERT INTO vault.token_map(token,label,normalized,originals) VALUES (%s,%s,%s,%s)",(t,l,n,sorted(o)))
-            cols=["doc_id","owner_key","role","name_token",*COLS,"source_hash","reason","start_offset","end_offset","mention_token","candidate_group_id","evidence"]
-            cur.executemany("INSERT INTO vault.person_mention("+",".join(cols)+",status,policy_version,sensitivity) VALUES ("+",".join(["%s"]*len(cols))+",'held',%s,'strict')",[tuple(Jsonb(m[k]) if k=="evidence" else m[k] for k in cols)+(POLICY,) for m in mentions])
-            cur.execute("INSERT INTO rag.chunks(chunk_id,doc_id,chunk_idx,doc_type,masked_text,tokens,mention_text,embedding) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::vector)",(*chunk[:5],sorted(tokens),chunk[6],"["+",".join(map(str,vector.tolist()))+"]"))
-            cur.execute("UPDATE rag.document_info SET privacy_status='READY',privacy_reason=%s,pipeline_version=%s,updated_at=now() WHERE document_id=%s AND privacy_status='REVIEW_REQUIRED'",(REASON_PREFIX+str(r["log_id"]),POLICY,doc))
-            need(cur.rowcount==1,"REVIEW_UPDATE_COUNT")
-            ui.check_sources(cur,source)
+            persist_prepared(cur,doc,chunk,mapping,mentions,vector,r["log_id"],raw,source,key)
         print("V7_REVIEW_INDEXED",doc,flush=True)
     print("V7_REVIEW_APPLY_COMPLETE",len(plans),flush=True)
 
@@ -266,8 +353,9 @@ def self_test():
 
 
 if __name__=="__main__":
-    p=argparse.ArgumentParser();p.add_argument("--apply",action="store_true");p.add_argument("--threads",type=int,default=2);p.add_argument("--self-test",action="store_true");a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument("--apply",action="store_true");p.add_argument("--threads",type=int,default=2);p.add_argument("--self-test",action="store_true");p.add_argument("--check-storage",action="store_true");a=p.parse_args()
     self_test()
+    if a.check_storage:check_storage()
     if a.apply:
         try:apply(a.threads)
         except Exception as e:
