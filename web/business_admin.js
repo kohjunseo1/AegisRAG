@@ -418,8 +418,89 @@ linkEmployee=async function(e){
 // 직원 카드의 '연결 해제': 일반 계정은 DB 규칙상 직원 연결이 필수라 끊지 않고, 계정 퇴사 처리로 안내합니다.
 unlinkEmployee=function(e){const m=e&&linkedMember(e);if(!m)return toast('연결된 계정이 없어요.');act('retire',m.id)};
 saveFix=dSuggest=dKeep=dEdit=dBulk=function(){unlinked('탐지 수정 결과를 저장·재가명처리하는 기준이 없어 연결을 보류했습니다.')};
+
 const originalBindDetect=bindDetect;
-bindDetect=function(){if(LIVE_ME?.synthetic_admin_preview){location.replace("/v7-review");return}originalBindDetect();if($('dSource'))$('dSource').textContent='실제 탐지 검토 데이터 연결 보류 · 예시 후보를 불러오지 않습니다.';if($('dList')&&!DETECTION_REVIEW.length)$('dList').textContent='검토 데이터와 수정 반영 기준을 맞춘 뒤 연결할 예정입니다.';for(const b of $('dStats').querySelectorAll('b'))b.textContent='미연결';$('dNote').textContent='검토 데이터와 수정 결과 저장·재가명처리·재색인 기준은 연결 보류입니다.';const note=$('view').querySelector('.readonly');if(note)note.textContent='원문 보기와 탐지 수정 기능은 연결하지 않았습니다. 예시 문서나 원문은 불러오지 않습니다.'};
+const V7_REVIEW_LABELS=[["person","이름"],["phone_number","전화번호"],["email","이메일"],["address","주소"],["resident_registration_number","주민등록번호"],["account_number","계좌번호"],["card_number","카드번호"],["NOT_PII","개인정보 아님"],["MASK","유형 미확정 · 가림 유지"]];
+const V7_REVIEW_ERRORS={
+  REVIEW_ALL_CHOICES_REQUIRED:"모든 의심 부분의 유형을 선택해 주세요.",
+  REVIEW_NO_SUSPECT_SPANS:"자동으로 표시할 의심 범위가 없습니다. 문서를 적재하지 않았습니다.",
+  REVIEW_RESIDUAL_RESCAN_PROTECTION_SPANS:"수정 후에도 보호가 필요한 부분이 발견되었습니다. 검토 상태를 유지합니다.",
+  REVIEW_INDEX_TRANSACTION_FAILED:"문서를 적재하지 못했습니다. 변경 사항은 저장되지 않았습니다. 다시 시도해 주세요.",
+  REVIEW_MULTI_CHUNK_UNSUPPORTED:"현재 자동 적재가 지원하지 않는 문서입니다. 검토 대기 상태를 유지합니다."
+};
+async function bindV7Detect(){
+  const root=$('dList');if(!root)return;
+  let tab="pending",rows=[],busy=false,active=null;
+  const alive=()=>root.isConnected;
+  $('dTiles').replaceChildren();$('dBulk').hidden=true;$('dExport').hidden=true;
+  const note=$('view').querySelector('.readonly');
+  if(note)note.textContent='의심 부분만 열어 검토합니다. 모든 유형을 선택한 후 승인하면 최종 가명처리·적재가 이루어집니다. 승인 전 데이터는 검색되지 않습니다.';
+  $('dNote').textContent='검토 문서를 불러오는 중…';
+  function errorText(e){return V7_REVIEW_ERRORS[e.message]||(e.message.startsWith("REVIEW_")?"검토 결과를 안전하게 적재하지 못했습니다. 문서는 검토 대기 상태로 유지됩니다.":e.message)}
+  function render(){
+    if(!alive())return;
+    const pending=rows.filter(x=>x.privacy_status==="REVIEW_REQUIRED").length;
+    $('dStats').innerHTML=[["검토 문서",rows.length],["대기",pending],["적재 완료",rows.length-pending]].map(([label,n])=>'<div><b>'+n+'</b><span>'+label+'</span></div>').join('');
+    $('dStatus').innerHTML=[["pending","대기"],["ready","적재 완료"],["all","전체"]].map(([key,label])=>'<button type="button" data-v7tab="'+key+'" aria-pressed="'+(tab===key)+'">'+label+'</button>').join('');
+    $('dStatus').querySelectorAll("button").forEach(b=>b.onclick=()=>{if(busy)return;tab=b.dataset.v7tab;active=null;render()});
+    const q=$('dQ').value.trim().toLowerCase();
+    root.replaceChildren();
+    for(const x of rows.filter(x=>(tab==="all"||(tab==="ready")===(x.privacy_status==="READY"))&&(!q||(x.document_id+" "+(x.doc_type||"")).toLowerCase().includes(q)))){
+      const card=document.createElement("section");card.className="ditem";card.style.cssText="border:1px solid #ead6ad;border-radius:16px;background:#fffdf8;padding:20px;margin:12px 0";
+      const line=document.createElement("div");line.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px";
+      const head=document.createElement("div");head.textContent="문서 "+x.document_id+" · "+(x.doc_type||"업무 문서")+" · "+(x.privacy_status==="READY"?"적재 완료":"검토 대기");head.style.fontWeight="600";line.append(head);
+      if(x.privacy_status!=="READY"){
+        const b=document.createElement("button");b.type="button";b.className="ghostBtn";b.textContent="의심 부분 검토";b.disabled=busy;b.onclick=()=>open(x,card,b);line.append(b);
+      }
+      card.append(line);root.append(card);
+    }
+    if(!root.children.length)root.textContent=tab==="pending"?"검토 대기 문서가 없습니다.":"표시할 문서가 없습니다.";
+  }
+  async function refresh(){
+    const data=await liveApi("/api/v7-review");
+    if(!alive())return;
+    rows=data.items||[];active=null;render();
+    $('dNote').textContent="검토 대기 "+rows.filter(x=>x.privacy_status==="REVIEW_REQUIRED").length+"건 · 승인 후 자동 적재";
+  }
+  async function open(x,card,button){
+    if(busy||!alive())return;
+    busy=true;button.disabled=true;
+    try{
+      const d=await liveApi("/api/v7-review/"+encodeURIComponent(x.document_id));
+      if(!alive()||!card.isConnected)return;
+      if(active&&active.isConnected)active.remove();
+      const panel=document.createElement("div");active=panel;panel.style.marginTop="16px";card.append(panel);
+      if(!(d.items||[]).length){panel.textContent="표시할 의심 부분이 없습니다. 자동 적재하지 않습니다.";return}
+      const controls=[];
+      for(const item of d.items){
+        const block=document.createElement("div");block.style.cssText="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:12px 0;border-top:1px solid #ead6ad";
+        const label=document.createElement("div");label.textContent="의심 부분 "+item.id+" · ";
+        const mark=document.createElement("mark");mark.style.cssText="background:#fff0c5;border-radius:4px;padding:2px 6px;white-space:pre-wrap;overflow-wrap:anywhere";mark.textContent=item.text;label.append(mark);
+        const select=document.createElement("select");select.className="fld";select.setAttribute("aria-label","의심 부분 "+item.id+" 유형");select.style.cssText="padding:8px 12px;border:1px solid #dcc69c;border-radius:8px;background:white";
+        select.add(new Option("판정 선택",""));
+        for(const [value,name] of V7_REVIEW_LABELS)select.add(new Option(name+(value===item.suggested_label?" (탐지 제안)":""),value));
+        controls.push([item.id,select]);block.append(label,select);panel.append(block);
+      }
+      const approve=document.createElement("button");approve.type="button";approve.className="ghostBtn";approve.textContent="승인 및 자동 적재";approve.style.marginTop="12px";
+      const status=document.createElement("p");status.setAttribute("role","status");status.setAttribute("aria-live","polite");panel.append(approve,status);
+      approve.onclick=async()=>{
+        if(busy)return;
+        if(controls.some(([,sel])=>!sel.value)){status.textContent="모든 의심 부분의 유형을 선택해 주세요.";return}
+        busy=true;approve.disabled=true;controls.forEach(([,sel])=>sel.disabled=true);status.textContent="검토 결과 반영 및 가명처리·적재 중…";
+        try{
+          const res=await liveApi("/api/v7-review/approve",{doc_id:d.doc_id,source_hash:d.source_hash,choices:Object.fromEntries(controls.map(([id,sel])=>[id,sel.value])),confirmed:true});
+          if(!res.indexed||res.privacy_status!=="READY")throw Error("적재 완료를 확인하지 못했습니다.");
+          if(alive()){await refresh();tab="all";render();$('dNote').textContent=x.document_id+" · 승인 및 적재 완료";toast(x.document_id+" 문서 적재 완료")}
+        }catch(e){if(alive())status.textContent=errorText(e)}
+        finally{busy=false;approve.disabled=false;controls.forEach(([,sel])=>sel.disabled=false)}
+      };
+    }catch(e){if(alive())$('dNote').textContent=errorText(e)}
+    finally{busy=false;button.disabled=false}
+  }
+  $('dQ').oninput=()=>{if(!busy){active=null;render()}};
+  try{await refresh()}catch(e){if(alive())$('dNote').textContent=errorText(e)}
+}
+bindDetect=function(){if(LIVE_ME?.synthetic_admin_preview){void bindV7Detect();return}originalBindDetect();if($('dSource'))$('dSource').textContent='실제 탐지 검토 데이터 연결 보류';};
 exportFixes=function(){unlinked('탐지 수정 저장 기능을 연결한 뒤 내보내기를 제공합니다.')};
 // ── 문서 담당자·팀 확정 (관리자 연결 4단계) ─────────────────────────────────
 // 기존 저장 API(/api/admin/save, kind=documents)를 그대로 씁니다. 서버가 '확정 = 확정된 담당 직원 + 그 직원의 사용 중인 팀' 조건,
@@ -965,8 +1046,7 @@ async function bootLiveAdmin(){
     const me=$('meBtn');if(me){me.title=LIVE_ME.login_id;const labels=me.querySelectorAll('b,strong,.name');for(const label of labels)label.textContent=LIVE_ME.login_id}
     const meLabel=$('meBtn')?.querySelector('span:nth-of-type(2)');if(meLabel)meLabel.textContent=LIVE_ME.login_id;
     const chatLink=$('drop')?.querySelector('a');if(chatLink)chatLink.href='/chat';
-    const reviewLink=$('v7ReviewLink');if(reviewLink){const visible=!!LIVE_ME.synthetic_admin_preview;reviewLink.hidden=!visible;reviewLink.style.display=visible?'':'none';}
-    if(LIVE_ME.synthetic_admin_preview){const detectLink=document.querySelector('a[href="#detect"]');if(detectLink)detectLink.href='/v7-review';if(location.hash==='#detect'){location.replace('/v7-review');return}}
+
     document.querySelectorAll('[data-logout]').forEach(b=>b.onclick=async()=>{try{await liveApi('/api/logout',{});location.replace('/login')}catch(e){toast(e.message)}});
   }catch(e){$('view').textContent='DB 연결을 확인하지 못했습니다: '+e.message}
 }
