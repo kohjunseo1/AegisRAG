@@ -60,6 +60,9 @@ async def lifespan(app):
 
 app = FastAPI(title="가명처리 검색 챗봇", lifespan=lifespan)
 app.include_router(business_router)
+if V7_SYNTHETIC_UI:
+    from starter.v7_document_review import router as v7_review_router
+    app.include_router(v7_review_router)
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 LOGIN = os.path.join(WEB_DIR, "login.html")     # 시작(로그인) 화면
