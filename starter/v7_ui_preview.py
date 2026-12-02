@@ -385,7 +385,25 @@ def chat(request,text,conversation_id=None):
             from .v7_row_evidence import project_rows
             focused_units,omitted=project_rows(us)
             emit("V7_UI_EVIDENCE_PROJECTION",original_units=len(us),focused_units=len(focused_units),excluded_other_person_rows=omitted)
-            if os.getenv("AEGIS_V7_EVIDENCE_FIRST","0")=="1":
+            if os.getenv("AEGIS_V7_DIRECT_ANSWER","0")=="1":
+                status,claims,reject,diag,reviews,limited=document_answer(
+                    packet["question"],focused_units,detector,attempt,trace,
+                    compact=True,interactive=True,direct=True)
+                decisions=diag.get("document_decisions",{})
+                # Keep only sanitized diagnostics and reason codes; raw model text
+                # must never be returned as an unverified answer.
+                selection_audit["direct_generation"]={
+                    "input_docs":list(dict.fromkeys(u["doc_id"] for u in focused_units)),
+                    "claim_diagnostics":[dict(doc_id=x["doc_id"],status=x["status"],
+                        reasons=x.get("details",{}).get("reasons",[]),
+                        answer_scan=x.get("details",{}).get("answer_scan",{}),
+                        evidence_scans=x.get("details",{}).get("evidence_scans",{}))
+                        for x in diag.get("items",[])],
+                    "review_verdicts":[rv.get("verdicts") for rv in reviews],
+                    "locally_valid_doc_ids":sorted({c["doc_id"] for rv in reviews for c in rv.get("candidates",[])}),
+                    "verified_doc_ids":sorted({c["doc_id"] for c in claims}),
+                }
+            elif os.getenv("AEGIS_V7_EVIDENCE_FIRST","0")=="1":
                 import re
                 from .v7_evidence_first import validate,render
                 from .v7_answer_replay import call_hcx,parse_object
