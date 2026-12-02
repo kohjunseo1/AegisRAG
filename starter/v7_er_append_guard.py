@@ -256,6 +256,45 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
     snap["snapshot_revision"]=scoped(key,"snapshot",snap)
     return groups,links,snap,dict(rescued_fields=rescued,new_pending=len(new_pending),decisions=decisions)
 
+
+def guard_self_test():
+    key=b"x"*32
+    def doc(d,phone=None,address=None):
+        text="대표자: 테스트인\n";es=[dict(label="person",start=5,end=9)]
+        attrs={}
+        for field,lab,val in (("사업장 주소","address",address),("대표자 연락처","phone_number",phone)):
+            if val is None:continue
+            text+=field+": ";start=len(text);text+=val
+            es.append(dict(label=lab,start=start,end=len(text)))
+            attrs[d,lab,start,len(text)]=(lab,val);text+="\n"
+        return (d,text,es),attrs,(d,5,9)
+    ra,aa,a=doc("A","phone-a","addr-a")
+    rb,ab,b=doc("B","phone-b","addr-b")
+    rc,ac,c=doc("C")
+    rd,ad,d=doc("D","phone-a","addr-a")
+    re_,ae,e=doc("E","phone-e","addr-e")
+    rf,af,f=doc("F")
+    rows=[ra,rb,rc,rd,re_,rf]
+    attrs=aa|ab|ac|ad|ae|af
+    names={x:"same" for x in (a,b,c,d,e,f)}
+    old_links={v:(a if v[0]=="A" else b,) for v in aa|ab}
+    rev={r[0]:hashlib.sha256(r[1].encode()).hexdigest() for r in rows}
+    baseline=[{a,b,c}];cores=([{a,c},{b}],{}, {})
+    dec=dict(mention=list(c),original=0,preferred=1,candidates=[
+        dict(part=0,template_similarity=.2,max_gb=.9),dict(part=1,template_similarity=.9,max_gb=.9)])
+    prior_snap=snapshot(key,{k:rev[k] for k in "ABC"},baseline,cores,([{a},{b},{c}],old_links,dict(decisions=[dec])))
+    prior=([{a},{b},{c}],old_links,aa|ab,{x:names[x] for x in (a,b,c)}, {},prior_snap)
+    # Deliberately poisoned global proposal. New F lacks independent evidence.
+    proposal=([set(names)],old_links,{})
+    gg,ll,snap,diag=guarded_append(key,rev,prior,proposal,attrs,names,rows,set(),{})
+    need({frozenset(g) for g in gg}=={frozenset((a,d)),frozenset((b,)),frozenset((c,)),frozenset((e,)),frozenset((f,))},"GUARD_PARTITION_TEST")
+    need(len(snap["pending"])==2 and diag["rescued_fields"]==4 and all(ll[v]==ms for v,ms in old_links.items()),"GUARD_STATE_TEST")
+    need(all(not g["restore_authorized"] for g in snap["groups"]),"GUARD_RESTORE_TEST")
+    try:guarded_append(key,{**rev,"A":"changed"},prior,proposal,attrs,names,rows,set(),{})
+    except RuntimeError as ex:need(str(ex)=="NOT_APPEND_ONLY","GUARD_WRONG_ERROR")
+    else:raise AssertionError("MUTATION_ACCEPTED")
+    emit("V7_APPEND_GUARD_SELF_TEST_PASS",scope="mock_algorithm",db_writes=False)
+
 def shadow_db(snapshots):
     """Exercise JSONB transaction and revision CAS in session-private temp
     table only. Never modify rag/vault/auth or persist synthetic documents.
@@ -509,7 +548,7 @@ def main():
     p.add_argument("--reference",type=Path)
     p.add_argument("--prior",type=Path,default=audit/"e2e_runtime/v7_er_candidate_snapshot_v1.json")
     p.add_argument("--shadow-db",action="store_true")
-    a=p.parse_args();self_test()
+    a=p.parse_args();self_test();guard_self_test()
     if a.self_test:return
     need(a.bundle is not None and all(x.resolve().is_relative_to(audit.resolve()) for x in (a.bundle,a.out,a.score_cache,a.prior))
          and 1<=a.threads<=8 and a.batch>0,"ARGS")
