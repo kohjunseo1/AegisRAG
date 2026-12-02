@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
 from .v7_record_lookup import local_record_lookup, mention_inventory
 from .v7_typed_records import complaint_records
-from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question, private_detail_kind, identity_sensitive
+from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question, private_detail_kind, identity_sensitive, known_subjects, DETAIL, PRIVATE_DETAIL
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
     sanitize_packet, units, document_answer, chat_preview, candidate_documents,
     user_message, hcx_config_check, need, emit)
@@ -368,6 +368,7 @@ def chat(request,text,conversation_id=None):
         acl_seconds=time.perf_counter()-acl_start
         known_names=tuple(scope.corpus.names)
         previous=CONVERSATIONS.entries.get(key,("",0))[0]
+        previous_subjects=set(CONVERSATIONS.subjects.get(key,()))
         text,focus,conversation_mode=CONVERSATIONS.resolve(key,text,known_names=known_names)
         if conversation_mode=="NO_CONTEXT":
             result=empty("QUERY_NOT_READY")
@@ -375,12 +376,26 @@ def chat(request,text,conversation_id=None):
             return result
         if contains_config_secret(text) or (focus and contains_config_secret(focus)):
             return empty("QUERY_NOT_READY")
-        required_names={n for n in known_names if n and n in previous} if conversation_mode in ("REFINE","DETAIL","RETRY") else {n for n in known_names if n and n in text}
+        required_names=(previous_subjects or known_subjects(previous,known_names)) if conversation_mode in ("REFINE","DETAIL","RETRY") else known_subjects(text,known_names)
         allow_unresolved=not identity_sensitive(text) and not identity_sensitive(focus)
         before=m["ce"].pairs;ce_seconds=m["ce"].seconds;ce_padding=getattr(m["ce"],"padded_tokens",0)
         ranking_start=time.perf_counter()
         from .v7_acl_runtime import prepare_query
         from .v7_evidence_gate import prepare_packet
+        if focus and not (DETAIL.fullmatch(focus) or PRIVATE_DETAIL.fullmatch(focus)):
+            # Free-form contextual questions may introduce real new conditions.
+            # Inspect them locally before reusing citations; never discard those
+            # conditions by treating the entire turn as a presentation request.
+            _,focus_prepared=prepare_query(focus,detector,scope)
+            if focus_prepared is None:
+                return empty("QUERY_NOT_READY")
+            if focus_prepared[2] or focus_prepared[3] or focus_prepared[4]:
+                text=text+"\n현재 질문: "+focus;focus=None
+                if len(text)>2000:return empty("QUERY_NOT_READY")
+                conversation_mode="REFINE"
+                if key is not None:
+                    CONVERSATIONS.entries[key]=(text,time.monotonic())
+                    CONVERSATIONS.citations.pop(key,None)
         qstatus,prepared=prepare_query(text,detector,scope)
         # Do not turn an inherited name into an unrestricted semantic search
         # if query detection lost its subject. Unknown/private conditions still
@@ -390,8 +405,12 @@ def chat(request,text,conversation_id=None):
             result["answer"]="검색 대상이나 조건을 안전하게 확인하지 못했습니다. 찾으시는 이름과 업무를 함께 알려주세요."
             result["conversation_mode"]=conversation_mode
             return result
+        CONVERSATIONS.record_subjects(key,prepared[3])
         prior=CONVERSATIONS.citations.get(key,())
-        if conversation_mode=="DETAIL" and prior and set(prior)<=scope.allowed:
+        if conversation_mode=="DETAIL" and prior and not set(prior)<=scope.allowed:
+            CONVERSATIONS.discard(key)
+            return empty("NO_RETRIEVAL")
+        if conversation_mode=="DETAIL" and prior:
             packet=prepare_packet(prepared,list(prior),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved)
             packet["retrieval_diagnostics"]={"route":"prior_cited_records","selected_ids":list(prior)}
         else:
@@ -413,7 +432,7 @@ def chat(request,text,conversation_id=None):
             result["retrieval_diagnostics"]=packet.get("retrieval_diagnostics",{}) if packet else {}
             if packet and packet["status"].startswith("CLARIFY"):
                 if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
-                CONVERSATIONS.clarify(key,text,[])
+                CONVERSATIONS.clarify(key,text+("\n현재 요청: "+focus if focus else ""),[])
                 if packet["status"]=="CLARIFY_AMBIGUOUS_PERSON":
                     result["answer"]="같은 이름의 인물이 여러 기록에 있어 요청하신 정보를 특정인에게 연결할 수 없습니다. 찾으시는 업무나 확인 가능한 식별 단서를 알려주세요."
             return result
