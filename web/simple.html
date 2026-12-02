@@ -48,6 +48,9 @@
   #logout{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:4px 10px;cursor:pointer;white-space:nowrap}
   #logout:hover{border-color:var(--accent)}
   @media (max-width:560px){#info,header label{display:none}#me{margin-left:auto}}
+  #adminLink{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:4px 9px;text-decoration:none;white-space:nowrap}
+  #adminLink:hover{border-color:var(--accent)}
+  #adminLink[hidden]{display:none!important}
 </style>
 </head>
 <body>
@@ -58,6 +61,7 @@
       <select id="k"><option>1</option><option>2</option><option selected>3</option><option>5</option><option>10</option></select>
     </label>
     <span id="me"></span>
+    <a id="adminLink" href="/admin" hidden>관리자 페이지</a>
     <button type="button" id="logout">로그아웃</button>
   </header>
   <main id="log"></main>
@@ -131,6 +135,7 @@ async function loadMe(){
   const me = await r.json();
   if (me.must_change_password){ location.replace("/login"); return null; }  // 첫 비밀번호 변경 전
   staffCsrf = me.csrf;
+  document.getElementById("adminLink").hidden = !me.can_manage_users;
   const team = [me.team_id, me.position_code].filter(Boolean).join(" ") || "팀 미지정";
   document.getElementById("me").textContent = `${me.login_id} · ${team} · 검색: ${me.synthetic_admin_preview ? "전체 합성 READY 문서 (테스트 전용)" : (SCOPE[me.search_scope] || me.search_scope)}`;
   return me;
