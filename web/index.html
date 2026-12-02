@@ -223,9 +223,11 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":
 // 권한에 따라 서버가 보내 준 표시값(restored)이 있으면 토큰 자리에 넣고, 없으면 가명 토큰을 그대로 보여줍니다.
 // 일부 복원 값의 * 는 &#42; 로 바꿔 답변의 **굵게** 변환과 섞이지 않게 합니다.
 let shown = {};
-const chips = s => esc(s).replace(/&lt;([A-Z_]+_[0-9a-f]{8})&gt;/g, (m, t) => {
-  const r = shown["<" + t + ">"];
-  return r ? `<span class="tok restored" title="${t} · ${r.level === "FULL" ? "전체" : "일부"} 복원">${esc(r.value).replace(/\*/g, "&#42;")}</span>` : `<span class="tok">${t}</span>`;
+const chips = (s, allowRestore = true) => esc(s).replace(/&lt;([A-Z_]+_[0-9a-f]{8})&gt;|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?/g, (m, t) => {
+  const key = t ? "<" + t + ">" : m.match(/^\[D\d+_[PV]\d+\]/)[0];
+  const label = t || m;
+  const r = allowRestore ? shown[key] : null;
+  return r ? `<span class="tok restored" title="${label} · ${r.level === "FULL" ? "전체" : "일부"} 복원">${esc(r.value).replace(/\*/g, "&#42;")}</span>` : `<span class="tok">${label}</span>`;
 });
 const br = s => s.replace(/\n/g, "<br>");
 const pick = a => a[Math.floor(Math.random() * a.length)];
@@ -235,7 +237,7 @@ let talkId = 0;
 function say(text, mood = "", speed = 38){
   const id = ++talkId;
   stage.className = "stage talking " + mood;
-  const parts = text.split(/(<[A-Z_]+_[0-9a-f]{8}>)/);
+  const parts = text.split(/(<[A-Z_]+_[0-9a-f]{8}>|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?)/);
   let html = "", pi = 0, ci = 0;
   return new Promise(done => {
     (function step(){
@@ -246,7 +248,7 @@ function say(text, mood = "", speed = 38){
         return done();
       }
       const p = parts[pi];
-      if (/^<[A-Z_]+_[0-9a-f]{8}>$/.test(p)){ html += chips(p); pi++; }
+      if (/^(?:<[A-Z_]+_[0-9a-f]{8}>|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?)$/.test(p)){ html += chips(p); pi++; }
       else if (ci < p.length){ html += esc(p[ci++]).replace("\n", "<br>"); }
       else { pi++; ci = 0; }
       speech.innerHTML = html + '<span class="caret"></span>';
@@ -270,14 +272,14 @@ function answerHtml(res){
   const docs = res.docs || [], qt = new Set(res.query_tokens || []);
   const list = docs.map((d, i) => {
     const hit = (d.tokens || []).some(t => qt.has(t));
-    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · 점수 " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">🔑 이름표 일치</span>' : ""}<pre>${chips(d.masked_text)}</pre></div>`;
+    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · 점수 " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">🔑 이름표 일치</span>' : ""}<pre>${chips(d.masked_text, !res.synthetic_preview)}</pre></div>`;
   }).join("");
   const tokens = [...qt].map(chips).join(" ") || "없음 (의미 검색만 했어요)";
   const body = res.answer ? br(chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")) : "LLM 키가 없어서 답변 대신 찾은 자료만 보여드려요.";
   return `<span class="who">🦁 어흥이</span>${body}
     <span class="tail">💡 주황색 이름표는 개인정보를 숨긴 표시예요.${Object.keys(shown).length ? " 초록색은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 거예요." : ""}</span>
     <details><summary>어흥이가 찾은 자료 보기 (${docs.length}건)</summary>
-      <div class="meta">가명처리된 질문: ${chips(res.masked_query)}</div>
+      <div class="meta">가명처리된 질문: ${chips(res.masked_query, !res.synthetic_preview)}</div>
       <div class="meta">질문 속 이름표: ${tokens}</div>${list}</details>`;
 }
 
