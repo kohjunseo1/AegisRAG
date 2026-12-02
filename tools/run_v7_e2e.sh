@@ -16,6 +16,7 @@ export AEGIS_V7_SYNTHETIC_RESTORE=1 AEGIS_V7_AUTO_REVIEW=1
 python -m compileall -q starter server.py
 python -m starter.v7_restore --prepare-audit
 python -m starter.v7_conversation
+python -m starter.v7_record_lookup
 python -m starter.v7_evidence_gate
 python -m starter.v7_acl_runtime --self-test
 python -m starter.v7_document_review --check-storage
