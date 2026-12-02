@@ -692,7 +692,26 @@ def document_request(payload,*,compact=False,direct=False):
     req["response_format"]["json_schema"]["schema"]={"type":"object","properties":{"documents":{"type":"array","items":row}},"required":["documents"],"additionalProperties":False}
     return req
 
-def parse_compact_batch(raw,us,detector):
+def normalize_matched_references(answer, picked):
+    """Verbalize only locally verified, cited value references, never values."""
+    matches=set(picked[0].get("matched_value_aliases",[])) | set(picked[0].get("matched_region_aliases",[]))
+    tags={}
+    for u in picked:
+        for m in GENERATED_TAG.finditer(u["quote"]):
+            token=ALIAS.match(m.group()).group()
+            if token in matches and "_V" in token:
+                tags[token]=m.group()[len(token)+1:-1]
+    def replace(m):
+        token=ALIAS.match(m.group()).group()
+        label=tags.get(token)
+        if not label:return m.group()
+        if m.group() not in (token,token+"("+label+")"):return m.group()
+        if m.group()==token and answer[m.end():].startswith("("):return m.group()
+        return "검색 조건과 일치하는 "+label
+    return DISPLAY_ALIAS.sub(replace,answer)
+
+
+def parse_compact_batch(raw,us,detector,*,direct=False):
     """Isolate bad rows and bad claims; do not relax citation/privacy checks."""
     x=parse_object(raw,max_chars=40000);groups=defaultdict(list)
     for u in us:groups[u["doc_id"]].append(u)
@@ -722,8 +741,30 @@ def parse_compact_batch(raw,us,detector):
         for c in cs[:4]:
             diag={}
             try:
-                good,bad=synthesis_guard(json.dumps({"claims":[c]},ensure_ascii=False),
+                candidate=c
+                normalized=False
+                if direct and isinstance(c,dict) and set(c)=={"answer","evidence_ids"} and isinstance(c["answer"],str) and isinstance(c["evidence_ids"],list):
+                    idx={u["id"]:u for u in groups[d]}
+                    ids=c["evidence_ids"]
+                    if ids and all(isinstance(i,str) and i in idx for i in ids):
+                        text=normalize_matched_references(c["answer"],[idx[i] for i in ids])
+                        normalized=text!=c["answer"]
+                        candidate=dict(c,answer=text)
+                good,bad=synthesis_guard(json.dumps({"claims":[candidate]},ensure_ascii=False),
                     groups[d],detector,diag,contextual=True,document_wise=True,compact=True)
+                if normalized:
+                    for item in diag.get("items",[]):item["normalized_matched_reference"]=True
+                # Re-run every guard after strict redaction, then semantic review.
+                if direct and not good and bad.get("OUTPUT_RESCAN_ANSWER") and len(diag.get("items",[]))==1:
+                    preview=diag["items"][0].get("answer_preview")
+                    if isinstance(preview,str) and preview!=candidate["answer"]:
+                        repair_diag={}
+                        recovered,repair_bad=synthesis_guard(json.dumps({"claims":[dict(candidate,answer=preview)]},ensure_ascii=False),
+                            groups[d],detector,repair_diag,contextual=True,document_wise=True,compact=True)
+                        if recovered and not repair_bad:
+                            for item in repair_diag.get("items",[]):item["redaction_recovery"]=True
+                            items.extend(dict(item,doc_id=d) for item in diag["items"])
+                            good,bad,diag=recovered,repair_bad,repair_diag
             except RuntimeError as e:
                 code=str(e) if re.fullmatch("[A-Z0-9_]+",str(e)) else "DOCWISE_CLAIM_ERROR"
                 reject[code]+=1;continue
@@ -737,8 +778,8 @@ def parse_compact_batch(raw,us,detector):
     if len(claims)>40:reject["DOCWISE_REVIEW_CAP"]+=len(claims)-40
     return claims[:40],reject,dict(raw_claim_count=len(items),items=items,document_decisions=decisions)
 
-def parse_document_batch(raw,us,detector,*,compact=False):
-    if compact:return parse_compact_batch(raw,us,detector)
+def parse_document_batch(raw,us,detector,*,compact=False,direct=False):
+    if compact:return parse_compact_batch(raw,us,detector,direct=direct)
     x=parse_object(raw);groups=defaultdict(list)
     for u in us:groups[u["doc_id"]].append(u)
     need(set(x)=={"documents"} and isinstance(x["documents"],list) and len(x["documents"])==len(groups),"DOCWISE_OUTPUT_SCHEMA")
@@ -771,7 +812,7 @@ def document_answer(question,us,detector,on_attempt,trace,*,compact=False,intera
             log["attempted"]=True;on_attempt()
         try:
             raw=call_hcx(question,batch,attempted,document_wise=True,compact=compact,interactive=interactive,direct=direct)
-            candidates,r,diag=parse_document_batch(raw,batch,detector,compact=compact)
+            candidates,r,diag=parse_document_batch(raw,batch,detector,compact=compact,direct=direct)
             reject.update(r);items.extend(diag["items"]);decisions.update(diag["document_decisions"])
             log["document_decisions"]=diag["document_decisions"]
             if candidates:
@@ -1101,6 +1142,18 @@ def self_test():
         {"doc_id":"B","decision":"RELEVANT","claims":[]}]}
     cc,rr,dd=parse_document_batch(json.dumps(mixed),docs2,Fake(),compact=True)
     assert len(cc)==2 and rr["OUTPUT_EVIDENCE_ID"]==1 and rr["DOCWISE_EMPTY_RELEVANT"]==1
+    region=[dict(id="S1",doc_id="A",quote="배송지: [D1_V1](주소)",target_aliases=[],matched_region_aliases=["[D1_V1]"])]
+    assert normalize_matched_references("[D1_V1](주소)가 기재되어 있습니다.",region)=="검색 조건과 일치하는 주소가 기재되어 있습니다."
+    assert normalize_matched_references("[D2_V1](주소)",region)=="[D2_V1](주소)"
+    assert normalize_matched_references("[D1_V1](전화번호)",region)=="[D1_V1](전화번호)"
+    raw=json.dumps({"documents":[{"doc_id":"A","decision":"RELEVANT","claims":[{"answer":"[D1_V1](주소)가 기재되어 있습니다.","evidence_ids":["S1"]}]}]})
+    cc,rr,dd=parse_document_batch(raw,region,Fake(),compact=True,direct=True)
+    assert len(cc)==1 and not rr and dd["items"][0]["normalized_matched_reference"]
+    assert "[D1_V1]" not in cc[0]["answer"]
+    raw=json.dumps({"documents":[{"doc_id":"A","decision":"RELEVANT","claims":[{"answer":"가상값 상담 접수","evidence_ids":["S1"]}]}]})
+    cc,rr,dd=parse_document_batch(raw,u,Fake(),compact=True,direct=True)
+    assert len(cc)==1 and not rr and dd["items"][-1]["redaction_recovery"]
+    assert "가상값" not in cc[0]["answer"] and scan(cc[0]["answer"],Fake())
     print("V7_COMPACT_ANSWER_SELF_TEST_PASS",flush=True)
     # Demonstrate the known semantic gap: an existing citation can still
     # be attached to a false claim. A structural pass is not semantic approval.
