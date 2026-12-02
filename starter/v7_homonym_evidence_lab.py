@@ -6,6 +6,8 @@ import argparse
 from collections import Counter, defaultdict
 from itertools import combinations, zip_longest
 import json
+import os
+import tempfile
 from pathlib import Path
 import re
 
@@ -68,18 +70,70 @@ def candidates(groups, anchors, links, names, profiles, mode):
         for m in sorted(rest):
             hits=[i for i,p in enumerate(seeds)
                   if any(x[0]==m[0] and names[x]==names[m] for x in p)]
-            if mode=="local_unique" and len(hits)==1:
+            if mode.startswith("local_unique") and len(hits)==1:
                 parts[hits[0]].add(m)
             else:
                 parts.append({m})
         loc={m:i for i,p in enumerate(parts) for m in p}
-        if any(len({loc[m] for m in ms if m in loc})>1 for ms in links.values()):
-            diag["reverted_multi_owner_groups"]+=1
-            out.append(set(group));continue
+        crossing=sum(len({loc[m] for m in ms if m in loc})>1 for ms in links.values())
+        if crossing:
+            diag["multi_owner_crossings"]+=crossing
+            if not mode.endswith("_hold"):
+                diag["reverted_multi_owner_groups"]+=1
+                out.append(set(group));continue
         diag["split_groups"]+=1;out.extend(parts)
     need(sum(map(len,out))==sum(map(len,groups)) and
          {m for g in out for m in g}=={m for g in groups for m in g},"PARTITION")
     return out,dict(diag)
+
+def partition_links(groups, links):
+    loc={m:i for i,g in enumerate(groups) for m in g}
+    held={v:ms for v,ms in links.items() if len({loc[m] for m in ms})>1}
+    kept={v:ms for v,ms in links.items() if v not in held}
+    need(len(kept)+len(held)==len(links),"LINK_PARTITION")
+    return kept,held
+
+def local_case_report(path, groups, names, anchors, profiles, attrs, links, truth, variants):
+    # Local audit locator only: no raw text, normalized name, token, or actual Gold PID.
+    root=(Path.home()/"aegis_private_audit").resolve()
+    need(path.resolve().is_relative_to(root),"CASE_REPORT_PATH")
+    cases=[]
+    for i,g in enumerate(groups):
+        if len({truth[m] for m in g})<2:continue
+        ms=sorted(g)
+        person_ids={p:j+1 for j,p in enumerate(dict.fromkeys(truth[m] for m in ms))}
+        name_ids={p:j+1 for j,p in enumerate(dict.fromkeys(names[m] for m in ms))}
+        member_ids={m:j+1 for j,m in enumerate(ms)}
+        values=sorted({v for m in ms for v in anchors[m]})
+        anchor_ids={v:j+1 for j,v in enumerate(values)}
+        records=[]
+        for m in ms:
+            records.append(dict(member=member_ids[m],doc_id=m[0],start=m[1],end=m[2],
+                gold_partition=person_ids[truth[m]],name_class=name_ids[names[m]],
+                anchors=[dict(label=v[0],anchor_class=anchor_ids[v]) for v in sorted(anchors[m])],
+                profile_present={k:bool(v) for k,v in profiles[m].items()}))
+        refs=[]
+        for v,owners in sorted(links.items()):
+            if not set(owners)&g:continue
+            refs.append(dict(doc_id=v[0],label=v[1],start=v[2],end=v[3],
+                members=[member_ids[m] for m in owners if m in g],
+                outside_members=sum(m not in g for m in owners)))
+        splits={}
+        for mode,(gs,diag) in variants.items():
+            splits[mode]=[sorted(member_ids[m] for m in p&g) for p in gs if p&g]
+        cases.append(dict(group_index=i,mentions=records,attribute_links=refs,
+                          candidate_partitions=splits))
+    path=path.resolve()
+    path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".homonym-cases-")
+    try:
+        with os.fdopen(fd,"w") as f:
+            json.dump(dict(scope="LOCAL_EVALUATION_ONLY",contains_raw_text=False,
+                           gold_used_only_after_prediction=True,cases=cases),f,ensure_ascii=False,indent=2)
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+    return len(cases)
 
 def units(text):
     pos=0
@@ -128,6 +182,17 @@ def self_test():
     gs,diag=candidates([{a,b,c,d}],anchors,{},names,profiles,"strict")
     need({frozenset(g) for g in gs}=={frozenset((a,b)),frozenset((c,)),frozenset((d,))},"SPLIT_TEST")
     need(len(candidates([{a,b}],anchors,{},names,profiles,"strict")[0])==1,"PRESERVE_TEST")
+    # Multi-owner evidence must not force candidate groups to stay merged.
+    aa,bb=("X",0,3),("X",4,7)
+    nn={aa:"mock",bb:"mock"}
+    an={aa:{("email","A")},bb:{("email","B")}}
+    pp={m:dict(role=[],rank=[],org=[]) for m in nn}
+    ll={("X","phone_number",8,21):(aa,bb)}
+    old,od=candidates([{aa,bb}],an,ll,nn,pp,"strict")
+    new,nd=candidates([{aa,bb}],an,ll,nn,pp,"strict_hold")
+    need(len(old)==1 and od["reverted_multi_owner_groups"]==1,"REVERT_TEST")
+    kept,held=partition_links(new,ll)
+    need(len(new)==2 and not kept and held==ll and nd["multi_owner_crossings"]==1,"HOLD_TEST")
     p="<PERSON_"+"a"*24+">";m="<PERSON_"+"b"*32+">";e="<EMAIL_"+"c"*24+">"
     cases=[]
     for n in (1001,5000,10000):
@@ -170,9 +235,11 @@ def run(a):
     V.validate(groups,links,set(names),attrs)
     anchors=anchors_for(names,attrs,links)
     variants={"baseline":(groups,{})}
-    for mode in ("strict","local_unique"):
+    variant_links={"baseline":(links,{})}
+    for mode in ("strict","local_unique","strict_hold","local_unique_hold"):
         variants[mode]=candidates(groups,anchors,links,names,profiles,mode)
-        V.validate(variants[mode][0],links,set(names),attrs)
+        variant_links[mode]=partition_links(variants[mode][0],links) if mode.endswith("_hold") else (links,{})
+        V.validate(variants[mode][0],variant_links[mode][0],set(names),attrs)
     # Freeze all candidate predictions before reading evaluation labels.
     pgp=V.EVAL/"holdout_persons_gold.jsonl"
     need(V.sha(pgp)==V.PERSON_SHA,"PERSON_HASH")
@@ -219,11 +286,19 @@ def run(a):
         mixed.append(dict(mentions=len(g),gold_people=len({truth[m] for m in g}),**dict(c)))
     results={}
     for name,(gs,diag) in variants.items():
-        z=V.score(gs,links,truth,owner,attrs,gold_attrs)
+        kept,held=variant_links[name]
+        z=V.score(gs,kept,truth,owner,attrs,gold_attrs)
         z["homonym"]=audit(names,gs,truth,profiles)["same_name_cross_doc_pairs"]
-        z["diagnostics"]=diag;results[name]=z
+        z["diagnostics"]=dict(diag,held_attributes=len(held),
+            held_previously_correct=sum(v in owner and owner[v] is not None and
+                                        all(truth.get(m)==owner[v] for m in ms)
+                                        for v,ms in held.items()))
+        results[name]=z
     need(results["baseline"]["homonym"]["fp"]==38 and
          results["baseline"]["identity_cross_doc"]["fp"]==46,"BASELINE_DRIFT")
+    if a.case_report is not None:
+        count=local_case_report(a.case_report,groups,names,anchors,profiles,attrs,links,truth,variants)
+        emit("V7_HOMONYM_CASE_REPORT",cases=count,local_only=True,contains_raw_text=False)
     emit("V7_HOMONYM_EVIDENCE_RESULT",evidence={k:dict(v) for k,v in evidence.items()},
          mixed_group_details=mixed,anchored_mentions=sum(bool(x) for x in anchors.values()),
          results=results,scope="A187_full_development_only",prefix_tested=False,
@@ -235,6 +310,7 @@ def main():
     p.add_argument("--bundle",type=Path)
     p.add_argument("--documents",type=Path,default=Path.home()/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
     p.add_argument("--reference",type=Path)
+    p.add_argument("--case-report",type=Path,default=Path.home()/"aegis_private_audit/e2e_runtime/homonym_case_locators_v2.json")
     a=p.parse_args()
     self_test()
     if not a.self_test:
