@@ -229,6 +229,9 @@ def run(a):
             gold_attrs[v]=(v[1],token(None,v[1],text[v[2]:v[3]])[0])
     need(truth[expected["H9001"]["mention"]]!=truth[expected["H9002"]["mention"]],"TEST_EXISTING_IDENTITIES")
     base=predictions["baseline"];base_pairs=V.pairs(base[0],True)
+    base_pending_refs={p["mention_ref"] for p in base[-1]["pending"]}
+    base_pending_mentions={(m["document_id"],m["start"],m["end"]) for m in base[-1]["mentions"]
+                           if m["mention_ref"] in base_pending_refs}
     results={}
     for label,(gg,ll,attrs,names,profiles,snap) in predictions.items():
         t={m:truth[m] for m in names};ds={d for d,_,_ in scopes[label]}
@@ -248,8 +251,12 @@ def run(a):
             if m not in t:continue
             g=loc[m];matches={x for x in t if x!=m and t[x]==t[m]}
             wrong={x for x in g if t[x]!=t[m]}
+            # No new fixture contains a unique reference to the old ambiguous
+            # VOC occurrences. Do not require those mentions to be linked.
+            required=matches-base_pending_mentions
             cases.append(dict(doc_id=did,scenario=ex["kind"],correct_links=len((g-{m})&matches),
                               expected_links=len(matches),false_links=len(wrong),
+                              required_links=len(required),correct_required_links=len((g-{m})&required),
                               exact_group=not wrong and (g-{m})==matches,
                               attribute_occurrences=sum(v[0]==did for v in attrs),
                               correct_owner_links=sum(v[0]==did and o.get(v)==t[m] and set(ms)=={m} for v,ms in ll.items())))
@@ -259,16 +266,18 @@ def run(a):
         delta=transition(base[-1],snap)
         lineage={k:len(v) if isinstance(v,list) else v for k,v in delta.items() if k not in ("from_revision","to_revision")}
         z.update(old_pair_delta=old_delta,new_cases=cases,pending=len(pend),pending_old=pending_old,
-                 lineage=lineage)
+                 previously_pending_reclassified=len(base_pending_refs-pend),lineage=lineage)
         results[label]=z
         emit("V7_APPEND_SUMMARY",scope=label,er=z["identity_cross_doc"],homonym=z["homonym"],
              dictionary=z["dictionary_hypothesis_only"],ownership=z["ownership"],mixed_groups=z["mixed_groups"],
-             old_pair_delta=old_delta,new_cases=cases,pending=len(pend),pending_old=pending_old)
-    allr=results["all_append"]
-    strict_pass=(allr["mixed_groups"]==0 and allr["old_pair_delta"]["added_false"]==0
-                 and allr["old_pair_delta"]["removed_true"]==0 and
-                 all(x["false_links"]==0 and x["correct_links"]==x["expected_links"] and
-                     x["correct_owner_links"]==x["attribute_occurrences"] for x in allr["new_cases"]))
+             old_pair_delta=old_delta,new_cases=cases,pending=len(pend),pending_old=pending_old,
+             previously_pending_reclassified=z["previously_pending_reclassified"])
+    strict_pass=all(z["mixed_groups"]==0 and z["old_pair_delta"]["added_false"]==0
+                 and z["old_pair_delta"]["removed_true"]==0 and
+                 z["previously_pending_reclassified"]==0 and
+                 all(x["false_links"]==0 and x["correct_required_links"]==x["required_links"] and
+                     x["correct_owner_links"]==x["attribute_occurrences"] for x in z["new_cases"])
+                 for label,z in results.items() if label!="baseline")
     # Full recomputations from different prefixes are a replay, not a DB delta writer.
     atomic_json(a.out,dict(scope="A187_PLUS_SYNTHETIC_APPEND",results=results,strict_pass=strict_pass,
              synthetic_spans=True,ner_inference_tested=False,new_f2_inference_tested=True,
