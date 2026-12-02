@@ -3,8 +3,8 @@
 <title>V7 문서 리뷰</title><style>
 *{box-sizing:border-box}body{margin:0;background:#f7f8fa;color:#202634;font:15px/1.6 system-ui,sans-serif}main{max-width:1000px;margin:28px auto;padding:0 20px}section{background:white;border:1px solid #dce1e7;border-radius:12px;padding:20px;margin:16px 0}h1,h2{margin:0 0 12px}h2{font-size:18px}button{font:inherit;padding:8px 14px;border:1px solid #adb7c4;border-radius:7px;background:white;cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}.primary{background:#234b74;color:white;border-color:#234b74}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5f7;padding:12px;border-radius:6px}textarea{width:100%;min-height:130px;padding:10px;font:13px/1.5 monospace;border:1px solid #adb7c4;border-radius:6px}label{display:block;margin:12px 0 6px;font-weight:600}.item{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #edf0f3;gap:10px}.hint{color:#566374;font-size:14px}#message{white-space:pre-wrap;color:#234b74}#confirm{margin-right:7px}a{color:#234b74}mark{background:#ffebae;color:inherit} .review{background:#ffd9d9}
 </style></head><body><main>
-<a href="/admin">업무 관리자 돌아가기</a>
-<h1>V7 문서 리뷰</h1><p class="hint">격리 합성 DB 전용. 원문 전체와 보호 범위를 직접 확인한 뒤 승인하세요. 승인만으로 검색 가능 상태가 되지 않습니다.</p>
+<a href="/admin">업무 관리자 돌아가기</a> · <a href="/chat">챗봇으로 이동</a>
+<h1>V7 문서 리뷰</h1><p class="hint">격리 합성 DB 전용. 원문 전체와 보호 범위를 직접 확인한 뒤 승인하세요. 승인하면 재검증과 임베딩, 최종 DB 적재를 자동으로 실행합니다. 실패하면 검토 대기 상태를 유지합니다.</p>
 <section><h2>검토 대기 및 처리 문서</h2><div id="list">불러오는 중</div><button id="refresh">새로고침</button></section>
 <section id="detail" hidden><h2 id="title"></h2>
 <p class="hint">노란색은 탐지 보호 범위, 붉은색은 리뷰 이벤트입니다. 위치는 Python 유니코드 문자 인덱스(0부터 시작, end 미포함)입니다.</p>
@@ -14,9 +14,9 @@
 <textarea id="typed" spellcheck="false"></textarea>
 <label for="extra">추가 마스킹 범위 (JSON)</label><textarea id="extra" spellcheck="false">[]</textarea>
 <label><input id="confirm" type="checkbox">원문 전체를 직접 검토했으며 보호가 필요한 범위가 반영되었음을 확인합니다.</label>
-<button id="approve" class="primary">검토 승인 기록</button>
+<button id="approve" class="primary">승인 및 자동 적재</button>
 </section>
-<section><h2>처리 상태</h2><p id="message" role="status"></p><p class="hint">승인 후 서버를 종료하고 로컬에서 python -m starter.v7_document_review --apply --threads 2 를 실행하세요. 재적재 및 서버 재실행 뒤 READY 상태를 확인할 수 있습니다.</p></section>
+<section><h2>처리 상태</h2><p id="message" role="status"></p><p class="hint">READY는 승인 및 DB 트랜잭션이 완료된 상태입니다. 별도 명령이나 서버 재실행 없이 챗봇에서 조회할 수 있습니다.</p></section>
 </main><script>
 const $=id=>document.getElementById(id);
 let csrf="",active=null;
@@ -32,7 +32,7 @@ async function refresh(){
  const d=await api("/api/v7-review");$("list").replaceChildren();
  for(const x of d.items){
   const row=document.createElement("div");row.className="item";
-  const label=document.createElement("span");label.textContent=x.document_id+" · "+(x.privacy_status==="READY"?"READY / 적재 완료":x.approval_recorded?"승인 기록 있음 / 적재 대기":"REVIEW_REQUIRED");
+  const label=document.createElement("span");label.textContent=x.document_id+" · "+(x.privacy_status==="READY"?"READY / 적재 완료":x.approval_recorded?"이전 승인 기록 있음 / 재검토 필요":"REVIEW_REQUIRED");
   row.append(label);if(x.privacy_status==="REVIEW_REQUIRED"){
    const b=document.createElement("button");b.textContent="검토";b.onclick=()=>openDoc(x.document_id);row.append(b)}
   $("list").append(row);
@@ -55,9 +55,9 @@ async function openDoc(id){
 }
 $("approve").onclick=async()=>{
  if(!active||!$("confirm").checked){message("원문 전체 검토 확인이 필요합니다.");return}
- $("approve").disabled=true;try{
+ $("approve").disabled=true;message("승인 내용 재검증 및 로컬 임베딩·DB 적재 진행 중…");try{
   const r=await api("/api/v7-review/approve",{method:"POST",body:JSON.stringify({doc_id:active.doc_id,source_hash:active.source_hash,typed:JSON.parse($("typed").value),extra_masks:JSON.parse($("extra").value),confirmed:true})});
-  if(r.approved){message(active.doc_id+" 승인 기록 완료. 아직 적재되지 않았습니다.");$("detail").hidden=true;active=null;await refresh()}
+  if(r.approved&&r.indexed&&r.privacy_status==="READY"){message(r.doc_id+" READY — 승인 및 적재 완료. 챗봇에서 조회할 수 있습니다.");$("detail").hidden=true;active=null;$("source").replaceChildren();$("events").textContent="";$("typed").value="";$("extra").value="[]";await refresh()}else{throw Error("적재 완료를 확인하지 못했습니다. 목록을 새로고침하세요.")}
  }catch(e){message(e.message)}finally{$("approve").disabled=false}
 };
 $("refresh").onclick=refresh;refresh();
