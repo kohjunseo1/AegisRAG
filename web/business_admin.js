@@ -419,7 +419,7 @@ linkEmployee=async function(e){
 unlinkEmployee=function(e){const m=e&&linkedMember(e);if(!m)return toast('연결된 계정이 없어요.');act('retire',m.id)};
 saveFix=dSuggest=dKeep=dEdit=dBulk=function(){unlinked('탐지 수정 결과를 저장·재가명처리하는 기준이 없어 연결을 보류했습니다.')};
 const originalBindDetect=bindDetect;
-bindDetect=function(){originalBindDetect();if($('dSource'))$('dSource').textContent='실제 탐지 검토 데이터 연결 보류 · 예시 후보를 불러오지 않습니다.';if($('dList')&&!DETECTION_REVIEW.length)$('dList').textContent='검토 데이터와 수정 반영 기준을 맞춘 뒤 연결할 예정입니다.';for(const b of $('dStats').querySelectorAll('b'))b.textContent='미연결';$('dNote').textContent='검토 데이터와 수정 결과 저장·재가명처리·재색인 기준은 연결 보류입니다.';const note=$('view').querySelector('.readonly');if(note)note.textContent='원문 보기와 탐지 수정 기능은 연결하지 않았습니다. 예시 문서나 원문은 불러오지 않습니다.'};
+bindDetect=function(){if(LIVE_ME?.synthetic_admin_preview){location.replace("/v7-review");return}originalBindDetect();if($('dSource'))$('dSource').textContent='실제 탐지 검토 데이터 연결 보류 · 예시 후보를 불러오지 않습니다.';if($('dList')&&!DETECTION_REVIEW.length)$('dList').textContent='검토 데이터와 수정 반영 기준을 맞춘 뒤 연결할 예정입니다.';for(const b of $('dStats').querySelectorAll('b'))b.textContent='미연결';$('dNote').textContent='검토 데이터와 수정 결과 저장·재가명처리·재색인 기준은 연결 보류입니다.';const note=$('view').querySelector('.readonly');if(note)note.textContent='원문 보기와 탐지 수정 기능은 연결하지 않았습니다. 예시 문서나 원문은 불러오지 않습니다.'};
 exportFixes=function(){unlinked('탐지 수정 저장 기능을 연결한 뒤 내보내기를 제공합니다.')};
 // ── 문서 담당자·팀 확정 (관리자 연결 4단계) ─────────────────────────────────
 // 기존 저장 API(/api/admin/save, kind=documents)를 그대로 씁니다. 서버가 '확정 = 확정된 담당 직원 + 그 직원의 사용 중인 팀' 조건,
@@ -965,7 +965,8 @@ async function bootLiveAdmin(){
     const me=$('meBtn');if(me){me.title=LIVE_ME.login_id;const labels=me.querySelectorAll('b,strong,.name');for(const label of labels)label.textContent=LIVE_ME.login_id}
     const meLabel=$('meBtn')?.querySelector('span:nth-of-type(2)');if(meLabel)meLabel.textContent=LIVE_ME.login_id;
     const chatLink=$('drop')?.querySelector('a');if(chatLink)chatLink.href='/chat';
-    const reviewLink=$('v7ReviewLink');if(reviewLink){const visible=!!(LIVE_ME.synthetic_admin_preview&&LIVE_ME.can_review_persons);reviewLink.hidden=!visible;reviewLink.style.display=visible?'':'none';}
+    const reviewLink=$('v7ReviewLink');if(reviewLink){const visible=!!LIVE_ME.synthetic_admin_preview;reviewLink.hidden=!visible;reviewLink.style.display=visible?'':'none';}
+    if(LIVE_ME.synthetic_admin_preview){const detectLink=document.querySelector('a[href="#detect"]');if(detectLink)detectLink.href='/v7-review';if(location.hash==='#detect'){location.replace('/v7-review');return}}
     document.querySelectorAll('[data-logout]').forEach(b=>b.onclick=async()=>{try{await liveApi('/api/logout',{});location.replace('/login')}catch(e){toast(e.message)}});
   }catch(e){$('view').textContent='DB 연결을 확인하지 못했습니다: '+e.message}
 }
