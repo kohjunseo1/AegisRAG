@@ -233,7 +233,7 @@ def response_for(packet,us,claims,status,decisions,timing,*,local=None):
         message+="\n\n검색 후보 "+str(len(candidates))+"건 중 답변 근거로 사용한 문서는 "+str(len({c["doc_id"] for c in claims}))+"건입니다."
         if len(candidates)>len({c["doc_id"] for c in claims}):
             message+=" 나머지 검색 후보는 답변 근거와 구분하여 표시합니다."
-        message+=" 확인하고 싶은 업무나 날짜를 더 구체적으로 말씀해 주세요."
+        if not claims:message+=" 아래 검색 후보를 확인해 주세요. 답변 검증 실패를 질의 모호성으로 간주하지 않습니다."
     return dict(answer=message,recheck={"action":"none"},masked_query=packet["question"],
         query_tokens=[],docs=docs,restored={},v7_status=status,synthetic_preview=True,
         search_candidates=candidates,answer_citations=preview["sources"],timing=timing,
@@ -396,6 +396,8 @@ def chat(request,text,conversation_id=None):
                     "input_docs":list(dict.fromkeys(u["doc_id"] for u in focused_units)),
                     "claim_diagnostics":[dict(doc_id=x["doc_id"],status=x["status"],
                         reasons=x.get("details",{}).get("reasons",[]),
+                        normalized_matched_reference=bool(x.get("normalized_matched_reference")),
+                        redaction_recovery=bool(x.get("redaction_recovery")),
                         answer_scan=x.get("details",{}).get("answer_scan",{}),
                         evidence_scans=x.get("details",{}).get("evidence_scans",{}))
                         for x in diag.get("items",[])],
