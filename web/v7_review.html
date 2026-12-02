@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>V7 문서 리뷰</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f7f8fa;color:#202634;font:15px/1.6 system-ui,sans-serif}main{max-width:1000px;margin:28px auto;padding:0 20px}section{background:white;border:1px solid #dce1e7;border-radius:12px;padding:20px;margin:16px 0}h1,h2{margin:0 0 12px}h2{font-size:18px}button{font:inherit;padding:8px 14px;border:1px solid #adb7c4;border-radius:7px;background:white;cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}.primary{background:#234b74;color:white;border-color:#234b74}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f5f7;padding:12px;border-radius:6px}textarea{width:100%;min-height:130px;padding:10px;font:13px/1.5 monospace;border:1px solid #adb7c4;border-radius:6px}label{display:block;margin:12px 0 6px;font-weight:600}.item{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #edf0f3;gap:10px}.hint{color:#566374;font-size:14px}#message{white-space:pre-wrap;color:#234b74}#confirm{margin-right:7px}a{color:#234b74}mark{background:#ffebae;color:inherit} .review{background:#ffd9d9}
+</style></head><body><main>
+<a href="/admin">업무 관리자 돌아가기</a>
+<h1>V7 문서 리뷰</h1><p class="hint">격리 합성 DB 전용. 원문 전체와 보호 범위를 직접 확인한 뒤 승인하세요. 승인만으로 검색 가능 상태가 되지 않습니다.</p>
+<section><h2>검토 대기 및 처리 문서</h2><div id="list">불러오는 중</div><button id="refresh">새로고침</button></section>
+<section id="detail" hidden><h2 id="title"></h2>
+<p class="hint">노란색은 탐지 보호 범위, 붉은색은 리뷰 이벤트입니다. 위치는 Python 유니코드 문자 인덱스(0부터 시작, end 미포함)입니다.</p>
+<pre id="source"></pre><h2>검토 이벤트</h2><pre id="events"></pre>
+<label for="typed">유형별 가명처리 범위 (JSON)</label>
+<p class="hint">start, end, label을 검토하여 수정하거나 추가할 수 있습니다. 동일인임을 직접 확인한 문서 내 인물 범위에만 동일한 group 문자열을 지정할 수 있습니다. 기존 탐지 보호 범위를 삭제해도 해당 부분은 추가로 가려집니다.</p>
+<textarea id="typed" spellcheck="false"></textarea>
+<label for="extra">추가 마스킹 범위 (JSON)</label><textarea id="extra" spellcheck="false">[]</textarea>
+<label><input id="confirm" type="checkbox">원문 전체를 직접 검토했으며 보호가 필요한 범위가 반영되었음을 확인합니다.</label>
+<button id="approve" class="primary">검토 승인 기록</button>
+</section>
+<section><h2>처리 상태</h2><p id="message" role="status"></p><p class="hint">승인 후 서버를 종료하고 로컬에서 python -m starter.v7_document_review --apply --threads 2 를 실행하세요. 재적재 및 서버 재실행 뒤 READY 상태를 확인할 수 있습니다.</p></section>
+</main><script>
+const $=id=>document.getElementById(id);
+let csrf="",active=null;
+function message(s){$("message").textContent=s}
+async function api(path,options={}){
+ const r=await fetch(path,{cache:"no-store",...options,headers:{"Content-Type":"application/json","X-CSRF-Token":csrf,...options.headers}});
+ let d;try{d=await r.json()}catch(e){throw Error("HTTP "+r.status)}
+ if(!r.ok)throw Error(typeof d.detail==="string"?d.detail:"HTTP "+r.status);return d
+}
+async function refresh(){
+ try{
+ const me=await api("/api/me");csrf=me.csrf;
+ const d=await api("/api/v7-review");$("list").replaceChildren();
+ for(const x of d.items){
+  const row=document.createElement("div");row.className="item";
+  const label=document.createElement("span");label.textContent=x.document_id+" · "+(x.privacy_status==="READY"?"READY / 적재 완료":x.approval_recorded?"승인 기록 있음 / 적재 대기":"REVIEW_REQUIRED");
+  row.append(label);if(x.privacy_status==="REVIEW_REQUIRED"){
+   const b=document.createElement("button");b.textContent="검토";b.onclick=()=>openDoc(x.document_id);row.append(b)}
+  $("list").append(row);
+ }
+ if(!d.items.length)$("list").textContent="검토 문서 없음";
+ }catch(e){message(e.message)}
+}
+async function openDoc(id){
+ try{
+  active=await api("/api/v7-review/"+encodeURIComponent(id));$("detail").hidden=false;$("title").textContent=id+" 원문 검토";
+  $("source").replaceChildren();const chars=Array.from(active.text),protect=new Uint8Array(chars.length);
+  for(const s of active.masks)for(let i=s.start;i<s.end;i++)protect[i]=1;
+  for(const s of active.review_events)for(let i=s.start;i<s.end;i++)protect[i]=2;
+  let i=0;while(i<chars.length){let j=i+1;while(j<chars.length&&protect[i]===protect[j])j++;
+   const t=chars.slice(i,j).join("");if(protect[i]){const m=document.createElement("mark");if(protect[i]===2)m.className="review";m.textContent=t;m.title=i+"–"+j;$("source").append(m)}else $("source").append(document.createTextNode(t));i=j}
+  $("events").textContent=JSON.stringify(active.review_events,null,2);
+  $("typed").value=JSON.stringify(active.typed,null,2);$("extra").value="[]";$("confirm").checked=false;
+  message("원문 및 탐지 범위를 확인하세요.");
+ }catch(e){message(e.message)}
+}
+$("approve").onclick=async()=>{
+ if(!active||!$("confirm").checked){message("원문 전체 검토 확인이 필요합니다.");return}
+ $("approve").disabled=true;try{
+  const r=await api("/api/v7-review/approve",{method:"POST",body:JSON.stringify({doc_id:active.doc_id,source_hash:active.source_hash,typed:JSON.parse($("typed").value),extra_masks:JSON.parse($("extra").value),confirmed:true})});
+  if(r.approved){message(active.doc_id+" 승인 기록 완료. 아직 적재되지 않았습니다.");$("detail").hidden=true;active=null;await refresh()}
+ }catch(e){message(e.message)}finally{$("approve").disabled=false}
+};
+$("refresh").onclick=refresh;refresh();
+</script></body></html>
