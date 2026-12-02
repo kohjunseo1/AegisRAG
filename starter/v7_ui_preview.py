@@ -49,10 +49,18 @@ def source_hashes():
 
 
 def check_sources(cur,source):
-    cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
-    ready=dict(cur.fetchall())
-    need(len(ready)==184 and all(source.get(d)==h for d,h in ready.items())
+    cur.execute("SELECT document_id,source_hash,privacy_status,privacy_reason FROM rag.document_info")
+    rows=cur.fetchall()
+    ready={d:h for d,h,status,reason in rows if status=="READY"}
+    reviewed=[(d,reason) for d,h,status,reason in rows if status=="READY" and isinstance(reason,str) and reason.startswith("manual_review_validated:")]
+    pending={d for d,h,status,reason in rows if status=="REVIEW_REQUIRED"}
+    need(len(rows)==len(source)==187 and {d:h for d,h,_,_ in rows}==source
+         and len(ready)==184+len(reviewed) and len(reviewed)+len(pending)==3
          and FIXTURE_DOCS<=set(ready),"SYNTHETIC_DB_DRIFT")
+    for d,reason in reviewed:
+        need(reason.split(":")[-1].isdigit(),"REVIEW_PROVENANCE")
+    cur.execute("SELECT doc_id,count(*) FROM rag.chunks GROUP BY doc_id")
+    need(dict(cur.fetchall())=={d:1 for d in ready},"SYNTHETIC_CHUNK_SCOPE")
     return ready
 
 
@@ -69,8 +77,8 @@ def preflight():
         need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
         cur.execute("SELECT status,note,key_fingerprint FROM auth.data_version WHERE version='v1'")
         need(cur.fetchall()==[("BUILDING","V7 BGE-M3 indexed; runtime disabled pending integration",fingerprint(config.HMAC_KEY))],"VERSION_GUARD")
-        check_sources(cur,source)
-    emit("V7_UI_PREFLIGHT",synthetic_ready=184,fixture_docs=len(FIXTURE_DOCS),db_writes=False)
+        ready=check_sources(cur,source)
+    emit("V7_UI_PREFLIGHT",synthetic_ready=len(ready),fixture_docs=len(FIXTURE_DOCS),db_writes=False)
 
 
 def fixture(apply=False):
@@ -130,7 +138,7 @@ def preload():
         need(cur.fetchone()[0]=="repeatable read","UI_SNAPSHOT_ISOLATION")
         cur.execute("SHOW transaction_read_only")
         need(cur.fetchone()[0]=="on","UI_SNAPSHOT_READ_ONLY")
-        check_sources(cur,source)
+        ready=check_sources(cur,source)
     emit("V7_UI_SQL_PREFLIGHT_PASS",isolation="repeatable read",read_only=True)
     if os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1":
         from .business_admin import connection
@@ -140,7 +148,7 @@ def preload():
                 WHERE u.login_id=\'businessadmin\'""").fetchone()
         need(admin and synthetic_admin_enabled(admin),"ADMIN_PREVIEW_ACCOUNT_NOT_READY")
         scope=load_scope(admin,set(source),synthetic_admin=True)
-        need(scope is not None and len(scope.allowed)==184,"ADMIN_FULL_SCOPE_PREFLIGHT")
+        need(scope is not None and scope.allowed==set(ready),"ADMIN_FULL_SCOPE_PREFLIGHT")
         emit("V7_UI_ADMIN_SCOPE_READY",documents=len(scope.allowed),mentions=len(scope.evidence.mentions))
         del scope
     qset=set()
