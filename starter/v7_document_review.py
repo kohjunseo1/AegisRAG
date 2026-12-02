@@ -237,16 +237,21 @@ def review_page(request:Request):
     return RedirectResponse('/admin#detect',status_code=303,headers={'Cache-Control':'no-store'})
 
 
+def review_inventory(c):
+    rows=c.execute("""SELECT document_id,document_type AS doc_type,privacy_status,privacy_reason FROM rag.document_info
+        WHERE privacy_status='REVIEW_REQUIRED' OR privacy_reason LIKE 'manual_review_validated:%'
+        ORDER BY document_id""").fetchall()
+    approvals={r["after_value"]["doc_id"] for r in c.execute("SELECT after_value FROM auth.permission_change_log WHERE action=%s",(APPROVAL,)).fetchall()}
+    return [dict(r,approval_recorded=r["document_id"] in approvals) for r in rows]
+
+
 @router.get("/api/v7-review")
 def list_review(request:Request):
     from .business_admin import connection
     with connection() as c:
         authorize(request,c)
-        rows=c.execute("""SELECT document_id,document_type AS doc_type,privacy_status,privacy_reason FROM rag.document_info
-            WHERE privacy_status='REVIEW_REQUIRED' OR privacy_reason LIKE 'manual_review_validated:%'
-            ORDER BY document_id""").fetchall()
-        approvals={r["after_value"]["doc_id"] for r in c.execute("SELECT after_value FROM auth.permission_change_log WHERE action=%s",(APPROVAL,)).fetchall()}
-    return JSONResponse({"items":[dict(r,approval_recorded=r["document_id"] in approvals) for r in rows]},headers={"Cache-Control":"no-store"})
+        items=review_inventory(c)
+    return JSONResponse({"items":items},headers={"Cache-Control":"no-store"})
 
 
 @router.get("/api/v7-review/{doc}")
@@ -373,7 +378,14 @@ def check_storage():
     with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
         cur.execute(ui.READ_ONLY_SNAPSHOT)
         result=audit_storage(cur,raw,source)
+    # Execute the identical list query as the UI with the actual web DB role.
+    from .business_admin import connection
+    with connection() as conn:
+        items=review_inventory(conn)
+    pending=sum(x["privacy_status"]=="REVIEW_REQUIRED" for x in items)
+    need(pending==result["pending"] and len(items)==3,"REVIEW_UI_INVENTORY_MISMATCH")
     print("V7_REVIEW_STORAGE_OK",json.dumps(result,sort_keys=True),flush=True)
+    print("V7_REVIEW_UI_LIST_OK",json.dumps(dict(pending=pending,indexed=len(items)-pending)),flush=True)
     return result
 
 
