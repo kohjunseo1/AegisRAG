@@ -274,12 +274,31 @@ def verified_display_claims(claims,us,detector):
         else:reports.append(report)
     # Preserve a combined generated-text safety check as well, excluding
     # only deterministic server framing. Do not release split PII across claims.
-    if len(accepted)>1:
-        preview=chat_preview("GUARDED_SYNTHETIC_ANSWER",accepted,us,document_wise=True)
-        try:ok,_,report=inspect_scan("\n\n".join(preview["parts"]),detector)
-        except RuntimeError:ok=False;report=dict(reason="DISPLAY_COMBINED_VALIDATION_ERROR")
-        if not ok:
-            reports.append(dict(report,scope="combined_claims"));accepted=[]
+    # Keep the exact combined-text check. On failure, remove only implicated
+    # claims when valid offsets are available; otherwise reduce the set.
+    # Every returned subset must itself pass the combined scan.
+    while len(accepted)>1:
+        try:
+            preview=chat_preview("GUARDED_SYNTHETIC_ANSWER",accepted,us,document_wise=True)
+            parts=preview["parts"]
+            need(len(parts)==len(accepted),"DISPLAY_SCOPE")
+            ok,spans,report=inspect_scan("\n\n".join(parts),detector)
+        except RuntimeError:
+            ok=False;spans=[];parts=[];report=dict(reason="DISPLAY_COMBINED_VALIDATION_ERROR")
+        if ok:break
+        bad=set();pos=0
+        for i,part in enumerate(parts):
+            end=pos+len(part)
+            if any(a<end and pos<b for a,b in spans):bad.add(i)
+            pos=end+2
+        if bad:
+            retained=[c for i,c in enumerate(accepted) if i not in bad]
+        else:
+            # No reliable span attribution. Preserve a verified subset
+            # rather than bypassing the detector or releasing the full set.
+            retained=accepted[:max(1,len(accepted)//2)]
+        reports.append(dict(report,scope="combined_claims",discarded_claims=len(accepted)-len(retained)))
+        accepted=retained
     return accepted,reports
 
 
@@ -386,14 +405,30 @@ def chat(request,text,conversation_id=None):
             focused_units,omitted=project_rows(us)
             emit("V7_UI_EVIDENCE_PROJECTION",original_units=len(us),focused_units=len(focused_units),excluded_other_person_rows=omitted)
             if os.getenv("AEGIS_V7_DIRECT_ANSWER","0")=="1":
-                status,claims,reject,diag,reviews,limited=document_answer(
-                    packet["question"],focused_units,detector,attempt,trace,
-                    compact=True,interactive=True,direct=True)
+                from .v7_answer_replay import contextual_evidence_units
+                blocks=contextual_evidence_units(focused_units,detector)
+                if blocks is None:
+                    status="INPUT_RESCAN_REVIEW"
+                    reject={"CONTEXT_BLOCK_RESCAN":1}
+                    diag={}
+                else:
+                    # All subsequent citation and display resolution uses the
+                    # identical evidence objects that were sent to HCX.
+                    us=focused_units=blocks
+                    if contains_config_secret(packet["question"]+"\n"+"\n".join(u["quote"] for u in us)):
+                        status="INPUT_RESCAN_REVIEW"
+                        reject={"CONTEXT_BLOCK_SECRET":1}
+                        diag={}
+                    else:
+                        status,claims,reject,diag,reviews,limited=document_answer(
+                            packet["question"],focused_units,detector,attempt,trace,
+                            compact=True,interactive=True,direct=True)
                 decisions=diag.get("document_decisions",{})
                 # Keep only sanitized diagnostics and reason codes; raw model text
                 # must never be returned as an unverified answer.
                 selection_audit["direct_generation"]={
                     "input_docs":list(dict.fromkeys(u["doc_id"] for u in focused_units)),
+                    "context_blocks":[dict(doc_id=u["doc_id"],id=u["id"],source_unit_ids=u.get("source_unit_ids",[u["id"]])) for u in focused_units],
                     "claim_diagnostics":[dict(doc_id=x["doc_id"],status=x["status"],
                         reasons=x.get("details",{}).get("reasons",[]),
                         normalized_matched_reference=bool(x.get("normalized_matched_reference")),
@@ -662,6 +697,26 @@ def self_test():
         def detect(self,t):return [],{"x":[]}
     d=RequestDetector(Dummy());a=d.detect("same");a[1]["x"].append(1)
     assert d.detect("same")==([],{"x":[]}) and d.calls==1 and d.hits==1
+    # Both claims pass individually, but the combined text flags only the
+    # second. Never discard the first or skip the final safety check.
+    class CombinedDetector:
+        def detect(self,t):
+            es=[]
+            if "업무가 접수" in t and "업무 결과" in t:
+                i=t.index("업무 결과");es=[dict(start=i,end=i+5,label="person")]
+            return es,dict(mask_intervals=es,review_events=[],status="READY_FOR_LOCAL_PSEUDONYMIZATION",
+                           unmapped_non_o_uncovered_tokens=0)
+    c2=dict(doc_id="H2",answer="업무 결과 확인.",evidence_ids=["S2"],identity_context_ids=[])
+    kept,reports=verified_display_claims([c,c2],us,CombinedDetector())
+    assert kept==[c] and reports[-1]["discarded_claims"]==1
+    class UnmappedCombined(CombinedDetector):
+        def detect(self,t):
+            es,m=super().detect(t)
+            m["mask_intervals"]=[]
+            m["unmapped_non_o_uncovered_tokens"]=int(bool(es))
+            return [],m
+    kept,reports=verified_display_claims([c,c2],us,UnmappedCombined())
+    assert kept==[c] and reports[-1]["reason"]=="UNMAPPED"
     from .v7_record_lookup import self_test as record_test
     record_test()
     from .v7_exact_lookup import self_test as exact_lookup_test
