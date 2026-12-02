@@ -528,6 +528,20 @@ def chat(request,text,conversation_id=None):
                     detector_seconds=round(detector.seconds,3),detector_calls=detector.calls,detector_cache_hits=detector.hits,
                     total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts,peak_rss_mib=peak_rss_mib())
         response=response_for(packet,us,claims,status,decisions,timing,local=local)
+        # Synthetic admin-only diagnostic, not the chatbot response, never restored.
+        # Both arms use the same first generation, same ACL and final PII scan.
+        shadow=(diag.get("first_pass_shadow") if isinstance(diag,dict) else None) if admin and os.getenv("AEGIS_V7_ANSWER_SHADOW","0")=="1" and os.getenv("AEGIS_V7_ANSWER_AUDIT","0")!="1" else None
+        if shadow is not None:
+            try:
+                sc,sd=verified_display_claims(shadow["claims"],us,detector)
+                sp=chat_preview("GUARDED_SYNTHETIC_ANSWER",sc,us,document_wise=True) if sc else {"message":"","sources":[]}
+                if contains_config_secret(sp["message"]):
+                    sp={"message":"","sources":[]};sc=[];sd.append({"reason":"CONFIG_SECRET"})
+                response["first_pass_shadow"]=dict(answer=sp["message"],citation_ids=sorted({c["doc_id"] for c in sc}),
+                    local_rejections=shadow["rejections"],display_rejection_count=len(sd),document_decisions=shadow["decisions"],
+                    accepted_claims=len(sc),semantic_verified=False,answer_authorized=False,restore_authorized=False)
+            except Exception:
+                response["first_pass_shadow"]=dict(error="SHADOW_DISPLAY_FAILED",semantic_verified=False,answer_authorized=False,restore_authorized=False)
         response["conversation_mode"]=conversation_mode
         response["retrieval_diagnostics"]=packet.get("retrieval_diagnostics",{})
         response["natural_summary_text"]=local.get("summary_text","") if local is not None else (response["answer"] if claims else "")
