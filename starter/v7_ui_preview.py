@@ -551,8 +551,10 @@ def chat(request,text,conversation_id=None):
             exact_condition_documents=sum(bool(d.get("matched_value_aliases")) for d in packet["documents"]),
             selection_audit=selection_audit,
             document_targets={d["doc_id"]:dict(target_aliases=d["target_aliases"],matched_value_aliases=d.get("matched_value_aliases",[]),matched_region_aliases=d.get("matched_region_aliases",[])) for d in packet["documents"]})
+        from .v7_restore import restore_response
+        restore_response(request,user,scope,packet,claims,us,response,admin=admin,source=m["source"],fresh_scope=fresh_scope)
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
-             citations=len(response["answer_citations"]),**timing,restore_authorized=False)
+             citations=len(response["answer_citations"]),**timing,restore_authorized=response["restore_authorized"])
         return response
 
 
