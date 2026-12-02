@@ -422,11 +422,13 @@ def chat(request,text,conversation_id=None):
                     else:
                         status,claims,reject,diag,reviews,limited=document_answer(
                             packet["question"],focused_units,detector,attempt,trace,
-                            compact=True,interactive=True,direct=True)
+                            compact=True,interactive=True,direct=True,
+                            plain=os.getenv("AEGIS_V7_PLAIN_ANSWER","0")=="1")
                 decisions=diag.get("document_decisions",{})
                 # Keep only sanitized diagnostics and reason codes; raw model text
                 # must never be returned as an unverified answer.
                 selection_audit["direct_generation"]={
+                    "generation_mode":"plain_grounded" if os.getenv("AEGIS_V7_PLAIN_ANSWER","0")=="1" else "structured_direct",
                     "input_docs":list(dict.fromkeys(u["doc_id"] for u in focused_units)),
                     "context_blocks":[dict(doc_id=u["doc_id"],id=u["id"],source_unit_ids=u.get("source_unit_ids",[u["id"]])) for u in focused_units],
                     "claim_diagnostics":[dict(doc_id=x["doc_id"],status=x["status"],
