@@ -197,6 +197,13 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False):
             return status,traced(early,gate_status=early['status'],eligible_ids=[])
         eligible={d["doc_id"] for d in early["documents"]}
         audit.update(gate_status=early['status'],eligible_ids=sorted(eligible))
+        from .v7_region_lookup import inventory_intent
+        from .s2_query_controller import region_paths,_key
+        paths=region_paths(text) if prepared[4] and not prepared[2] and not prepared[3] else []
+        if len(paths)==1 and len(eligible)<=20 and set(prepared[4])=={_key(bytes.fromhex(config.HMAC_KEY),paths[0][2])} and inventory_intent(text,paths[0][:2]) and all(d.get("matched_region_aliases") for d in early["documents"]):
+            early["region_inventory"]=True
+            emit("V7_FAST_REGION_INVENTORY",documents=len(eligible),ce_pairs=0)
+            return status,traced(early,route="region_inventory",selected_ids=sorted(eligible))
         from .v7_exact_lookup import exact_value_intent
         if (not prepared[3] and not prepared[4] and len(prepared[2])==1
                 and prepared[2][0]["label"]!="person" and exact_value_intent(early["question"])
