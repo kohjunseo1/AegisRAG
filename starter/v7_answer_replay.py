@@ -721,14 +721,17 @@ def document_request(payload,*,compact=False,direct=False):
     req["response_format"]["json_schema"]["schema"]={"type":"object","properties":{"documents":{"type":"array","items":row}},"required":["documents"],"additionalProperties":False}
     return req
 
-def normalize_matched_references(answer, picked):
-    """Verbalize only locally verified, cited value references, never values."""
+def normalize_matched_references(answer, picked, *, cited_values=False):
+    """Verbalize exact cited, typed aliases; never reveal or infer raw values.
+    Only local matches may be described as matching the search condition.
+    Other cited values can be described as withheld, not as matches.
+    """
     matches=set(picked[0].get("matched_value_aliases",[])) | set(picked[0].get("matched_region_aliases",[]))
     tags={}
     for u in picked:
         for m in GENERATED_TAG.finditer(u["quote"]):
             token=ALIAS.match(m.group()).group()
-            if token in matches and "_V" in token:
+            if "_V" in token and (token in matches or cited_values):
                 tags[token]=m.group()[len(token)+1:-1]
     def replace(m):
         token=ALIAS.match(m.group()).group()
@@ -736,7 +739,12 @@ def normalize_matched_references(answer, picked):
         if not label:return m.group()
         if m.group() not in (token,token+"("+label+")"):return m.group()
         if m.group()==token and answer[m.end():].startswith("("):return m.group()
-        return "검색 조건과 일치하는 "+label
+        prefix="검색 조건과 일치하는 " if token in matches else "비공개 "
+        # Avoid repeating the same type when the model also supplied a label
+        # immediately after the canonical alias.
+        if answer[m.end():].lstrip().startswith(label):
+            return prefix.rstrip() if answer[m.end():].startswith(" ") else prefix
+        return prefix+label
     return DISPLAY_ALIAS.sub(replace,answer)
 
 
@@ -778,7 +786,7 @@ def parse_compact_batch(raw,us,detector,*,direct=False):
                     idx={u["id"]:u for u in groups[d]}
                     ids=c["evidence_ids"]
                     if ids and all(isinstance(i,str) and i in idx for i in ids):
-                        text=normalize_matched_references(c["answer"],[idx[i] for i in ids])
+                        text=normalize_matched_references(c["answer"],[idx[i] for i in ids],cited_values=True)
                         normalized=text!=c["answer"]
                         candidate=dict(c,answer=text)
                 good,bad=synthesis_guard(json.dumps({"claims":[candidate]},ensure_ascii=False),
@@ -1180,6 +1188,10 @@ def self_test():
     region=[dict(id="S1",doc_id="A",quote="배송지: [D1_V1](주소)",target_aliases=[],matched_region_aliases=["[D1_V1]"])]
     assert normalize_matched_references("[D1_V1](주소)가 기재되어 있습니다.",region)=="검색 조건과 일치하는 주소가 기재되어 있습니다."
     assert normalize_matched_references("[D2_V1](주소)",region)=="[D2_V1](주소)"
+    assert normalize_matched_references("[D1_V1](주소) 주소",region,cited_values=True)=="검색 조건과 일치하는 주소"
+    ordinary=[dict(region[0],matched_region_aliases=[])]
+    assert normalize_matched_references("[D1_V1](주소)",ordinary,cited_values=True)=="비공개 주소"
+    assert normalize_matched_references("[D9_V1](주소)",ordinary,cited_values=True)=="[D9_V1](주소)"
     blocks=contextual_evidence_units(u,Fake())
     assert len(blocks)==1 and blocks[0]["source_unit_ids"]==["S1","S2"]
     assert blocks[0]["quote"]=="[D1_P1](인물) 상담 접수.\n처리 완료."
