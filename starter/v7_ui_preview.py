@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
 from .v7_record_lookup import local_record_lookup, mention_inventory
 from .v7_typed_records import complaint_records
-from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question
+from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question, private_detail_kind
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
     sanitize_packet, units, document_answer, chat_preview, candidate_documents,
     user_message, hcx_config_check, need, emit)
@@ -378,6 +378,13 @@ def chat(request,text,conversation_id=None):
     if (not admin and not eligible_scope(user)) or not ids:return empty("NO_RETRIEVAL")
     text=text.strip()
     if not text or len(text)>2000 or contains_config_secret(text):return empty("QUERY_NOT_READY")
+    kind=private_detail_kind(text)
+    if kind and not admin:
+        from .business_admin import restore_of
+        if restore_of(user).get(kind,"NONE")=="NONE":
+            result=empty("PRIVACY_RESTRICTED")
+            result["answer"]="현재 계정에는 요청하신 개인정보를 확인할 권한이 없습니다. 업무 내용은 조회할 수 있습니다."
+            return result
     started=time.perf_counter()
     with LOCK:
         m=MODELS
@@ -413,6 +420,15 @@ def chat(request,text,conversation_id=None):
         selected=CONVERSATIONS.selected.get(key)
         if selected:
             qstatus,packet=selected_document_packet(text,scope,detector,selected)
+        elif conversation_mode=="DETAIL":
+            from .v7_acl_runtime import prepare_query
+            from .v7_evidence_gate import prepare_packet
+            prior=CONVERSATIONS.citations.get(key,())
+            if not prior or not set(prior)<=scope.allowed:
+                result=empty("QUERY_NOT_READY");result["answer"]="먼저 조회할 업무 또는 기록을 확인해 주세요.";return result
+            qstatus,prepared=prepare_query(text,detector,scope)
+            packet=prepare_packet(prepared,list(prior),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping) if prepared is not None else None
+            if packet is not None:packet["retrieval_diagnostics"]={"route":"prior_cited_records","selected_ids":list(prior)}
         else:
             qstatus,packet=rank_scope(text,scope,detector=detector,gate_prune=m["gate_prune"],**{k:m[k] for k in ("dense","ce","kiwi","lr")})
         ranking_only_seconds=time.perf_counter()-ranking_start
@@ -614,6 +630,8 @@ def chat(request,text,conversation_id=None):
             exact_condition_documents=sum(bool(d.get("matched_value_aliases")) for d in packet["documents"]),
             selection_audit=selection_audit,
             document_targets={d["doc_id"]:dict(target_aliases=d["target_aliases"],matched_value_aliases=d.get("matched_value_aliases",[]),matched_region_aliases=d.get("matched_region_aliases",[])) for d in packet["documents"]})
+        if conversation_mode!="DETAIL":
+            CONVERSATIONS.record_citations(key,[c["doc_id"] for c in response["answer_citations"]])
         from .v7_restore import restore_response
         restore_response(request,user,scope,packet,claims,us,response,admin=admin,source=m["source"],fresh_scope=fresh_scope)
         emit("V7_UI_CHAT_COMPLETE",status=response["v7_status"],candidates=len(response["docs"]),
