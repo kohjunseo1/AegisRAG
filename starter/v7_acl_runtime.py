@@ -139,7 +139,69 @@ def local_search_manifest(strict_manifest, projection):
             (e["label"]=="address" and (e["start"],e["end"]) in regional)]
 
 
-def prepare_query(text,detector,scope):
+
+def reconcile_record_subjects(text,prepared,typed,masks,known_names):
+    """Service-only exact mention recovery; retain every privacy mask.
+    An unmatched detected person is not assumed to be the matched individual.
+    Explicit attribute/region conditions and strict offline callers are untouched.
+    """
+    import re
+    from .v7_conversation import known_subject_spans
+    plain,marked,manifest,names,regions=prepared
+    if regions or any(e["label"]!="person" for e in manifest):return prepared
+    spans=known_subject_spans(text,known_names)
+    actual=list(dict.fromkeys(n for a,b,n in spans))
+    if len(actual)!=1 or not names:return prepared
+    # Require detector support overlapping the exact locally indexed mention.
+    # Extra unmatched person spans remain masked, not identity conditions.
+    a0,b0=spans[0][:2]
+    if not any(e["label"]=="person" and e["start"]<b0 and a0<e["end"] for e in typed):return prepared
+    if any(n in known_names and n!=actual[0] for n in names):return prepared
+    if list(names)==actual:return prepared
+    intervals=sorted([(e["start"],e["end"]) for e in masks]+[(a,b) for a,b,n in spans])
+    merged=[]
+    for a,b in intervals:
+        need(0<=a<b<=len(text),"SUBJECT_MASK_RANGE")
+        if merged and a<=merged[-1][1]:merged[-1]=(merged[-1][0],max(b,merged[-1][1]))
+        else:merged.append((a,b))
+    out=[];clean=[];pos=0
+    for a,b in merged:
+        out.append(text[pos:a]);clean.append(text[pos:a])
+        target=any(a<=x<y<=b for x,y,n in spans)
+        out.append(" 검색인물1 " if target else " [REDACTED_UNCLASSIFIED] ")
+        clean.append(" ");pos=b
+    out.append(text[pos:]);clean.append(text[pos:])
+    return (" ".join("".join(clean).split())," ".join("".join(out).split()),manifest,actual,regions)
+
+
+def combine_turn_queries(prepared_parts,known_names,*,record_mode=False):
+    """Combine individually sanitized turns without detecting generated prefixes.
+    Keep all explicit attributes/regions. Never treat prior answers as identity
+    evidence; every original user condition still passes the normal gate.
+    """
+    import re
+    if not prepared_parts:return None
+    all_names=list(dict.fromkeys(n for p in prepared_parts for n in p[3]))
+    attrs=[e for p in prepared_parts for e in p[2]]
+    regions=tuple(sorted({r for p in prepared_parts for r in p[4]}))
+    exact=[n for n in all_names if n in known_names]
+    names=all_names
+    if record_mode and len(exact)==1 and not regions and not any(e["label"]!="person" for e in attrs):
+        # The original exact subject remains the filter. Other unresolved
+        # name-like spans stay masked and are explicitly not resolved.
+        names=exact
+    marked=[]
+    for p in prepared_parts:
+        def slot(m):
+            i=int(m.group(1))-1
+            if not 0<=i<len(p[3]):return "[REDACTED_UNCLASSIFIED]"
+            n=p[3][i]
+            return "검색인물"+str(names.index(n)+1) if n in names else "[REDACTED_UNCLASSIFIED]"
+        marked.append(re.sub(r"검색인물(\d+)",slot,p[1]))
+    return (" ".join(p[0] for p in prepared_parts),"\n추가 조건: ".join(marked),attrs,names,regions)
+
+
+def prepare_query(text,detector,scope,*,record_mode=False):
     from .v7_db_retrieval import from_detector,project,canonicalize,marked_view
     class Capture:
         def detect(self,text):
@@ -159,7 +221,11 @@ def prepare_query(text,detector,scope):
     qplain=" ".join("".join(" " if any(e["start"]<=j<e["end"] for e in masks) else ch
                            for j,ch in enumerate(text)).split())
     qm=marked_view(text,{"mask_intervals":masks,"entities":cap.typed},names)
-    return dec.status,(qplain,qm,m,names,regs)
+    prepared=(qplain,qm,m,names,regs)
+    if record_mode:
+        known={n for d,g,n in scope.evidence.mentions.values() if d in scope.allowed}
+        prepared=reconcile_record_subjects(text,prepared,cap.typed,masks,known)
+    return dec.status,prepared
 
 
 def bounded_identity_candidates(selected, rr4, eligible, *, name_count, limit=12):
@@ -171,13 +237,13 @@ def bounded_identity_candidates(selected, rr4, eligible, *, name_count, limit=12
     return list(dict.fromkeys([*selected,*rr4,*sorted(eligible)]))
 
 
-def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False,allow_unresolved_mentions=False):
+def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False,allow_unresolved_mentions=False,prepared_override=None):
     """Same ranking as frozen offline runtime, with scope built before scoring."""
     import numpy as np
     from .v7_db_retrieval import Lexical,kiwi_terms
     from .v7_local_runtime import rank_prepared
     from .v7_evidence_gate import prepare_packet
-    status,prepared=prepare_query(text,detector,scope)
+    status,prepared=prepared_override if prepared_override is not None else prepare_query(text,detector,scope,record_mode=allow_unresolved_mentions)
     if prepared is None:return status,None
     dids=sorted(scope.allowed)
     need(set(dids)==set(scope.corpus.plain)==set(scope.vectors),"ACL_CORPUS_SCOPE")
@@ -302,6 +368,15 @@ def self_test():
     assert len(manifest)==3
     assert local_search_manifest(manifest,SimpleNamespace(region_keys=(),released=pr.released))==manifest
     assert local_search_manifest(manifest,SimpleNamespace(region_keys=pr.region_keys,released=()))==manifest
+    a="가상민 관련 업무";typed=[dict(start=0,end=3,label="person"),dict(start=4,end=6,label="person")]
+    prep=("업무","검색인물1 검색인물2 업무",typed,["가상민","관련"],())
+    fixed=reconcile_record_subjects(a,prep,typed,typed,{"가상민"})
+    assert fixed[3]==["가상민"] and "가상민" not in fixed[1] and "관련" not in fixed[1]
+    assert fixed[1]=="검색인물1 [REDACTED_UNCLASSIFIED] 업무"
+    follow=("고객","검색인물1 고객",[],["가상표현"],())
+    joined=combine_turn_queries([fixed,follow],{"가상민"},record_mode=True)
+    assert joined[3]==["가상민"] and "검색인물2" not in joined[1]
+    assert combine_turn_queries([fixed,follow],{"가상민"},record_mode=False)[3]==["가상민","가상표현"]
     print("V7_ACL_ADAPTER_SELF_TEST_PASS",flush=True)
 
 
