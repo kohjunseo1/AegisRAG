@@ -82,11 +82,69 @@ def detector_protection(text,detector):
     return safe_spans(typed,len(text),typed=True),safe_spans(masks,len(text)),safe_spans(meta.get("review_events",[]),len(text))
 
 
-def prepare_document(doc,row,typed,extra,detector,key):
+
+def review_items(text,typed,protected,events):
+    """Show only uncertain spans, including protected but untyped portions.
+    Expand across overlapping typed spans so a choice never splits an entity.
+    Stable, server-derived offsets; no gold labels or document-specific rules.
+    """
+    def merge(spans):
+        out=[]
+        for a,b in sorted(spans):
+            if out and a<out[-1][1]:out[-1]=(out[-1][0],max(b,out[-1][1]))
+            else:out.append((a,b))
+        return out
+    uncertain=[(x["start"],x["end"]) for x in events]
+    for p in protected:
+        a,b=p["start"],p["end"];cursor=a
+        for t in typed:
+            if t["end"]<=cursor:continue
+            if t["start"]>=b:break
+            if cursor<t["start"]:uncertain.append((cursor,min(b,t["start"])))
+            cursor=max(cursor,min(b,t["end"]))
+        if cursor<b:uncertain.append((cursor,b))
+    spans=merge([(a,b) for a,b in uncertain if text[a:b].strip()])
+    while True:
+        expanded=merge(spans+[(t["start"],t["end"]) for t in typed
+            if any(a<t["end"] and t["start"]<b for a,b in spans)])
+        if expanded==spans:break
+        spans=expanded
+    return [dict(id=str(i+1),start=a,end=b,text=text[a:b],
+        suggested_label=next((t["label"] for t in typed if (t["start"],t["end"])==(a,b)),None))
+        for i,(a,b) in enumerate(spans)]
+
+
+def review_choices(text,typed,protected,events,choices):
+    items=review_items(text,typed,protected,events)
+    need(bool(items),"REVIEW_NO_SUSPECT_SPANS")
+    need(isinstance(choices,dict) and set(choices)=={x["id"] for x in items},"REVIEW_ALL_CHOICES_REQUIRED")
+    final=[t for t in typed if not any(t["start"]<x["end"] and x["start"]<t["end"] for x in items)]
+    excluded=[]
+    for x in items:
+        label=choices[x["id"]]
+        need(isinstance(label,str) and label in {*LABEL_COL,"NOT_PII","MASK"},"REVIEW_LABEL")
+        span=dict(start=x["start"],end=x["end"])
+        if label=="NOT_PII":excluded.append(span)
+        elif label!="MASK":final.append(dict(span,label=label))
+    return safe_spans(final,len(text),typed=True),excluded
+
+
+def subtract_protection(protected,excluded):
+    out=[]
+    for p in protected:
+        fragments=[(p["start"],p["end"])]
+        for e in excluded:
+            a,b=e["start"],e["end"]
+            fragments=[f for x,y in fragments for f in ((x,min(y,a)),(max(x,b),y)) if f[0]<f[1]] if fragments else []
+        out.extend(dict(start=a,end=b) for a,b in fragments)
+    return out
+
+
+def prepare_document(doc,row,typed,extra,detector,key,*,excluded=()):
     text=row["text"];_,protected,_=detector_protection(text,detector)
     typed=safe_spans(typed,len(text),typed=True);extra=safe_spans(extra,len(text))
-    # Human can add/correct typed spans; never remove a detector mask.
-    all_masks=protected+extra+typed
+    # Explicit reviewer decisions only; independent residual scan still applies.
+    all_masks=subtract_protection(protected,excluded)+extra+typed
     h=[{k:r[k] for k in ("start","end","label")} for r in typed]
     p=pseudonymize_local(text,dict(decision=READY,entities=h,
         entities_for_pseudonymization=h,mask_intervals=all_masks,redaction_intervals=[]),hmac_key=key)
@@ -135,7 +193,8 @@ def prepare_document(doc,row,typed,extra,detector,key):
 def review_page(request:Request):
     from .business_admin import connection, ROOT
     with connection() as c:authorize(request,c)
-    return FileResponse(ROOT/"web/v7_review.html",headers={"Cache-Control":"no-store"})
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse('/admin#detect',status_code=303,headers={'Cache-Control':'no-store'})
 
 
 @router.get("/api/v7-review")
@@ -143,7 +202,7 @@ def list_review(request:Request):
     from .business_admin import connection
     with connection() as c:
         authorize(request,c)
-        rows=c.execute("""SELECT document_id,privacy_status,privacy_reason FROM rag.document_info
+        rows=c.execute("""SELECT document_id,doc_type,privacy_status,privacy_reason FROM rag.document_info
             WHERE privacy_status='REVIEW_REQUIRED' OR privacy_reason LIKE 'manual_review_validated:%'
             ORDER BY document_id""").fetchall()
         approvals={r["after_value"]["doc_id"] for r in c.execute("SELECT after_value FROM auth.permission_change_log WHERE action=%s",(APPROVAL,)).fetchall()}
@@ -164,14 +223,16 @@ def review_detail(doc:str,request:Request):
             typed,masks,events=detector_protection(text,ui.MODELS["detector"])
     except Exception:
         raise HTTPException(409,"탐지 결과를 안전하게 검토할 수 없습니다.") from None
-    return JSONResponse(dict(doc_id=doc,source_hash=source[doc],text=text,typed=typed,masks=masks,review_events=events),headers={"Cache-Control":"no-store"})
+    items=review_items(text,typed,masks,events)
+    # Only suspect text is unmasked in this response. Other detected spans
+    # remain protected; surrounding context is deliberately not returned raw.
+    return JSONResponse(dict(doc_id=doc,source_hash=source[doc],items=items),headers={"Cache-Control":"no-store"})
 
 
 class Approve(BaseModel):
     doc_id:str=Field(min_length=1,max_length=40)
     source_hash:str=Field(min_length=64,max_length=64)
-    typed:list[dict]
-    extra_masks:list[dict]=Field(default_factory=list)
+    choices:dict[str,str]
     confirmed:bool=False
 
 
@@ -197,11 +258,13 @@ def approve(body:Approve,request:Request):
     doc=body.doc_id;env=target_guard();key=bytes.fromhex(config.HMAC_KEY)
     try:
         text=raw[doc]["text"]
-        typed=safe_spans(body.typed,len(text),typed=True);extra=safe_spans(body.extra_masks,len(text))
+        extra=[]
         # No database writes occur during validation or embedding.
         with ui.LOCK:
             need(ui.MODELS is not None,"REVIEW_MODELS_NOT_READY")
-            _,chunks,mapping,mentions=prepare_document(doc,raw[doc],typed,extra,ui.MODELS["detector"],key)
+            original,masks,events=detector_protection(text,ui.MODELS["detector"])
+            typed,excluded=review_choices(text,original,masks,events,body.choices)
+            _,chunks,mapping,mentions=prepare_document(doc,raw[doc],typed,extra,ui.MODELS["detector"],key,excluded=excluded)
             chunk=chunks[0]
             vector=ui.MODELS["dense"].encode([plain(chunk[4])],"review_document")[0]
             # Deliberately isolated maintenance connection, never a generic
@@ -223,7 +286,7 @@ def approve(body:Approve,request:Request):
                     (actor_user_id,target_role_code,action,reason,after_value)
                     VALUES (%s,'ADMIN',%s,%s,%s) RETURNING log_id""",
                     (user["user_id"],APPROVAL,"원문 전체 및 보호 범위 검토 완료",
-                    Jsonb(dict(doc_id=doc,source_hash=body.source_hash,typed=typed,extra_masks=extra,confirmed=True))))
+                    Jsonb(dict(doc_id=doc,source_hash=body.source_hash,typed=typed,extra_masks=extra,excluded=excluded,choices=body.choices,confirmed=True))))
                 approval_id=cur.fetchone()[0]
                 persist_prepared(cur,doc,chunk,mapping,mentions,vector,approval_id,raw,source,key)
             # Commit completed: next chat loads the fresh DB scope.
@@ -349,6 +412,18 @@ def self_test():
     try:safe_spans([{"start":0,"end":2,"label":"person"},{"start":1,"end":3,"label":"person"}],3,typed=True)
     except RuntimeError:pass
     else:raise AssertionError("OVERLAP")
+    text="가상민 업무 접수"
+    typed=[dict(start=0,end=3,label="person")]
+    masks=[dict(start=0,end=3),dict(start=4,end=6)]
+    events=[dict(start=4,end=6)]
+    items=review_items(text,typed,masks,events)
+    assert len(items)==1 and items[0]["text"]=="업무"
+    final,excluded=review_choices(text,typed,masks,events,{"1":"NOT_PII"})
+    assert final==typed and subtract_protection(masks,excluded)==[dict(start=0,end=3)]
+    assert review_choices(text,typed,masks,events,{"1":"person"})[0][-1]["label"]=="person"
+    try:review_choices(text,typed,masks,events,{})
+    except RuntimeError:pass
+    else:raise AssertionError("REVIEW_INCOMPLETE")
     print("V7_DOCUMENT_REVIEW_SELF_TEST_PASS",flush=True)
 
 
