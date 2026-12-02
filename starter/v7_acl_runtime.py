@@ -151,13 +151,18 @@ def reconcile_record_subjects(text,prepared,typed,masks,known_names):
     if regions or any(e["label"]!="person" for e in manifest):return prepared
     spans=known_subject_spans(text,known_names)
     actual=list(dict.fromkeys(n for a,b,n in spans))
-    if len(actual)!=1 or not names:return prepared
-    # Require detector support overlapping the exact locally indexed mention.
-    # Extra unmatched person spans remain masked, not identity conditions.
-    a0,b0=spans[0][:2]
-    if not any(e["label"]=="person" and e["start"]<b0 and a0<e["end"] for e in typed):return prepared
+    if len(actual)!=1:return prepared
+    # The scoped dictionary is independent evidence of a recorded name, even
+    # if NER missed it. Mask every dictionary match before constructing either
+    # query representation. It does not establish cross-record identity.
     if any(n in known_names and n!=actual[0] for n in names):return prepared
-    if list(names)==actual:return prepared
+    # Do not discard an independently supplied second person outside a simple
+    # single-subject request. Overlapping boundary errors are repairable.
+    def overlaps_subject(e):
+        return any(e["start"]<b and a<e["end"] for a,b,n in spans)
+    unrelated=[e for e in typed if e["label"]=="person" and not overlaps_subject(e)]
+    if unrelated and not all(text[e["start"]:e["end"]] in {"정보","관련","업무"} for e in unrelated):
+        return prepared
     intervals=sorted([(e["start"],e["end"]) for e in masks]+[(a,b) for a,b,n in spans])
     merged=[]
     for a,b in intervals:
@@ -229,9 +234,10 @@ def prepare_query(text,detector,scope,*,record_mode=False):
                            for j,ch in enumerate(text)).split())
     qm=marked_view(text,{"mask_intervals":masks,"entities":cap.typed},names)
     prepared=(qplain,qm,m,names,regs)
-    if record_mode:
-        known={n for d,g,n in scope.evidence.mentions.values() if d in scope.allowed}
-        prepared=reconcile_record_subjects(text,prepared,cap.typed,masks,known)
+    # Exact local dictionary recovery must also run on strict named requests;
+    # no value/region condition is relaxed and every query mask is preserved.
+    known={n for d,g,n in scope.evidence.mentions.values() if d in scope.allowed}
+    prepared=reconcile_record_subjects(text,prepared,cap.typed,masks,known)
     return dec.status,prepared
 
 
@@ -387,6 +393,9 @@ def self_test():
     fixed=reconcile_record_subjects(a,prep,typed,typed,{"가상민"})
     assert fixed[3]==["가상민"] and "가상민" not in fixed[1] and "관련" not in fixed[1]
     assert fixed[1]=="검색인물1 [REDACTED_UNCLASSIFIED] 업무"
+    missed=reconcile_record_subjects("가상민 정보",("가상민 정보","가상민 정보",[],[],()),[],[],{"가상민"})
+    assert missed[3]==["가상민"] and missed[1]=="검색인물1 정보" and missed[0]=="정보"
+    assert reconcile_record_subjects("가상민 전화번호 123",("","", [{"label":"phone_number"}],[],()),[],[],{"가상민"})[3]==[]
     follow=("고객","검색인물1 고객",[],["가상표현"],())
     joined=combine_turn_queries([fixed,follow],{"가상민"},record_mode=True)
     assert joined[3]==["가상민"] and "검색인물2" not in joined[1]
