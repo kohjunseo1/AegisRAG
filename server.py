@@ -179,6 +179,11 @@ def restored_values(user, res, docs):
         return {}
 
 
+@app.get('/chat-assets/v7_history.js')
+def chat_history_asset():
+    return FileResponse(os.path.join(WEB_DIR,"v7_history.js"),media_type="application/javascript",headers={"Cache-Control":"no-store"})
+
+
 @app.get('/admin-assets/business_admin.js')
 def business_script():
     # no-cache: 브라우저가 예전 파일을 저장해 두고 계속 쓰지 않도록, 화면을 열 때마다 서버에 다시 확인합니다.
