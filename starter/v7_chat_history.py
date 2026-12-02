@@ -162,3 +162,78 @@ def purge_session(request,user_id):
     with LOCK:
         for key in list(HISTORY):
             if key[:2]==owner:discard(key)
+
+
+def smoke():
+    """Read-only document flow + real HTTP conversation regression.
+    Only audit/history records are written. Never approve remaining reviews.
+    The synthetic case expectations are test assertions, not runtime rules.
+    """
+    import getpass
+    import secrets
+    import requests
+    base="http://127.0.0.1:8000"
+    rows=[]
+    def report(name,ok,**extra):
+        rows.append(bool(ok))
+        print("V7_SERVICE_CHECK",json.dumps(dict(case=name,passed=bool(ok),**extra),ensure_ascii=False),flush=True)
+    def checked(r):
+        if not r.ok:raise RuntimeError("SERVICE_HTTP_"+str(r.status_code))
+        return r.json()
+    with requests.Session() as c:
+        c.trust_env=False;c.headers.update({"Origin":base})
+        p=getpass.getpass("기존 businessadmin 비밀번호: ")
+        checked(c.post(base+"/api/login",json={"login_id":"businessadmin","password":p},timeout=20));del p
+        me=checked(c.get(base+"/api/me",timeout=20))
+        if not me.get("synthetic_admin_preview"):raise RuntimeError("SYNTHETIC_ADMIN_REQUIRED")
+        c.headers["X-CSRF-Token"]=me["csrf"]
+        cid=secrets.token_hex(16)
+        def ask(q,conv=cid):
+            t=time.monotonic()
+            res=checked(c.post(base+"/api/chat",json={"query":q,"k":3,"conversation_id":conv},timeout=600))
+            return res,round(time.monotonic()-t,2)
+        def ids(r):
+            return {d["doc_id"] for d in r.get("docs",[])}
+        def cited(r):
+            return {d["doc_id"] for d in r.get("answer_citations",[])}
+        first,t=ask("윤선영 정보")
+        report("homonym_clarification",first.get("v7_status")=="CLARIFY_AMBIGUOUS_PERSON" and not ids(first),
+               status=first.get("v7_status"),seconds=t)
+        listed=checked(c.get(base+"/api/v7-history",timeout=30))
+        opened=checked(c.get(base+"/api/v7-history/"+cid,timeout=30))
+        report("history_reopen",any(x["id"]==cid for x in listed["items"])
+               and len(opened["turns"])==1 and opened["turns"][0]["response"].get("answer")==first.get("answer")
+               and opened.get("context_available") is True)
+        second,t=ask("고객")
+        report("role_refinement",second.get("conversation_mode")=="REFINE" and bool(cited(second))
+               and cited(second)<=ids(second) and "H0176" not in ids(second),
+               status=second.get("v7_status"),mode=second.get("conversation_mode"),documents=len(ids(second)),seconds=t)
+        report("admin_display_restore",bool(ids(second)) and bool(second.get("restored")) and
+               set(second.get("restored_documents",[]))==ids(second),
+               documents=len(ids(second)),restored_documents=len(second.get("restored_documents",[])))
+        opened=checked(c.get(base+"/api/v7-history/"+cid,timeout=30))
+        report("restored_history_reopen",len(opened["turns"])==2 and
+               opened["turns"][-1]["response"].get("restored")==second.get("restored") and
+               opened.get("context_available") is True)
+        third,t=ask("처리 결과는?")
+        report("detail_followup",third.get("conversation_mode")=="DETAIL" and bool(cited(third)) and
+               ids(third)<=cited(second),status=third.get("v7_status"),mode=third.get("conversation_mode"),
+               documents=len(ids(third)),seconds=t)
+        other,t=ask("처리 결과는?",secrets.token_hex(16))
+        report("new_conversation_isolation",not ids(other) and not cited(other),status=other.get("v7_status"),seconds=t)
+        new,t=ask("카드 이용한도 상향 심사 결과 알려줘")
+        report("new_topic",new.get("conversation_mode")=="NEW_TOPIC" and bool(cited(new)) and cited(new)<=ids(new),
+               status=new.get("v7_status"),documents=len(ids(new)),seconds=t)
+        review=checked(c.get(base+"/api/v7-review",timeout=30))
+        counts={st:sum(x["privacy_status"]==st for x in review["items"]) for st in ("READY","REVIEW_REQUIRED")}
+        report("one_review_committed_two_pending",counts=={"READY":1,"REVIEW_REQUIRED":2},**counts)
+        checked(c.delete(base+"/api/v7-history/"+cid,timeout=30))
+        report("history_delete",c.get(base+"/api/v7-history/"+cid,timeout=30).status_code==404)
+        c.post(base+"/api/logout",timeout=20)
+    print("V7_SERVICE_COMPLETE",json.dumps(dict(passed=sum(rows),total=len(rows),
+        semantic_accuracy_verified=False,review_mutations=0)),flush=True)
+    if not all(rows):raise SystemExit(1)
+
+
+if __name__=="__main__":
+    smoke()
