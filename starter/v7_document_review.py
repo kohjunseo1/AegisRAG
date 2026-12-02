@@ -74,11 +74,9 @@ def detector_protection(text,detector):
     typed,meta=detector.detect(text)
     need(meta.get("source")=="v7_context_validated" and meta.get("deployment_approved") is False,"REVIEW_DETECTOR_CONTRACT")
     need(meta.get("unmapped_non_o_uncovered_tokens")==0,"REVIEW_UNMAPPED")
-    masks=[]
-    for k in ("mask_intervals","review_events","raw_spans","core_mask_intervals","uncertainty_candidates"):
-        masks.extend(meta.get(k,[]))
-    masks.extend(typed)
-    # Keep the complete detector protection union, including uncertainty.
+    from .v7_protection_policy import effective_masks
+    masks=effective_masks(text,typed,meta)
+    # Shared P1 policy preserves all typed and unresolved protection.
     return safe_spans(typed,len(text),typed=True),safe_spans(masks,len(text)),safe_spans(meta.get("review_events",[]),len(text))
 
 
