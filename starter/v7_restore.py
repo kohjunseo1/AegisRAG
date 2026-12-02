@@ -7,6 +7,7 @@ is restricted to isolated synthetic staff accounts and explicit admin preview.
 Only admin may view restored aliases in cited document views.
 """
 import os
+import re
 from .v7_evidence_gate import ALIAS, render_doc, need
 from .restore import partial, PARTIAL_ONLY
 
@@ -81,29 +82,41 @@ def restore_response(request,user,scope,packet,claims,units,response,*,admin,sou
     elif user.get("login_id") not in {x[0] for x in FIXTURES}:return
     # Recheck live policy under the existing policy-administration lock.
     # Audit and policy read are in the same transaction; failure never releases values.
+    stage='CONNECT'
     try:
         with connection() as conn:
+            stage="LOCK"
             conn.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
+            stage="SESSION"
             now,_=current(request,conn)
             if now["user_id"]!=user["user_id"] or eligible_scope(now)!=eligible_scope(user):return
             if admin and not synthetic_admin_enabled(now):return
             levels={kind:("PARTIAL" if kind in PARTIAL_ONLY else "FULL") for kind in KINDS.values()} if admin else restore_of(now)
             if not any(v in ("PARTIAL","FULL") for v in levels.values()):return
+            stage="ACL"
             if not fresh_scope(request,now,scope.allowed,source,synthetic_admin=admin):return
+            stage="ALIAS_BINDING"
             document_ids={c["doc_id"] for c in response.get("answer_citations",[])} if admin else set()
             out,tokens,docs=plan(packet,scope,claims,units,response["answer"],levels,document_ids=document_ids)
             if not out:return
+            stage="AUDIT_INSERT"
             conn.execute("""INSERT INTO auth.restore_log
                 (user_id,team_id,position_code,doc_ids,tokens,levels)
                 VALUES (%s,%s,%s,%s,%s,%s)""",
                 (now["user_id"],now["team_id"],now["position_code"],sorted(docs),
                  sorted(set(tokens.values())),Jsonb({v["kind"]:v["level"] for v in out.values()})))
+            stage="AUDIT_COMMIT"
         response["restored"]=out
         response["restore_authorized"]=True
         response["restored_documents"]=sorted(docs & document_ids)
         response["restore_status"]="RESTORED"
-    except Exception:
-        # Never log raw values, exception details or the answer.
+    except Exception as exc:
+        # Log bounded stage/code only, never raw values or exception messages.
+        code=str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r"RESTORE_[A-Z_]{1,80}",str(exc)) else getattr(exc,"sqlstate",None)
+        code=code if isinstance(code,str) and re.fullmatch(r"[A-Z0-9_]{1,100}",code) else type(exc).__name__
+        print("V7_RESTORE_FAILED",stage,code,flush=True)
+        response["restore_diagnostic"]=stage+":"+code
+        # Fail closed if the required audit cannot be persisted.
         response["restored"]={}
         response["restore_authorized"]=False
         response["restore_status"]="RESTORE_NOT_RELEASED"
