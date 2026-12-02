@@ -1,0 +1,273 @@
+"""Isolated A187 manual document review and incremental local ingestion.
+
+Web process only records reviewer decisions. Maintenance CLI atomically writes
+approved, revalidated documents, vectors and vault mappings. Existing READY
+documents and candidate groups are never rewritten. No automatic ownership or
+cross-document identity assertion for newly reviewed records.
+"""
+import argparse
+import hashlib
+import json
+import os
+from collections import defaultdict
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+from . import config
+from .v7_acl_runtime import target_guard, synthetic_admin_enabled
+from .v7_ingestion_stage import build, scope, LABEL_COL, POLICY
+from .v7_evidence_gate import render_doc, need
+from .s2_pseudonymizer import pseudonymize_local, make_hmac_token, READY
+
+router=APIRouter()
+APPROVAL="V7_DOCUMENT_REVIEW_APPROVE"
+REASON_PREFIX="manual_review_validated:"
+
+
+def source_rows():
+    from . import v7_ui_preview as ui
+    source=ui.source_hashes()
+    return {str(r["id"]):r for r in ui.read_jsonl(ui.EVAL/"holdout_labeled.jsonl")},source
+
+
+def authorize(request,conn):
+    from .business_admin import reviewer
+    if os.getenv("AEGIS_V7_SYNTHETIC_UI")!="1" or request.client is None or request.client.host not in ("127.0.0.1","::1"):
+        raise HTTPException(403,"격리 합성 리뷰 전용입니다.")
+    target_guard()
+    user=reviewer(request,conn)
+    if not synthetic_admin_enabled(user):
+        raise HTTPException(403,"합성 관리자 미리보기 권한이 필요합니다.")
+    return user
+
+
+def pending_row(conn,doc,source):
+    row=conn.execute("SELECT document_id,privacy_status,source_hash FROM rag.document_info WHERE document_id=%s",(doc,)).fetchone()
+    if not row or row["privacy_status"]!="REVIEW_REQUIRED" or row["source_hash"]!=source.get(doc):
+        raise HTTPException(409,"검토 대기 문서 또는 원문 해시를 확인하세요.")
+    return row
+
+
+def safe_spans(items,n,*,typed=False):
+    need(isinstance(items,list) and len(items)<=500,"REVIEW_SPANS")
+    out=[]
+    for x in items:
+        need(isinstance(x,dict),"REVIEW_SPAN")
+        a,b=x.get("start"),x.get("end")
+        need(type(a) is int and type(b) is int and 0<=a<b<=n,"REVIEW_OFFSET")
+        r=dict(start=a,end=b)
+        if typed:
+            l=x.get("label");need(l in LABEL_COL,"REVIEW_LABEL");r["label"]=l
+            if "group" in x:
+                g=x["group"];need(l=="person" and isinstance(g,str) and 0<len(g)<=40 and g.isalnum(),"REVIEW_GROUP")
+                r["group"]=g
+        out.append(r)
+    out.sort(key=lambda x:(x["start"],x["end"]))
+    if typed:need(all(x["end"]<=y["start"] for x,y in zip(out,out[1:])),"REVIEW_OVERLAP")
+    return out
+
+
+def detector_protection(text,detector):
+    typed,meta=detector.detect(text)
+    need(meta.get("source")=="v7_context_validated" and meta.get("deployment_approved") is False,"REVIEW_DETECTOR_CONTRACT")
+    need(meta.get("unmapped_non_o_uncovered_tokens")==0,"REVIEW_UNMAPPED")
+    masks=[]
+    for k in ("mask_intervals","review_events","raw_spans","core_mask_intervals","uncertainty_candidates"):
+        masks.extend(meta.get(k,[]))
+    masks.extend(typed)
+    # Keep the complete detector protection union, including uncertainty.
+    return safe_spans(typed,len(text),typed=True),safe_spans(masks,len(text)),safe_spans(meta.get("review_events",[]),len(text))
+
+
+def prepare_document(doc,row,typed,extra,detector,key):
+    text=row["text"];_,protected,_=detector_protection(text,detector)
+    typed=safe_spans(typed,len(text),typed=True);extra=safe_spans(extra,len(text))
+    # Human can add/correct typed spans; never remove a detector mask.
+    all_masks=protected+extra+typed
+    h=[{k:r[k] for k in ("start","end","label")} for r in typed]
+    p=pseudonymize_local(text,dict(decision=READY,entities=h,
+        entities_for_pseudonymization=h,mask_intervals=all_masks,redaction_intervals=[]),hmac_key=key)
+    rev=hashlib.sha256(text.encode()).hexdigest()
+    groups=defaultdict(list);group_names={};records=[]
+    for m,r in zip(p.safe_token_manifest,typed):
+        need((m["start"],m["end"],m["label"])==(r["start"],r["end"],r["label"]),"REVIEW_MANIFEST")
+        rec=dict(m,value_token=m["token"],view_token=m["token"])
+        if m["label"]=="person":
+            t="<PERSON_"+scope(key,"mention",[doc,rev,m["start"],m["end"]])+">"
+            # Only reviewer-declared within-document groups; no name-only merge.
+            g=r.get("group","offset:"+str(m["start"]))
+            need(group_names.setdefault(g,m["token"])==m["token"],"REVIEW_GROUP_NAME_CONFLICT")
+            groups[g].append(t);rec["view_token"]=t;rec["_group"]=g
+        records.append(rec)
+    need(len(records)==len(typed),"REVIEW_MANIFEST_COUNT")
+    gids={g:scope(key,"candidate_group",sorted(ts)) for g,ts in groups.items()}
+    for r in records:
+        if "_group" in r:r["candidate_group_id"]=gids[r.pop("_group")]
+    from .v7_ingestion_stage import TOKEN
+    found=list(TOKEN.finditer(p.sanitized_text));need(len(found)==len(records),"REVIEW_TOKEN_PARITY")
+    pieces=[];end=0
+    for m,r in zip(found,records):
+        need(m.group()==r["value_token"],"REVIEW_TOKEN_ORDER")
+        pieces.extend([p.sanitized_text[end:m.start()],r["view_token"]]);end=m.end()
+    pieces.append(p.sanitized_text[end:]);view="".join(pieces)
+    snap=dict(schema="aegisrag_local_ingestion_v1",scope="A187_DEVELOPMENT_ONLY",
+        external_transfer_approved=False,cross_doc_auto_transfer_enabled=False,
+        documents=[dict(doc_id=doc,index_text=p.sanitized_text,mention_text=view,records=records,external_transfer_approved=False)],
+        candidate_groups=[dict(candidate_group_id=gids[g],mention_tokens=ts,status="PROVISIONAL") for g,ts in groups.items()],
+        excluded_documents=[],ownership_evidence=[])
+    docs,chunks,mapping,mentions,_=build(snap,{doc:row},key,make_hmac_token)
+    need(len(chunks)==1,"REVIEW_MULTI_CHUNK_UNSUPPORTED")
+    from .v7_retrieval_evidence import Evidence
+    from .v7_answer_replay import inspect_scan, SECRET
+    mp={t:(l,n) for t,(l,n,_) in mapping.items()}
+    ev=Evidence([(r["doc_id"],r["mention_token"],r["candidate_group_id"],r["name_token"],r["evidence"]) for r in mentions],mp,{doc})
+    alias_text,_,_=render_doc(doc,view,ev,mp,1)
+    need(not SECRET.search(text),"REVIEW_SECRET")
+    ok,_,rep=inspect_scan(alias_text,detector)
+    need(ok,"REVIEW_RESIDUAL_RESCAN_"+rep["reason"])
+    return docs,chunks,mapping,mentions
+
+
+@router.get("/v7-review")
+def review_page(request:Request):
+    from .business_admin import connection, ROOT
+    with connection() as c:authorize(request,c)
+    return FileResponse(ROOT/"web/v7_review.html",headers={"Cache-Control":"no-store"})
+
+
+@router.get("/api/v7-review")
+def list_review(request:Request):
+    from .business_admin import connection
+    with connection() as c:
+        authorize(request,c)
+        rows=c.execute("""SELECT document_id,privacy_status,privacy_reason FROM rag.document_info
+            WHERE privacy_status='REVIEW_REQUIRED' OR privacy_reason LIKE 'manual_review_validated:%'
+            ORDER BY document_id""").fetchall()
+        approvals={r["after_value"]["doc_id"] for r in c.execute("SELECT after_value FROM auth.permission_change_log WHERE action=%s",(APPROVAL,)).fetchall()}
+    return JSONResponse({"items":[dict(r,approval_recorded=r["document_id"] in approvals) for r in rows]},headers={"Cache-Control":"no-store"})
+
+
+@router.get("/api/v7-review/{doc}")
+def review_detail(doc:str,request:Request):
+    from .business_admin import connection,log
+    from . import v7_ui_preview as ui
+    raw,source=source_rows()
+    with connection() as c:
+        user=authorize(request,c);pending_row(c,doc,source)
+        log(c,user["user_id"],"V7_DOCUMENT_REVIEW_VIEW","격리 합성 문서 검토",after={"doc_id":doc,"source_hash":source[doc]})
+    try:
+        with ui.LOCK:
+            text=raw[doc]["text"]
+            typed,masks,events=detector_protection(text,ui.MODELS["detector"])
+    except Exception:
+        raise HTTPException(409,"탐지 결과를 안전하게 검토할 수 없습니다.") from None
+    return JSONResponse(dict(doc_id=doc,source_hash=source[doc],text=text,typed=typed,masks=masks,review_events=events),headers={"Cache-Control":"no-store"})
+
+
+class Approve(BaseModel):
+    doc_id:str=Field(min_length=1,max_length=40)
+    source_hash:str=Field(min_length=64,max_length=64)
+    typed:list[dict]
+    extra_masks:list[dict]=Field(default_factory=list)
+    confirmed:bool=False
+
+
+@router.post("/api/v7-review/approve")
+def approve(body:Approve,request:Request):
+    from .business_admin import connection,log,LOCK_ID
+    from . import v7_ui_preview as ui
+    raw,source=source_rows()
+    with connection() as c:
+        authorize(request,c);pending_row(c,body.doc_id,source)
+    if not body.confirmed or body.source_hash!=source.get(body.doc_id):
+        raise HTTPException(400,"원문 전체 검토와 해시 확인이 필요합니다.")
+    try:
+        text=raw[body.doc_id]["text"]
+        typed=safe_spans(body.typed,len(text),typed=True);extra=safe_spans(body.extra_masks,len(text))
+        with ui.LOCK:prepare_document(body.doc_id,raw[body.doc_id],typed,extra,ui.MODELS["detector"],bytes.fromhex(config.HMAC_KEY))
+    except Exception as e:
+        code=str(e) if type(e) is RuntimeError and str(e).replace("_","").isalnum() else "REVIEW_VALIDATION_FAILED"
+        raise HTTPException(409,code) from None
+    with connection() as c:
+        c.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
+        user=authorize(request,c);pending_row(c,body.doc_id,source)
+        log(c,user["user_id"],APPROVAL,"원문 전체 및 보호 범위 검토 완료",
+            after=dict(doc_id=body.doc_id,source_hash=body.source_hash,typed=typed,extra_masks=extra,confirmed=True))
+    return {"approved":True,"indexed":False}
+
+
+def apply(threads):
+    from . import v7_ui_preview as ui
+    from .v7_db_retrieval import Dense,plain,region_keys
+    from .v7_ingestion_stage import COLS
+    from .business_admin import connection,LOCK_ID
+    from types import SimpleNamespace
+    import psycopg
+    from psycopg.types.json import Jsonb
+    from .data_version import fingerprint
+    env=target_guard();raw,source=source_rows();key=bytes.fromhex(config.HMAC_KEY)
+    ui.preflight()
+    with connection() as c:
+        rows=c.execute("""SELECT l.log_id,l.after_value FROM auth.permission_change_log l
+            JOIN auth.user_info u ON u.user_id=l.actor_user_id
+            JOIN auth.role_info r USING(role_code)
+            WHERE l.action=%s AND u.status='ACTIVE' AND u.can_review_persons AND r.can_manage_users
+            ORDER BY l.log_id""",(APPROVAL,)).fetchall()
+        pending={r["document_id"] for r in c.execute("SELECT document_id FROM rag.document_info WHERE privacy_status='REVIEW_REQUIRED'").fetchall()}
+    plans={r["after_value"]["doc_id"]:r for r in rows if r["after_value"]["doc_id"] in pending}
+    if not plans:
+        print("V7_REVIEW_NO_APPROVED_PENDING",flush=True);return
+    detector=ui.load_detector(SimpleNamespace(threads=threads,model_dir=None))
+    dense=Dense(4,threads)
+    for doc,r in sorted(plans.items()):
+        x=r["after_value"];need(x.get("confirmed") is True and x["source_hash"]==source[doc],"REVIEW_APPROVAL_DRIFT")
+        _,chunks,mapping,mentions=prepare_document(doc,raw[doc],x["typed"],x["extra_masks"],detector,key)
+        chunk=chunks[0];vector=dense.encode([plain(chunk[4])],"review_document")[0]
+        tokens=set(chunk[5])
+        for t,(l,n,_) in mapping.items():
+            if l=="address":tokens.update(region_keys(n,key))
+        with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
+            cur.execute("SELECT pg_advisory_xact_lock(738219461083)")
+            cur.execute("SELECT version_num FROM public.alembic_version");need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
+            cur.execute("SELECT status,key_fingerprint FROM auth.data_version WHERE version='v1'");need(cur.fetchall()==[("BUILDING",fingerprint(config.HMAC_KEY))],"VERSION_GUARD")
+            ui.check_sources(cur,source)
+            cur.execute("SELECT privacy_status,source_hash FROM rag.document_info WHERE document_id=%s FOR UPDATE",(doc,))
+            need(cur.fetchall()==[("REVIEW_REQUIRED",source[doc])],"REVIEW_STATE_CHANGED")
+            cur.execute("SELECT l.log_id FROM auth.permission_change_log l JOIN auth.user_info u ON u.user_id=l.actor_user_id JOIN auth.role_info r USING(role_code) WHERE l.action=%s AND l.after_value->>'doc_id'=%s AND u.status='ACTIVE' AND u.can_review_persons AND r.can_manage_users ORDER BY l.log_id DESC LIMIT 1",(APPROVAL,doc))
+            need(cur.fetchall()==[(r["log_id"],)],"REVIEW_APPROVAL_CHANGED")
+            for table in ("rag.chunks","vault.person_mention"):
+                cur.execute("SELECT count(*) FROM "+table+" WHERE doc_id=%s",(doc,));need(cur.fetchone()[0]==0,"REVIEW_ALREADY_INDEXED")
+            for t,(l,n,o) in mapping.items():
+                cur.execute("SELECT label,normalized,originals FROM vault.token_map WHERE token=%s FOR UPDATE",(t,))
+                old=cur.fetchone()
+                if old:
+                    need(old[:2]==(l,n),"REVIEW_TOKEN_COLLISION")
+                    cur.execute("UPDATE vault.token_map SET originals=%s WHERE token=%s",(sorted(set(old[2])|o),t))
+                else:cur.execute("INSERT INTO vault.token_map(token,label,normalized,originals) VALUES (%s,%s,%s,%s)",(t,l,n,sorted(o)))
+            cols=["doc_id","owner_key","role","name_token",*COLS,"source_hash","reason","start_offset","end_offset","mention_token","candidate_group_id","evidence"]
+            cur.executemany("INSERT INTO vault.person_mention("+",".join(cols)+",status,policy_version,sensitivity) VALUES ("+",".join(["%s"]*len(cols))+",'held',%s,'strict')",[tuple(Jsonb(m[k]) if k=="evidence" else m[k] for k in cols)+(POLICY,) for m in mentions])
+            cur.execute("INSERT INTO rag.chunks(chunk_id,doc_id,chunk_idx,doc_type,masked_text,tokens,mention_text,embedding) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::vector)",(*chunk[:5],sorted(tokens),chunk[6],"["+",".join(map(str,vector.tolist()))+"]"))
+            cur.execute("UPDATE rag.document_info SET privacy_status='READY',privacy_reason=%s,pipeline_version=%s,updated_at=now() WHERE document_id=%s AND privacy_status='REVIEW_REQUIRED'",(REASON_PREFIX+str(r["log_id"]),POLICY,doc))
+            need(cur.rowcount==1,"REVIEW_UPDATE_COUNT")
+            ui.check_sources(cur,source)
+        print("V7_REVIEW_INDEXED",doc,flush=True)
+    print("V7_REVIEW_APPLY_COMPLETE",len(plans),flush=True)
+
+
+def self_test():
+    assert safe_spans([{"start":1,"end":2,"label":"person","group":"1"}],3,typed=True)[0]["group"]=="1"
+    try:safe_spans([{"start":0,"end":2,"label":"person"},{"start":1,"end":3,"label":"person"}],3,typed=True)
+    except RuntimeError:pass
+    else:raise AssertionError("OVERLAP")
+    print("V7_DOCUMENT_REVIEW_SELF_TEST_PASS",flush=True)
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser();p.add_argument("--apply",action="store_true");p.add_argument("--threads",type=int,default=2);p.add_argument("--self-test",action="store_true");a=p.parse_args()
+    self_test()
+    if a.apply:
+        try:apply(a.threads)
+        except Exception as e:
+            print("V7_REVIEW_APPLY_FAILED",str(e) if type(e) is RuntimeError and str(e).replace("_","").isalnum() else type(e).__name__,flush=True)
+            raise SystemExit(1) from None
