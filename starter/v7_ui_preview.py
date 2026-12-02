@@ -228,12 +228,13 @@ def response_for(packet,us,claims,status,decisions,timing,*,local=None):
     # sanitized packet is used for display; never expose vault values or raw text.
     docs=[]
     masked_docs={d["doc_id"]:d["text"] for d in packet.get("documents",[])}
+    target_aliases={d["doc_id"]:d.get("target_aliases",[]) for d in packet.get("documents",[])}
     need(set(masked_docs)<= {d["doc_id"] for d in candidates},"DISPLAY_DOCUMENT_SCOPE")
     for d in candidates:
         label=("답변 근거 문서" if d["summary_status"]=="CITED" else
                "검색 후보 — 답변 근거로 검증되지 않음")
         snippet=masked_docs.get(d["doc_id"],"")
-        docs.append(dict(doc_id=d["doc_id"],score=None,tokens=[],masked_text=label+("\n\n[가명처리 문서]\n"+snippet if snippet else "")))
+        docs.append(dict(doc_id=d["doc_id"],score=None,tokens=[],target_aliases=target_aliases.get(d["doc_id"],[]),masked_text=label+("\n\n[가명처리 문서]\n"+snippet if snippet else "")))
     message=preview["message"]
     alias_preview=bool(claims) and all(c.get("preserve_aliases") is True for c in claims)
     if alias_preview and status=="GUARDED_SYNTHETIC_PARTIAL_ANSWER":
