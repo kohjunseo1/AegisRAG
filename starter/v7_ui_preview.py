@@ -140,6 +140,7 @@ def preload():
         need(cur.fetchone()[0]=="on","UI_SNAPSHOT_READ_ONLY")
         ready=check_sources(cur,source)
     emit("V7_UI_SQL_PREFLIGHT_PASS",isolation="repeatable read",read_only=True)
+    scope=None
     if os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1":
         from .business_admin import connection
         with connection() as conn:
@@ -150,7 +151,6 @@ def preload():
         scope=load_scope(admin,set(source),synthetic_admin=True)
         need(scope is not None and scope.allowed==set(ready),"ADMIN_FULL_SCOPE_PREFLIGHT")
         emit("V7_UI_ADMIN_SCOPE_READY",documents=len(scope.allowed),mentions=len(scope.evidence.mentions))
-        del scope
     qset=set()
     # Known evaluation queries retained only as diagnostic metadata.
     for row in read_jsonl(EVAL/"holdout_retrieval_queries.jsonl"):
@@ -180,8 +180,45 @@ def preload():
         emit("V7_UI_WARMUP_COMPLETE",peak_rss_mib=peak_rss_mib())
     MODELS["gate_prune"]=os.getenv("AEGIS_V7_GATE_PRUNE","0")=="1"
     MODELS["free_query"]=os.getenv("AEGIS_V7_FREE_QUERY","0")=="1"
+    if scope is not None:
+        conversation_preflight(scope,detector)
+        del scope
     emit("V7_UI_MODELS_READY",ce_length_bucket=MODELS["ce"].length_bucket,gate_prune=MODELS["gate_prune"],free_query=MODELS["free_query"],seconds=round(time.perf_counter()-started,3),
          query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False,peak_rss_mib=peak_rss_mib(),threads=threads,admin_preview=os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1")
+
+
+def conversation_preflight(scope,detector):
+    """Read-only regression against the actual local synthetic index and NER.
+    No HCX calls and no names, document text or values in logs. This is not an
+    end-to-end answer test; failures do not block the administrator review UI.
+    """
+    from .v7_acl_runtime import prepare_query,combine_turn_queries
+    from .v7_evidence_gate import prepare_packet
+    known={n for d,g,n in scope.evidence.mentions.values() if d in scope.allowed}
+    m=ConversationMemory();key=("startup-regression","local")
+    try:
+        # Reported synthetic reproduction, not a production routing rule.
+        for i,q in enumerate(("김민수 관련 업무","카드 관련 고객","처리 결과는?"),1):
+            base,focus,mode=m.resolve(key,q,known_names=known)
+            parts=m.parts.get(key,(base,))
+            ps=[];status="QUERY_NOT_READY"
+            for part in parts:
+                status,p=prepare_query(part,detector,scope,record_mode=True)
+                if p is None:break
+                ps.append(p)
+            packet=None
+            prep=combine_turn_queries(ps,known,record_mode=True) if len(ps)==len(parts) else None
+            if prep is not None:
+                packet=prepare_packet(prep,sorted(scope.allowed),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=True)
+                status=packet["status"]
+            if status.startswith("CLARIFY"):m.clarify(key,base,[])
+            else:m.pending.pop(key,None)
+            emit("V7_CONVERSATION_PREFLIGHT",turn=i,mode=mode,status=status,
+                 subject_in_index="김민수" in known,name_count=len(prep[3]) if prep else 0,
+                 matched_name_count=sum(n in known for n in prep[3]) if prep else 0,
+                 eligible_documents=len(packet["documents"]) if packet else 0,external_calls=0)
+    except Exception as e:
+        emit("V7_CONVERSATION_PREFLIGHT_ERROR",code=type(e).__name__,external_calls=0)
 
 
 def empty(status):
@@ -393,7 +430,7 @@ def chat(request,text,conversation_id=None):
         prepared=combine_turn_queries(prepared_parts,known_names,record_mode=allow_unresolved) if len(prepared_parts)==len(parts) else None
         # Never forward an unmasked free-form follow-up. If it adds explicit
         # entity/value/region conditions, run the same scoped search again.
-        if focus and prepared is not None:
+        if focus and prepared is not None and not (DETAIL.fullmatch(focus) or PRIVATE_DETAIL.fullmatch(focus)):
             fstatus,fp=prepare_query(focus,detector,scope,record_mode=allow_unresolved)
             if fp is None:
                 qstatus=fstatus;prepared=None
