@@ -330,6 +330,43 @@ def contains_config_secret(text):
                for k,v in env.items() if any(x in k.upper() for x in secret_names))
 
 
+
+def clarification_options(text,scope,detector,kiwi):
+    """Document candidates, NOT person identity candidates. Never return raw
+    attributes, tentative group IDs, or document text as disambiguation clues.
+    Only exact name mentions in the current authorized scope are eligible.
+    """
+    from .v7_acl_runtime import prepare_query
+    from .v7_db_retrieval import kiwi_terms
+    from .db import rag_conn
+    _,prepared=prepare_query(text,detector,scope)
+    if prepared is None or len(prepared[3])!=1 or prepared[4] or any(e["label"]!="person" for e in prepared[2]):
+        return []
+    name=prepared[3][0]
+    docs={d for d,g,n in scope.evidence.mentions.values() if n==name and d in scope.allowed}
+    if not docs:return []
+    with rag_conn() as c:
+        types=dict(c.execute("SELECT document_id,doc_type FROM rag.document_info WHERE privacy_status='READY' AND document_id=ANY(%s)",(sorted(docs),)).fetchall())
+    # Hint overlap is presentation order only; it is not role/identity proof.
+    terms=set(kiwi_terms(kiwi,prepared[0]))
+    order=sorted(types,key=lambda d:(-len(terms&set(kiwi_terms(kiwi,scope.corpus.plain[d]))),d))
+    return [dict(doc_id=d,doc_type=types[d] or "업무 문서") for d in order[:20]]
+
+
+def selected_document_packet(text,scope,detector,doc):
+    """An explicit record selection narrows one request without confirming
+    cross-document identity or bypassing a contradictory supplied anchor."""
+    from .v7_acl_runtime import prepare_query
+    from .v7_evidence_gate import prepare_packet
+    status,prepared=prepare_query(text,detector,scope)
+    if prepared is None or doc not in scope.allowed:return status,None
+    if len(prepared[3])!=1:return status,None
+    if prepared[4] or any(e["label"]!="person" for e in prepared[2]):
+        # Ownership/attribute checks still see the entire authorized scope.
+        return status,prepare_packet(prepared,[doc],scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping)
+    return status,prepare_packet(prepared,[doc],{doc},scope.corpus,scope.evidence,scope.views,scope.mapping)
+
+
 def chat(request,text,conversation_id=None):
     from fastapi import HTTPException
     from .business_admin import COOKIE
@@ -351,6 +388,11 @@ def chat(request,text,conversation_id=None):
             cookie=request.cookies.get(COOKIE,"")
             key=(user["user_id"],hashlib.sha256(cookie.encode()).hexdigest(),conversation_id)
         text,focus,conversation_mode=CONVERSATIONS.resolve(key,text)
+        if conversation_mode=="CLARIFY_INVALID_SELECTION":
+            result=empty("CLARIFY_AMBIGUOUS_PERSON")
+            result["answer"]="앞서 안내한 기록 중 하나를 선택하거나 새 질문을 시작해 주세요."
+            result["conversation_mode"]=conversation_mode
+            return result
         if conversation_mode=="NO_CONTEXT":
             result=empty("QUERY_NOT_READY")
             result["answer"]="어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요."
@@ -368,7 +410,11 @@ def chat(request,text,conversation_id=None):
         acl_seconds=time.perf_counter()-acl_start
         before=m["ce"].pairs;ce_seconds=m["ce"].seconds;ce_padding=getattr(m["ce"],"padded_tokens",0)
         ranking_start=time.perf_counter()
-        qstatus,packet=rank_scope(text,scope,detector=detector,gate_prune=m["gate_prune"],**{k:m[k] for k in ("dense","ce","kiwi","lr")})
+        selected=CONVERSATIONS.selected.get(key)
+        if selected:
+            qstatus,packet=selected_document_packet(text,scope,detector,selected)
+        else:
+            qstatus,packet=rank_scope(text,scope,detector=detector,gate_prune=m["gate_prune"],**{k:m[k] for k in ("dense","ce","kiwi","lr")})
         ranking_only_seconds=time.perf_counter()-ranking_start
         query_detector_seconds=detector.seconds
         rank_elapsed=time.perf_counter()-started
@@ -382,7 +428,15 @@ def chat(request,text,conversation_id=None):
             result=empty(packet["status"] if packet else "QUERY_NOT_READY")
             result["conversation_mode"]=conversation_mode
             result["retrieval_diagnostics"]=packet.get("retrieval_diagnostics",{}) if packet else {}
+            if packet and packet["status"].startswith("CLARIFY"):
+                options=clarification_options(text,scope,detector,m["kiwi"]) if packet["status"]=="CLARIFY_AMBIGUOUS_PERSON" else []
+                if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
+                CONVERSATIONS.clarify(key,text,[x["doc_id"] for x in options])
+                result["clarification_options"]=options
+                if options:
+                    result["answer"]="같은 이름이 여러 인물 기록에서 확인됩니다. 찾으시는 업무 기록을 선택하거나 소속·업무 관련 단서를 더 알려주세요. 아래 항목은 문서 후보이며 동일인으로 확정한 목록은 아닙니다."
             return result
+        if key is not None:CONVERSATIONS.pending.pop(key,None)
         sanitize_start=time.perf_counter()
         if focus is not None:
             packet=dict(packet,question=focused_question(packet["question"],focus))
