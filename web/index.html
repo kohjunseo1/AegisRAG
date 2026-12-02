@@ -133,6 +133,9 @@
     .top{padding:8px 0}                 /* 좁은 화면: 내 정보만 남김 */
     .top b,.top label,#info{display:none}
   }
+  #adminLink{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:4px 9px;text-decoration:none;white-space:nowrap}
+  #adminLink:hover{border-color:var(--accent)}
+  #adminLink[hidden]{display:none!important}
 </style>
 </head>
 <body>
@@ -190,7 +193,7 @@
   </aside>
 
   <section class="chat">
-    <div class="top"><b>상담 기록 찾기</b><span id="me"></span><span id="info"></span>
+    <div class="top"><b>상담 기록 찾기</b><span id="me"></span><span id="info"></span><a id="adminLink" href="/admin" hidden>관리자 페이지</a>
       <label>참고 문서
         <select id="k"><option>1</option><option>2</option><option selected>3</option><option>5</option><option>10</option></select>
       </label>
@@ -201,7 +204,7 @@
       <input id="q" placeholder="어흥이에게 물어보세요 (예: 보이스피싱 피해 접수 기록 알려줘)">
       <button id="send" type="submit">어흥!</button>
     </form>
-    <div class="note">API에는 가명처리된 텍스트만 보내고, 답변의 이름표(토큰)는 복원하지 않아요.</div>
+    <div class="note">API에는 가명처리된 텍스트만 보내고, 권한에 따라 답변의 이름표를 복원해요.</div>
   </section>
 </div>
 
@@ -335,6 +338,7 @@ async function loadMe(){
   const me = await r.json();
   if (me.must_change_password){ location.replace("/login"); return null; }  // 첫 비밀번호 변경 전
   staffCsrf = me.csrf;
+  document.getElementById("adminLink").hidden = !me.can_manage_users;
   const team = [me.team_id, me.position_code].filter(Boolean).join(" ") || "팀 미지정";
   document.getElementById("me").textContent = `👤 ${me.login_id} · ${team} · 검색: ${me.synthetic_admin_preview ? "전체 합성 READY 문서 (테스트 전용)" : (SCOPE[me.search_scope] || me.search_scope)}`;
   return me;
