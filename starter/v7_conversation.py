@@ -41,7 +41,7 @@ def person_request_scope(parts,names):
     for part in parts:
         for name in names:
             n=re.escape(name)
-            if re.search(n+r"(?:님|의|에\s*대한)?\s*(?:관련\s*)?(?:정보|신상|프로필|인적\s*사항)(?:\s|$|[?.!])",part):
+            if re.fullmatch(n+r"(?:님)?\s*[?.!]*",part) or re.search(n+r"(?:님|의|에\s*대한)?\s*(?:관련\s*)?(?:정보|신상|프로필|인적\s*사항)(?:\s|$|[?.!])",part):
                 broad=True
             match=re.search(r"(?<!\w)("+labels+r")\s+"+n+r"(?![가-힣A-Za-z0-9])|"+n+r"\s*("+labels+r")(?=$|[\s?.!]|님)",part)
             if match:role=roles[match.group(1) or match.group(2)]
@@ -73,7 +73,7 @@ def route_turn(text,base,*,pending=False,known_names=()):
     # Exact names from the already scoped local corpus are never transmitted.
     old=known_subjects(base,known_names)
     new=known_subjects(text,known_names)
-    if new and new-old:return "NEW_TOPIC"
+    if new and (new-old or any(re.fullmatch(re.escape(n)+r"(?:님)?\s*[?.!]*",text) for n in new)):return "NEW_TOPIC"
     if RETRY.fullmatch(text):return "RETRY"
     if DETAIL.fullmatch(text) or PRIVATE_DETAIL.fullmatch(text) or REFERENCE.search(text):return "DETAIL"
     if STANDALONE.search(text):return "NEW_TOPIC"
@@ -173,6 +173,8 @@ def self_test():
     assert not identity_sensitive("카드 이용한도 심사")
     assert known_subjects("가상민",["상민","가상민"])=={"가상민"}
     assert person_request_scope(["가상민 정보"],["가상민"])==(None,True)
+    assert person_request_scope(["가상민"],["가상민"])==(None,True)
+    assert route_turn("가상민","가상민 관련 업무",pending=True,known_names=["가상민"])=="NEW_TOPIC"
     assert person_request_scope(["가상민 정보","고객"],["가상민"])==("customer",True)
     assert person_request_scope(["가상민 정보","과장"],["가상민"])==("과장",True)
     assert person_request_scope(["가상민 이름이 나오는 문서 찾아줘"],["가상민"])==(None,False)
