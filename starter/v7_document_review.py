@@ -397,6 +397,32 @@ def check_storage():
     with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
         cur.execute(ui.READ_ONLY_SNAPSHOT)
         result=audit_storage(cur,raw,source)
+        # Read-only verification of the actual committed review decisions.
+        cur.execute("""SELECT document_id,privacy_status,privacy_reason
+            FROM rag.document_info WHERE privacy_status='REVIEW_REQUIRED'
+            OR privacy_reason LIKE 'manual_review_validated:%' ORDER BY document_id""")
+        review_docs=cur.fetchall()
+        for doc,status,reason in review_docs:
+            cur.execute("SELECT count(*),count(embedding) FROM rag.chunks WHERE doc_id=%s",(doc,))
+            chunks,embeddings=cur.fetchone()
+            cur.execute("SELECT count(*) FROM vault.person_mention WHERE doc_id=%s",(doc,))
+            mentions=cur.fetchone()[0]
+            boundary_ok=None;typed_count=None
+            if status=="READY":
+                approval_id=int(reason.split(":")[-1])
+                cur.execute("SELECT after_value FROM auth.permission_change_log WHERE log_id=%s AND action=%s",(approval_id,APPROVAL))
+                rows=cur.fetchall();need(len(rows)==1,"REVIEW_AUDIT_RECORD")
+                plan=rows[0][0]
+                need(plan["doc_id"]==doc and plan["source_hash"]==source[doc] and plan["confirmed"] is True,"REVIEW_AUDIT_PROVENANCE")
+                expected={(r["start"],r["end"]) for r in plan["typed"] if r["label"]=="person"}
+                cur.execute("SELECT start_offset,end_offset FROM vault.person_mention WHERE doc_id=%s AND mention_token IS NOT NULL",(doc,))
+                actual=set(cur.fetchall())
+                boundary_ok=actual==expected
+                need(boundary_ok and chunks==embeddings==1,"REVIEW_COMMIT_BOUNDARY_OR_INDEX")
+                typed_count=len(plan["typed"])
+            else:
+                need(chunks==embeddings==mentions==0,"REVIEW_PENDING_STORAGE")
+            print("V7_REVIEW_DOCUMENT_CHECK",json.dumps(dict(doc_id=doc,status=status,chunks=chunks,embeddings=embeddings,mention_rows=mentions,approved_spans=typed_count,person_boundaries_match=boundary_ok),sort_keys=True),flush=True)
     # Execute the identical list query as the UI with the actual web DB role.
     from .business_admin import connection
     with connection() as conn:
