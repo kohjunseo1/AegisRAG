@@ -115,5 +115,14 @@ def resolve(text,typed,meta):
 
 class ContextValidatedOnepass(ValidatedOnepass):
     def detect(self,text):
-        typed,meta=super().detect(text)
+        if isinstance(text,str) and not text.strip():
+            # Empty input has no entity spans; do not execute the encoder.
+            # Ingestion/query boundaries reject this as invalid content.
+            from .v7_onepass import apply_policy
+            from .v7_validated import finalize
+            typed,info=apply_policy(text,[])
+            typed,meta=finalize(text,typed,info,[])
+            meta.update(forward_calls=0,unmapped_non_o_uncovered_tokens=0)
+        else:
+            typed,meta=super().detect(text)
         return resolve(text,typed,meta)
