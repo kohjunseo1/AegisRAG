@@ -109,7 +109,15 @@ def review_items(text,typed,protected,events):
             if any(a<t["end"] and t["start"]<b for a,b in spans)])
         if expanded==spans:break
         spans=expanded
+    # Same V6-style nearby context, with every other protected span hidden.
+    def context(lo,hi):
+        out=[];cursor=lo
+        for a,b in merge([(max(lo,p["start"]),min(hi,p["end"])) for p in protected+events if p["start"]<hi and lo<p["end"]]):
+            out.extend((text[cursor:a],"[가림]"));cursor=b
+        out.append(text[cursor:hi])
+        return "".join(out)
     return [dict(id=str(i+1),start=a,end=b,text=text[a:b],
+        context_before=context(max(0,a-45),a),context_after=context(b,min(len(text),b+45)),
         suggested_label=next((t["label"] for t in typed if (t["start"],t["end"])==(a,b)),None))
         for i,(a,b) in enumerate(spans)]
 
@@ -138,6 +146,32 @@ def subtract_protection(protected,excluded):
             fragments=[f for x,y in fragments for f in ((x,min(y,a)),(max(x,b),y)) if f[0]<f[1]] if fragments else []
         out.extend(dict(start=a,end=b) for a,b in fragments)
     return out
+
+
+
+def approved_clear_offsets(text,jobs,records,aliases,rendered,excluded):
+    """Translate only explicitly adjudicated, unchanged raw ranges into the
+    final alias view. No global text whitelist or permission to send externally.
+    """
+    typed={(r["start"],r["end"]):r["view_token"] for r in records}
+    pieces=[];ranges=[];cursor=pos=0
+    def gap(a,b):
+        nonlocal pos
+        for x in excluded:
+            lo=max(a,x["start"]);hi=min(b,x["end"])
+            if lo<hi:ranges.append((pos+lo-a,pos+hi-a))
+        pieces.append(text[a:b]);pos+=b-a
+    for job in jobs:
+        a,b=job["start"],job["end"];gap(cursor,a)
+        if job["kind"]=="hmac":
+            alias,label=aliases[typed[(a,b)]];replacement=alias+"("+label+")"
+        elif job["kind"]=="residual":replacement="[REDACTED_UNCLASSIFIED]"
+        elif job["kind"]=="role":replacement="[ROLE_REFERENCE]"
+        else:raise RuntimeError("REVIEW_REPLACEMENT_KIND")
+        pieces.append(replacement);pos+=len(replacement);cursor=b
+    gap(cursor,len(text))
+    need("".join(pieces)==rendered,"REVIEW_OFFSET_PROJECTION")
+    return ranges
 
 
 def prepare_document(doc,row,typed,extra,detector,key,*,excluded=()):
@@ -182,9 +216,15 @@ def prepare_document(doc,row,typed,extra,detector,key,*,excluded=()):
     from .v7_answer_replay import inspect_scan, SECRET
     mp={t:(l,n) for t,(l,n,_) in mapping.items()}
     ev=Evidence([(r["doc_id"],r["mention_token"],r["candidate_group_id"],r["name_token"],r["evidence"]) for r in mentions],mp,{doc})
-    alias_text,_,_=render_doc(doc,view,ev,mp,1)
+    alias_text,aliases,_=render_doc(doc,view,ev,mp,1)
     need(not SECRET.search(text),"REVIEW_SECRET")
-    ok,_,rep=inspect_scan(alias_text,detector)
+    ok,spans,rep=inspect_scan(alias_text,detector)
+    if not ok and excluded and rep["reason"]=="PROTECTION_SPANS" and not rep.get("unmapped"):
+        cleared=approved_clear_offsets(text,p.replacement_intervals,records,aliases,alias_text,excluded)
+        # Human adjudication can resolve the exact false-positive span in
+        # local ingestion. Any new, overlapping, or unmapped detection fails.
+        # The normal chat external-egress scan still runs independently.
+        ok=bool(spans) and all(any(x<=a<b<=y for x,y in cleared) for a,b in spans)
     need(ok,"REVIEW_RESIDUAL_RESCAN_"+rep["reason"])
     return docs,chunks,mapping,mentions
 
@@ -387,7 +427,7 @@ def apply(threads):
     dense=Dense(4,threads)
     for doc,r in sorted(plans.items()):
         x=r["after_value"];need(x.get("confirmed") is True and x["source_hash"]==source[doc],"REVIEW_APPROVAL_DRIFT")
-        _,chunks,mapping,mentions=prepare_document(doc,raw[doc],x["typed"],x["extra_masks"],detector,key)
+        _,chunks,mapping,mentions=prepare_document(doc,raw[doc],x["typed"],x["extra_masks"],detector,key,excluded=x.get("excluded",[]))
         chunk=chunks[0];vector=dense.encode([plain(chunk[4])],"review_document")[0]
         tokens=set(chunk[5])
         for t,(l,n,_) in mapping.items():
@@ -420,6 +460,8 @@ def self_test():
     assert len(items)==1 and items[0]["text"]=="업무"
     final,excluded=review_choices(text,typed,masks,events,{"1":"NOT_PII"})
     assert final==typed and subtract_protection(masks,excluded)==[dict(start=0,end=3)]
+    assert items[0]["context_before"]=="[가림] "
+    assert approved_clear_offsets(text,[dict(start=0,end=3,kind="hmac")],[dict(start=0,end=3,view_token="t")],{"t":("[D1_P1]","인물")},"[D1_P1](인물) 업무 접수",excluded)==[(12,14)]
     assert review_choices(text,typed,masks,events,{"1":"person"})[0][-1]["label"]=="person"
     try:review_choices(text,typed,masks,events,{})
     except RuntimeError:pass
