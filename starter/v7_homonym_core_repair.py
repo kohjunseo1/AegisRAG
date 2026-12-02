@@ -457,6 +457,7 @@ def anchored_graph(groups,names,attrs,links,scores,local_pairs,facts,negative,mo
             for m in ms:anchors[m].add(attrs[v])
     for m in anchors:anchors[m].update(facts[m]["direct"])
     out=[];diag=Counter();uncertain=set()
+    speaker_groups,_,_=context_repair(groups,names,attrs,links,scores,local_pairs,facts,negative,"speaker")
     for g in groups:
         hard={p for p in negative if set(p)<=g}
         org=set();contact=set();address=set()
@@ -468,9 +469,8 @@ def anchored_graph(groups,names,attrs,links,scores,local_pairs,facts,negative,mo
             if disjoint(anchors[x],anchors[y],"address") and not anchors[x]&anchors[y]:address.add(p)
         # Preserve the previously successful speaker-only repair path exactly.
         if hard or not(org or (contact and address)):
-            gg,ll,dd=context_repair([g],{m:names[m] for m in g},attrs,
-                {v:ms for v,ms in links.items() if set(ms)<=g},scores,local_pairs,facts,negative,"speaker") if hard and all(
-                    not(set(ms)&g) or set(ms)<=g for ms in links.values()) else ([set(g)],{}, {})
+            gg=[set(q) for q in speaker_groups if q&g] if hard else [set(g)]
+            need(all(q<=g for q in gg) and set().union(*gg)==g,"SPEAKER_SUBPARTITION")
             out.extend(gg);diag["speaker_groups"]+=bool(hard)
             continue
         active=set(org)
