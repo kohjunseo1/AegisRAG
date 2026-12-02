@@ -52,7 +52,7 @@ def render_doc(doc, view, evidence, mapping, number):
     return text,aliases,owners
 
 
-def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping):
+def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping, *, allow_unresolved_mentions=False):
     """Local preview for document-scoped answers. Never an authorization decision."""
     _,question,manifest,names,regions=prepared
     need(len(selected)==len(set(selected)) and set(selected)<=allowed,"RANK_SCOPE")
@@ -68,6 +68,7 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
     if not selected:return stop("NO_RETRIEVAL")
     if len(names)>1:return stop("CLARIFY_MULTIPLE_TARGETS")
     group=None
+    unresolved=False
     name=None
     if names:
         name=names[0]
@@ -92,8 +93,13 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
                 if (corpus.index.get(value,set())&allowed)-owned_docs:
                     return stop("CLARIFY_ANCHOR_SHARED_OR_UNASSIGNED")
                 possible &= hits
-        if len(possible)!=1:return stop("CLARIFY_AMBIGUOUS_PERSON")
-        group=next(iter(possible))
+        if len(possible)!=1:
+            # A name mention search is not identity resolution. Only the opt-in
+            # service record route may proceed, without any value/region anchor.
+            if not allow_unresolved_mentions or attrs or regions:return stop("CLARIFY_AMBIGUOUS_PERSON")
+            unresolved=True
+            packet["unresolved_mentions"]=True
+        else:group=next(iter(possible))
     # Preserve the retrieval result. Build a separate evidence list limited to
     # documents satisfying explicit conditions. Never use inferred group
     # membership to manufacture an attribute or a cross-document fact.
@@ -102,7 +108,7 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
         if any(d not in corpus.index.get(t,set()) for _,t in attrs):continue
         if any(d not in corpus.regions.get(t,set()) for t in regions):continue
         target={m for m,(doc,g,n) in evidence.mentions.items()
-                if doc==d and g==group and n==name} if name else set()
+                if doc==d and (unresolved or g==group) and n==name} if name else set()
         if name and not target:continue
         if name and attrs:
             # Every explicit value must have direct, local, compatible ownership.
@@ -167,6 +173,11 @@ def self_test():
     views={"A":p+" 업무 "+v,"B":q+" 업무"}
     prep=("","검색인물1 업무",[],["가상민"],())
     assert prepare_packet(prep,["A","B"],{"A","B"},c,ev,views,mp)["status"]=="CLARIFY_AMBIGUOUS_PERSON"
+    records=prepare_packet(prep,["A","B"],{"A","B"},c,ev,views,mp,allow_unresolved_mentions=True)
+    assert records["status"]=="LOCAL_CONTEXT_READY" and records["unresolved_mentions"]
+    assert [d["target_aliases"] for d in records["documents"]]==[["[D1_P1]"],["[D2_P1]"]]
+    assert not records["identity_confirmed"] and not records["restore_authorized"]
+    assert prepare_packet(prep,["A"],{"A","B"},c,ev,views,mp,allow_unresolved_mentions=True)["unresolved_mentions"]
     prep=("","검색인물1 전화번호 업무",[{"label":"phone_number","token":v}],["가상민"],())
     x=prepare_packet(prep,["B","A"],{"A","B"},c,ev,views,mp)
     assert x["status"]=="LOCAL_CONTEXT_READY" and [d["doc_id"] for d in x["documents"]]==["A"]
