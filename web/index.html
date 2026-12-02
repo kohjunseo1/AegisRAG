@@ -272,6 +272,9 @@ function row(who, html){
 // 오른쪽 채팅에 넣을 답변 (LLM 답변은 그대로 표시)
 function answerHtml(res){
   shown = res.restored || {};
+  const tm = res.timing || {};
+  const timingText = Number.isFinite(tm.total_seconds) ? `처리 시간 ${tm.total_seconds.toFixed(1)}초 (검색 ${(tm.retrieval_seconds || 0).toFixed(1)}초 · 답변 ${(tm.answer_seconds || 0).toFixed(1)}초)` : '';
+  const restoreNote = res.restore_status === 'RESTORE_NOT_RELEASED' ? '<div class="meta">복원 검증을 통과하지 못해 개인정보는 가명 상태로 표시합니다.</div>' : '';
   const docs = res.docs || [], qt = new Set(res.query_tokens || []);
   const list = docs.map((d, i) => {
     const hit = (d.tokens || []).some(t => qt.has(t));
@@ -282,7 +285,7 @@ function answerHtml(res){
   }).join("");
   const tokens = [...qt].map(t => chips(t)).join(" ") || "표시된 문서별 검색 대상을 확인하세요.";
   const body = res.answer ? br(chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")) : "LLM 키가 없어서 답변 대신 찾은 자료만 보여드려요.";
-  return `<span class="who">🦁 어흥이</span>${body}
+  return `<span class="who">🦁 어흥이</span>${body}${restoreNote}${timingText ? `<div class="meta">${esc(timingText)}</div>` : ""}
     <span class="tail">💡 주황색 이름표는 개인정보를 숨긴 표시예요.${Object.keys(shown).length ? " 초록색은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 거예요." : ""}</span>
     <details><summary>어흥이가 찾은 자료 보기 (${docs.length}건)</summary>
       <div class="meta">가명처리된 질문: ${chips(res.masked_query, !res.synthetic_preview)}</div>
@@ -299,7 +302,7 @@ function shortLine(res){
 
 const conversationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,"0")).join("");
 async function ask(text){
-  text = text.trim(); if (!text) return;
+  text = text.trim(); if (!text || send.disabled) return;
   row("me", esc(text)); q.value = ""; send.disabled = true;
   think(pick(WAIT));
   try {
