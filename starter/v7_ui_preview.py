@@ -418,6 +418,17 @@ def chat(request,text,conversation_id=None):
         before=m["ce"].pairs;ce_seconds=m["ce"].seconds;ce_padding=getattr(m["ce"],"padded_tokens",0)
         ranking_start=time.perf_counter()
         selected=CONVERSATIONS.selected.get(key)
+        if conversation_mode=="CLARIFY_REPLY":
+            from .v7_acl_runtime import prepare_query
+            _,refined=prepare_query(text,detector,scope)
+            old=set(CONVERSATIONS.pending.get(key,()))
+            exact={d for d,g,n in scope.evidence.mentions.values() if refined is not None
+                   and len(refined[3])==1 and n==refined[3][0] and d in scope.allowed}
+            if refined is None or len(refined[3])!=1 or (old and not old&exact):
+                result=empty("CLARIFY_AMBIGUOUS_PERSON")
+                result["answer"]="추가 단서만으로 대상을 확정하기 어렵습니다. 기존 기록을 선택하거나 새 질문을 시작해 주세요."
+                result["conversation_mode"]=conversation_mode
+                return result
         if selected:
             qstatus,packet=selected_document_packet(text,scope,detector,selected)
         elif conversation_mode=="DETAIL":
