@@ -72,6 +72,7 @@
   </form>
   <div class="note">API에는 가명처리된 텍스트만 전송되며, 허용된 답변 값만 서버에서 복원합니다.</div>
 </div>
+<script src="/chat-assets/v7_history.js"></script>
 <script>
 // 예시 질문: 실제 이름·전화번호 같은 개인정보 원문을 화면에 두지 않도록 일반 질문만 씁니다.
 const EXAMPLES = ["카드 이용한도 상향 심사 결과 알려줘", "신용카드 신규 발급 심사 메모 정리해줘", "보이스피싱 피해 접수 기록 알려줘"];
@@ -110,10 +111,11 @@ function answerHtml(res){
     <div class="meta">가명처리된 질의: ${chips(res.masked_query, !res.synthetic_preview)}</div>
     <div class="meta">질의 토큰: ${[...qt].map(t => chips(t)).join(" ") || "표시된 문서별 검색 대상을 확인하세요."}</div>${list}</details>`;
 }
-const conversationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,"0")).join("");
+let conversationId = newConversationId();
 async function ask(text){
   text = text.trim(); if (!text || send.disabled) return;
   row("me", esc(text)); q.value = ""; send.disabled = true;
+  if(window.V7_HISTORY_ENABLED){rememberActive();historyControls(true)}
   const t = row("bot", '<span class="dots"><span></span><span></span><span></span></span>');
   try {
     const r = await fetch("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"},
@@ -122,7 +124,7 @@ async function ask(text){
     row("bot", res.error ? esc(friendly(res.error)) : answerHtml(res));
   } catch (e) {
     t.remove(); row("bot", '<span class="muted">서버에 연결하지 못했습니다. uvicorn 실행 여부를 확인하세요.</span>');
-  } finally { send.disabled = false; q.focus(); }
+  } finally { if(window.V7_HISTORY_ENABLED){await historyAfterTurn();historyControls(false)} send.disabled = false; q.focus(); }
 }
 document.getElementById("f").addEventListener("submit", e => { e.preventDefault(); ask(q.value); });
 const ex = document.getElementById("examples");
@@ -157,9 +159,12 @@ document.getElementById("logout").onclick = async () => {
     if (!staffCsrf) await loadMe();
     await fetch("/api/logout", {method: "POST", headers: {"X-CSRF-Token": staffCsrf}});
   } catch {}
+  if(window.V7_HISTORY_ENABLED){try{sessionStorage.removeItem(HISTORY_KEY)}catch{} log.replaceChildren();shown={}}
   location.replace("/login");
 };
-loadMe();
+if(window.V7_HISTORY_ENABLED)send.disabled=true;
+loadMe().then(async me=>{try{await initHistory(me)}finally{if(me)send.disabled=false}});
+window.addEventListener("pageshow",e=>{if(window.V7_HISTORY_ENABLED&&e.persisted)location.reload()});
 </script>
 </body>
 </html>
