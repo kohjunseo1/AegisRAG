@@ -354,6 +354,10 @@ def prepare_from_detection(text, typed, meta, *, hmac_key, include_vault_records
             return Prepared(REVIEW,"detector_review")
         if unmapped:
             return Prepared(REVIEW,"unmapped_non_o")
+        # Preserve the original validation above, then allow only the exact
+        # context-confirmed P1 exclusions. Uncertain and typed spans remain protected.
+        from .v7_protection_policy import effective_masks
+        masks=effective_masks(text,typed,meta)
         # Every typed entity is a label-scoped VALUE token, not a person ID.
         # Every remaining mask position is redacted, including audit candidates.
         gate=dict(decision=READY,entities=spans,entities_for_pseudonymization=spans,
@@ -367,6 +371,8 @@ def prepare_from_detection(text, typed, meta, *, hmac_key, include_vault_records
         return Prepared(BLOCKED,"local_preparation_failed")
 
 def prepare(text, detector, *, hmac_key, include_vault_records=False):
+    if not isinstance(text,str) or not text.strip():
+        return Prepared(BLOCKED,"invalid_text")
     try:
         typed,meta=detector.detect(text)
     except Exception:
