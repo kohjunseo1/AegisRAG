@@ -76,8 +76,9 @@ def _review_kind(events):
 def _rebuild(text,typed,meta,key):
     # Preserve the entire original protection union. Never fake a new model
     # receipt, unmask an audit span or approve egress.
+    from .v7_protection_policy import effective_masks
     return pseudonymize_local(text,dict(decision=READY,entities=typed,
-        entities_for_pseudonymization=typed,mask_intervals=meta["mask_intervals"],
+        entities_for_pseudonymization=typed,mask_intervals=effective_masks(text,typed,meta),
         redaction_intervals=[]),hmac_key=key,include_vault_records=True)
 
 def _plan(text,typed,meta,key,lookup,region_lookup):
@@ -142,6 +143,8 @@ def prepare_query(text,typed,meta,*,key,lookup,region_lookup=lambda _:False):
         return QueryDecision("ERROR","query_processing_failed",MESSAGES["error"])
 
 def from_detector(text,detector,*,key,lookup,region_lookup=lambda _:False):
+    if not isinstance(text,str) or not text.strip():
+        return QueryDecision("INVALID_INPUT","invalid_text",MESSAGES["invalid"])
     try:typed,meta=detector.detect(text)
     except Exception:return QueryDecision("ERROR","detector_failed",MESSAGES["error"])
     return prepare_query(text,typed,meta,key=key,lookup=lookup,region_lookup=region_lookup)
