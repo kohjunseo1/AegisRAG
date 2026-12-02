@@ -176,7 +176,8 @@ def inspect_scan(text,detector):
     if not probe.strip():
         return False,[],dict(reason="NO_SEMANTIC_TEXT",typed=0,masks=0,reviews=0,unmapped=0)
     typed,meta=detector.detect(probe)
-    masks=meta["mask_intervals"]
+    from .v7_protection_policy import effective_masks
+    masks=effective_masks(probe,typed,meta)
     reviews=meta["review_events"]
     unmapped=meta.get("unmapped_non_o_uncovered_tokens",1)
     need(type(unmapped) is int and unmapped>=0,"INVALID_SCAN_METADATA")
