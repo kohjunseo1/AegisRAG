@@ -139,8 +139,42 @@ def gate_self_test():
     print("V7_EVIDENCE_GATE_SELF_TEST_PASS",flush=True)
 
 
+
+def audit_local_claims(decisions,detected,key,ready,reference,persons):
+    """Occurrence ownership evaluation, not query subject or answer accuracy.
+    Reference was developed on A187; evaluate only after decisions are frozen."""
+    from . import v7_reer_eval as V
+    require(V.sha(persons)==V.PERSON_SHA,"PERSON_GOLD_HASH")
+    ref=json.loads(V.locate_reference(reference).read_text())
+    require(ref["document_sha256"]==V.DOC_SHA and ref["person_gold_sha256"]==V.PERSON_SHA,"REFERENCE_SOURCE")
+    pg={str(x["id"]):x["persons"] for x in V.jsonl(persons)}
+    truth={scoped(key,"mention",[d,ready[d],e["start"],e["end"]]):e["person_id"]
+           for d in ready for e in pg[d]}
+    owner={}
+    for row in ref["rows"]:
+        d=str(row["doc_id"])
+        if d not in ready:continue
+        local={(e["start"],e["end"]):e["person_id"] for e in pg[d]}
+        for e in row["attributes"]:
+            v=scoped(key,"attribute_occurrence",[d,ready[d],e["label"],e["start"],e["end"]])
+            ps={local[tuple(m)] for m in e["owner_mentions"]} if e["status"]=="PERSON_ASSOCIATED" else set()
+            require(len(ps)==1 if e["status"]=="PERSON_ASSOCIATED" else not ps,"REFERENCE_OWNER")
+            owner[v]=next(iter(ps)) if ps else None
+    counts=Counter();bad=[]
+    for q,r in decisions.items():
+        for d in r["decisions"]:
+            for c in d["local_claim_candidates"]:
+                v=c["occurrence_ref"];pid=owner.get(v)
+                correct=pid is not None and all(truth.get(m)==pid for m in c["mention_refs"])
+                counts["correct" if correct else "incorrect"]+=1
+                if not correct:bad.append(dict(query=q,document_id=d["document_id"],label=c["label"]))
+    n=sum(counts.values())
+    return dict(evaluated_claim_occurrences=n,correct=counts["correct"],incorrect=counts["incorrect"],
+                precision=counts["correct"]/n if n else None,incorrect_locators=bad,
+                ownership_reference="A187_PROVISIONAL",query_subject_gold_tested=False)
+
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--out',type=Path);p.add_argument('--batch',type=int,default=4);p.add_argument('--threads',type=int,default=4);p.add_argument('--model-dir',type=Path);p.add_argument('--snapshot',type=Path,default=Path.home()/'aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json');p.add_argument('--documents',type=Path,default=Path.home()/'AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl');p.add_argument('--self-test',action='store_true');p.add_argument('--handoff',type=Path);a=p.parse_args();gate_self_test()
+    p=argparse.ArgumentParser();p.add_argument('--out',type=Path);p.add_argument('--batch',type=int,default=4);p.add_argument('--threads',type=int,default=4);p.add_argument('--model-dir',type=Path);p.add_argument('--snapshot',type=Path,default=Path.home()/'aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json');p.add_argument('--documents',type=Path,default=Path.home()/'AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl');p.add_argument('--self-test',action='store_true');p.add_argument('--handoff',type=Path);p.add_argument('--reference',type=Path);a=p.parse_args();gate_self_test()
     if a.self_test:return
     require(a.handoff and a.handoff.is_file(),'HANDOFF_REQUIRED')
     require(a.out and not a.out.exists() and a.out.resolve().is_relative_to((Path.home()/'aegis_private_audit').resolve()),'OUTPUT_REQUIRED_OR_EXISTS');require(a.batch>0 and a.threads>0,'BAD_ARGS');os.umask(0o077)
@@ -237,7 +271,12 @@ def main():
     by_state=Counter(r["identity_state"] for r in decisions.values())
     provisional={q:[e["document_id"] for e in r["decisions"] if e["tier"]=="PRIMARY" and e["partial_condition"]] for q,r in decisions.items()}
     lost={q:sorted((set(before[q])-set(strict[q]))&set(trace[q]["relevant_doc_ids"])) for q in before}
-    result=dict(development_only=True,db_writes=False,external_model_calls=False,live_acl_tested=False,
+    try:
+        claim_audit=audit_local_claims(decisions,detected,key,ready,a.reference,root/'holdout_persons_gold.jsonl')
+    except RuntimeError as e:
+        if str(e)!="OWNERSHIP_REFERENCE_NOT_FOUND_USE_REFERENCE":raise
+        claim_audit=dict(tested=False,reason="OWNERSHIP_REFERENCE_NOT_FOUND")
+    result=dict(local_claim_ownership_audit=claim_audit,development_only=True,db_writes=False,external_model_calls=False,live_acl_tested=False,
         semantic_relevance_gate_tested=False,answer_quality_tested=False,restore_tested=False,multi_turn_tested=False,
         document_status=status_counts,document_preserved=before==after,
         before=aggregate(before,trace),after=aggregate(after,trace),
