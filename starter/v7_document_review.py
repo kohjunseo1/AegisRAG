@@ -127,14 +127,33 @@ def review_choices(text,typed,protected,events,choices):
     need(bool(items),"REVIEW_NO_SUSPECT_SPANS")
     need(isinstance(choices,dict) and set(choices)=={x["id"] for x in items},"REVIEW_ALL_CHOICES_REQUIRED")
     final=[t for t in typed if not any(t["start"]<x["end"] and x["start"]<t["end"] for x in items)]
-    excluded=[]
+    excluded=[];edited=[]
     for x in items:
-        label=choices[x["id"]]
+        decision=choices[x["id"]]
+        # Legacy exact-span decisions remain valid; new UI sends explicit offsets.
+        if isinstance(decision,str):decision=dict(label=decision,start=x["start"],end=x["end"])
+        need(isinstance(decision,dict),"REVIEW_CHOICE")
+        label=decision.get("label");a,b=decision.get("start"),decision.get("end")
         need(isinstance(label,str) and label in {*LABEL_COL,"NOT_PII","MASK"},"REVIEW_LABEL")
-        span=dict(start=x["start"],end=x["end"])
-        if label=="NOT_PII":excluded.append(span)
-        elif label!="MASK":final.append(dict(span,label=label))
-    return safe_spans(final,len(text),typed=True),excluded
+        need(type(a) is int and type(b) is int and 0<=a<b<=len(text) and bool(text[a:b].strip()),"REVIEW_OFFSET")
+        # A boundary correction must overlap the original item and must not
+        # silently overwrite another adjudication or an unaffected typed span.
+        need(a<x["end"] and x["start"]<b,"REVIEW_RANGE_DISJOINT")
+        need(not any(y["id"]!=x["id"] and a<y["end"] and y["start"]<b for y in items),"REVIEW_RANGE_CONFLICT")
+        need(not any(a<t["end"] and t["start"]<b for t in final),"REVIEW_RANGE_CONFLICT")
+        need(not any(a<y["end"] and y["start"]<b for y in edited),"REVIEW_RANGE_CONFLICT")
+        span=dict(start=a,end=b);edited.append(span)
+        # Nonselected portions of a corrected suspect are explicitly classified
+        # NOT_PII by the reviewer, never globally whitelisted.
+        for lo,hi in ((x["start"],min(a,x["end"])),(max(b,x["start"]),x["end"])):
+            if lo<hi:excluded.append(dict(start=lo,end=hi))
+        if label=="NOT_PII":
+            need((a,b)==(x["start"],x["end"]),"REVIEW_NOT_PII_WHOLE")
+            excluded.append(span)
+        elif label=="MASK":
+            need((a,b)==(x["start"],x["end"]),"REVIEW_MASK_WHOLE")
+        else:final.append(dict(span,label=label))
+    return safe_spans(final,len(text),typed=True),safe_spans(excluded,len(text))
 
 
 def subtract_protection(protected,excluded):
@@ -269,15 +288,15 @@ def review_detail(doc:str,request:Request):
     except Exception:
         raise HTTPException(409,"탐지 결과를 안전하게 검토할 수 없습니다.") from None
     items=review_items(text,typed,masks,events)
-    # Only suspect text is unmasked in this response. Other detected spans
-    # remain protected; surrounding context is deliberately not returned raw.
-    return JSONResponse(dict(doc_id=doc,source_hash=source[doc],items=items),headers={"Cache-Control":"no-store"})
+    # Explicitly authorized local synthetic reviewer only; never sent to HCX.
+    # Original is read from the immutable local corpus, not stored in RAG DB.
+    return JSONResponse(dict(doc_id=doc,source_hash=source[doc],text=text,items=items),headers={"Cache-Control":"no-store"})
 
 
 class Approve(BaseModel):
     doc_id:str=Field(min_length=1,max_length=40)
     source_hash:str=Field(min_length=64,max_length=64)
-    choices:dict[str,str]
+    choices:dict[str,str | dict]
     confirmed:bool=False
 
 
@@ -475,6 +494,14 @@ def self_test():
     assert items[0]["context_before"]=="[가림] "
     assert approved_clear_offsets(text,[dict(start=0,end=3,kind="hmac")],[dict(start=0,end=3,view_token="t")],{"t":("[D1_P1]","인물")},"[D1_P1](인물) 업무 접수",excluded)==[(12,14)]
     assert review_choices(text,typed,masks,events,{"1":"person"})[0][-1]["label"]=="person"
+    sample="가상민이 문의"
+    t=[dict(start=0,end=4,label="person")]
+    fixed,clear=review_choices(sample,t,t,t,{"1":dict(start=0,end=3,label="person")})
+    assert fixed==[dict(start=0,end=3,label="person")] and clear==[dict(start=3,end=4)]
+    assert subtract_protection(t,clear)==[dict(start=0,end=3)]
+    try:review_choices(sample,t,t,t,{"1":dict(start=5,end=7,label="person")})
+    except RuntimeError:pass
+    else:raise AssertionError("DISJOINT_REVIEW_RANGE")
     try:review_choices(text,typed,masks,events,{})
     except RuntimeError:pass
     else:raise AssertionError("REVIEW_INCOMPLETE")
