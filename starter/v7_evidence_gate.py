@@ -52,7 +52,44 @@ def render_doc(doc, view, evidence, mapping, number):
     return text,aliases,owners
 
 
-def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping, *, allow_unresolved_mentions=False):
+def mention_roles(evidence,views,allowed,name):
+    """Read only scoped, provisional role observations. Adjacent role/title
+    fallback uses the exact mention marker, never arbitrary nearby persons.
+    Neither role nor title is proof of identity.
+    """
+    from .v7_person_profile import profile,TITLES
+    out={}
+    for m,(doc,g,n) in evidence.mentions.items():
+        if doc not in allowed or n!=name:continue
+        roles=set();ranks=set()
+        p=getattr(evidence,"profiles",{}).get(m,{})
+        roles.update(v for v in p.get("role",()) if v in ("staff","customer"))
+        ranks.update(v for v in p.get("rank",()) if v in TITLES)
+        view=views.get(doc,"")
+        for hit in re.finditer(re.escape(m),view):
+            x=profile(view,hit.start(),hit.end())
+            roles.update(x["role"]);ranks.update(x["rank"])
+        if ranks:roles.add("staff")
+        out[m]=(roles if len(roles)==1 else set(),ranks if len(ranks)==1 else set())
+    return out
+
+
+def role_matches(info,role):
+    roles,ranks=info
+    return role in roles or (role in ranks and roles=={"staff"})
+
+
+def role_options(infos):
+    options=[]
+    if any("customer" in roles for roles,ranks in infos.values()):options.append("고객")
+    if any("staff" in roles for roles,ranks in infos.values()):
+        ranks=sorted({r for roles,rs in infos.values() if "staff" in roles for r in rs})
+        options.append("직원"+(" ("+", ".join(ranks)+")" if ranks else ""))
+    if any(not roles for roles,ranks in infos.values()):options.append("역할 미확인 기록")
+    return options
+
+
+def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping, *, allow_unresolved_mentions=False, role_filter=None, require_person_choice=False):
     """Local preview for document-scoped answers. Never an authorization decision."""
     _,question,manifest,names,regions=prepared
     need(len(selected)==len(set(selected)) and set(selected)<=allowed,"RANK_SCOPE")
@@ -70,12 +107,25 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
     group=None
     unresolved=False
     name=None
+    role_targets=None
     if names:
         name=names[0]
         exact={g for d,g,n in evidence.mentions.values() if d in allowed and n==name}
         aliases={g for d,g,n in evidence.mentions.values() if d in allowed and n!=name and suffix(n,name)}
         if not exact:return stop("CLARIFY_NAME_NOT_EXACT")
         possible=exact|aliases
+        infos=mention_roles(evidence,views,allowed,name) if (require_person_choice or role_filter) else {}
+        if role_filter and not attrs and not regions and allow_unresolved_mentions:
+            role_targets={m for m,v in infos.items() if role_matches(v,role_filter)}
+            if not role_targets:
+                packet["role_options"]=role_options(infos)
+                return stop("CLARIFY_ROLE_NOT_FOUND")
+            # This selects documented roles, NOT an identity group. Unknown
+            # roles and other same-name persons do not enter the target set.
+            possible={evidence.mentions[m][1] for m in role_targets}
+        if require_person_choice and len(possible)!=1 and role_targets is None and not anchors:
+            packet["role_options"]=role_options(infos)
+            return stop("CLARIFY_AMBIGUOUS_PERSON")
         if anchors:
             for label,value in sorted(anchors):
                 hits=set();owned_docs=set()
@@ -96,7 +146,9 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
         if len(possible)!=1:
             # A name mention search is not identity resolution. Only the opt-in
             # service record route may proceed, without any value/region anchor.
-            if not allow_unresolved_mentions or attrs or regions:return stop("CLARIFY_AMBIGUOUS_PERSON")
+            if not allow_unresolved_mentions or attrs or regions:
+                packet["role_options"]=role_options(infos)
+                return stop("CLARIFY_AMBIGUOUS_PERSON")
             unresolved=True
             packet["unresolved_mentions"]=True
         else:group=next(iter(possible))
@@ -108,7 +160,7 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
         if any(d not in corpus.index.get(t,set()) for _,t in attrs):continue
         if any(d not in corpus.regions.get(t,set()) for t in regions):continue
         target={m for m,(doc,g,n) in evidence.mentions.items()
-                if doc==d and (unresolved or g==group) and n==name} if name else set()
+                if doc==d and (unresolved or g==group) and n==name and (role_targets is None or m in role_targets)} if name else set()
         if name and not target:continue
         if name and attrs:
             # Every explicit value must have direct, local, compatible ownership.
@@ -138,6 +190,7 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
     # The strict mask-complement view is only a local preview; it is not an
     # independent PII re-scan or a permission to send the text to a provider.
     need(not RESERVED.search(question) and not ALIAS.search(question),"QUERY_MARKER")
+    if role_targets is not None:packet["role_scoped"]=True
     packet["question"]=question
     packet["status"]="LOCAL_CONTEXT_READY"
     return packet
