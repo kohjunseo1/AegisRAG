@@ -208,6 +208,7 @@
   </section>
 </div>
 
+<script src="/chat-assets/v7_history.js"></script>
 <script>
 // 갈기 (원 12개)
 document.getElementById("mane").innerHTML = Array.from({length:12}, (_, i) => {
@@ -300,10 +301,11 @@ function shortLine(res){
   return first.length > 70 ? first.slice(0, 68) + "…" : first;
 }
 
-const conversationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,"0")).join("");
+let conversationId = newConversationId();
 async function ask(text){
   text = text.trim(); if (!text || send.disabled) return;
   row("me", esc(text)); q.value = ""; send.disabled = true;
+  if(window.V7_HISTORY_ENABLED){rememberActive();historyControls(true)}
   think(pick(WAIT));
   try {
     const r = await fetch("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"},
@@ -322,7 +324,7 @@ async function ask(text){
     }
   } catch (e) {
     await say("어흥… 서버에 연결하지 못했어요. 터미널에서 uvicorn이 켜져 있는지 봐 주세요!", "sad");
-  } finally { send.disabled = false; q.focus(); }
+  } finally { if(window.V7_HISTORY_ENABLED){await historyAfterTurn();historyControls(false)} send.disabled = false; q.focus(); }
 }
 
 document.getElementById("f").addEventListener("submit", e => { e.preventDefault(); ask(q.value); });
@@ -362,9 +364,12 @@ document.getElementById("logout").onclick = async () => {
     if (!staffCsrf) await loadMe();
     await fetch("/api/logout", {method: "POST", headers: {"X-CSRF-Token": staffCsrf}});
   } catch {}
+  if(window.V7_HISTORY_ENABLED){try{sessionStorage.removeItem(HISTORY_KEY)}catch{} log.replaceChildren();shown={}}
   location.replace("/login");
 };
-loadMe();
+if(window.V7_HISTORY_ENABLED)send.disabled=true;
+loadMe().then(async me=>{try{await initHistory(me)}finally{if(me)send.disabled=false}});
+window.addEventListener("pageshow",e=>{if(window.V7_HISTORY_ENABLED&&e.persisted)location.reload()});
 </script>
 </body>
 </html>
