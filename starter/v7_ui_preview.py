@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
-from .v7_record_lookup import local_record_lookup, mention_inventory
+from .v7_record_lookup import local_record_lookup, mention_inventory, explicit_status_term, literal_status_lookup
 from .v7_typed_records import complaint_records
 from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question, private_detail_kind, identity_sensitive, known_subjects, DETAIL, PRIVATE_DETAIL, person_request_scope
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
@@ -404,6 +404,8 @@ def chat(request,text,conversation_id=None):
         if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         acl_seconds=time.perf_counter()-acl_start
         known_names=tuple(sorted({n for d,g,n in scope.evidence.mentions.values() if d in scope.allowed}))
+        literal_term=explicit_status_term(text)
+        if literal_term:CONVERSATIONS.discard(key)
         previous=CONVERSATIONS.entries.get(key,("",0))[0]
         previous_subjects=set(CONVERSATIONS.subjects.get(key,()))
         text,focus,conversation_mode=CONVERSATIONS.resolve(key,text,known_names=known_names)
@@ -413,7 +415,7 @@ def chat(request,text,conversation_id=None):
             return result
         if contains_config_secret(text) or (focus and contains_config_secret(focus)):
             return empty("QUERY_NOT_READY")
-        required_names=(previous_subjects or known_subjects(previous,known_names)) if conversation_mode in ("REFINE","DETAIL","RETRY") else known_subjects(text,known_names)
+        required_names=set() if literal_term else (previous_subjects or known_subjects(previous,known_names)) if conversation_mode in ("REFINE","DETAIL","RETRY") else known_subjects(text,known_names)
         allow_unresolved=not identity_sensitive(text) and not identity_sensitive(focus)
         before=m["ce"].pairs;ce_seconds=m["ce"].seconds;ce_padding=getattr(m["ce"],"padded_tokens",0)
         ranking_start=time.perf_counter()
@@ -483,6 +485,8 @@ def chat(request,text,conversation_id=None):
             result=empty(packet["status"] if packet else "QUERY_NOT_READY")
             result["conversation_mode"]=conversation_mode
             result["retrieval_diagnostics"]=packet.get("retrieval_diagnostics",{}) if packet else {}
+            if packet and packet.get("literal_status_inventory") and not packet["literal_status_inventory"]["total"]:
+                result["answer"]="현재 조회 가능한 색인에서 해당 업무 표현이 확인된 문서를 찾지 못했습니다. 원본에 없는지, 가명처리 과정에서 가려졌는지는 이 검색만으로 확정할 수 없습니다."
             if packet and packet["status"].startswith("CLARIFY"):
                 if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
                 CONVERSATIONS.clarify(key,text,[])
@@ -525,7 +529,7 @@ def chat(request,text,conversation_id=None):
             if local is None and packet.get("region_inventory"):
                 from .v7_region_lookup import region_inventory
                 local=region_inventory(us)
-            local=local or mention_inventory(packet["question"],us) or local_record_lookup(packet["question"],us)
+            local=local or literal_status_lookup(packet,us) or mention_inventory(packet["question"],us) or local_record_lookup(packet["question"],us)
             # Historical domain-specific adapter is opt-in only; evaluate
             # the general answer path with the default configuration.
             if local is None and os.getenv("AEGIS_V7_TYPED_RECORDS","0")=="1":
