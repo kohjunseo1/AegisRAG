@@ -182,9 +182,33 @@ def preload():
     MODELS["free_query"]=os.getenv("AEGIS_V7_FREE_QUERY","0")=="1"
     if scope is not None:
         conversation_preflight(scope,detector)
+        status_index_audit(scope,source)
         del scope
     emit("V7_UI_MODELS_READY",ce_length_bucket=MODELS["ce"].length_bucket,gate_prune=MODELS["gate_prune"],free_query=MODELS["free_query"],seconds=round(time.perf_counter()-started,3),
          query_allowlist=len(qset),hcx_enabled=hcx_config_check()["ready"],restoration=False,peak_rss_mib=peak_rss_mib(),threads=threads,admin_preview=os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1")
+
+
+def status_index_audit(scope,source):
+    """Read-only synthetic ingestion loss audit, not a runtime search source.
+    Compare context-confirmed public status occurrences in immutable originals
+    and existing indexed views. Never read entity labels/Gold, log raw text,
+    modify rows, or send originals to an external API.
+    """
+    from collections import Counter
+    from .v7_record_lookup import status_spans
+    lost=Counter();affected=0
+    for row in read_jsonl(EVAL/"holdout_labeled.jsonl"):
+        doc=str(row["id"])
+        if doc not in scope.allowed:continue
+        raw=row["text"]
+        need(hashlib.sha256(raw.encode()).hexdigest()==source[doc],"STATUS_AUDIT_SOURCE_DRIFT")
+        before=Counter(w for a,b,w in status_spans(raw))
+        after=Counter(w for a,b,w in status_spans(scope.views[doc]))
+        diff=before-after
+        if diff:affected+=1;lost.update(diff)
+    emit("V7_STATUS_INDEX_AUDIT",documents=len(scope.allowed),affected_documents=affected,
+         missing_status_occurrences=sum(lost.values()),term_counts=dict(sorted(lost.items())),
+         writes=False,external_calls=0)
 
 
 def conversation_preflight(scope,detector):
