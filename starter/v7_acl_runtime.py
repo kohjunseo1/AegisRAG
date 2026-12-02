@@ -252,7 +252,8 @@ def prepare_query(text,detector,scope,*,record_mode=False):
     proj=project(text,dec.output,cap.meta,key=key,query=True,region_lookup=c.regions.__contains__)
     regs=tuple(sorted(set(dec.region_keys)|set(proj.region_keys)))
     m=local_search_manifest(m,proj)
-    masks=cap.meta["mask_intervals"]
+    from .v7_protection_policy import effective_masks
+    masks=effective_masks(text,cap.typed,cap.meta)
     qplain=" ".join("".join(" " if any(e["start"]<=j<e["end"] for e in masks) else ch
                            for j,ch in enumerate(text)).split())
     qm=marked_view(text,{"mask_intervals":masks,"entities":cap.typed},names)
