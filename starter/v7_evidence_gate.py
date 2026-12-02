@@ -89,7 +89,21 @@ def role_options(infos):
     return options
 
 
-def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping, *, allow_unresolved_mentions=False, role_filter=None, require_person_choice=False):
+def direct_owner_witnesses(evidence, doc, attrs, target=None):
+    """Joint explicit-value conditions must have a single local mention witness.
+    A provisional graph group or a shared name is not an ownership witness.
+    Keep ambiguous multi-owner links as hypotheses, not positive conjunctions.
+    """
+    choices=[]
+    for lab,t in attrs:
+        found={ms[0] for (d,l,_,_),(v,ms) in evidence.occurrences.items()
+               if d==doc and (l,v)==(lab,t) and len(ms)==1
+               and (target is None or ms[0] in target)}
+        choices.append(found)
+    return set.intersection(*choices) if choices else set()
+
+
+def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping, *, allow_unresolved_mentions=False, role_filter=None, require_person_choice=False, mention_bound=False):
     """Local preview for document-scoped answers. Never an authorization decision."""
     _,question,manifest,names,regions=prepared
     need(len(selected)==len(set(selected)) and set(selected)<=allowed,"RANK_SCOPE")
@@ -115,7 +129,7 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
         if not exact:return stop("CLARIFY_NAME_NOT_EXACT")
         possible=exact|aliases
         infos=mention_roles(evidence,views,allowed,name) if (require_person_choice or role_filter) else {}
-        if role_filter and not attrs and not regions and allow_unresolved_mentions:
+        if role_filter and (mention_bound or (not attrs and not regions and allow_unresolved_mentions)):
             role_targets={m for m,v in infos.items() if role_matches(v,role_filter)}
             if not role_targets:
                 packet["role_options"]=role_options(infos)
@@ -123,6 +137,9 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
             # This selects documented roles, NOT an identity group. Unknown
             # roles and other same-name persons do not enter the target set.
             possible={evidence.mentions[m][1] for m in role_targets}
+            if mention_bound and not allow_unresolved_mentions and not attrs and not regions and len(role_targets)>1:
+                packet["role_options"]=role_options(infos)
+                return stop("CLARIFY_AMBIGUOUS_PERSON")
         observed_roles={r for roles,_ in infos.values() for r in roles}
         exact_mentions={m for m,(d,g,n) in evidence.mentions.items() if d in allowed and n==name}
         exact_docs={evidence.mentions[m][0] for m in exact_mentions}
@@ -175,7 +192,11 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
             if any(not any(doc==d and (l,v)==(lab,t) and set(ms)<=target
                            for (doc,l,_,_),(v,ms) in evidence.occurrences.items())
                    for lab,t in attrs):continue
-        if not name and len(attrs)>1:
+        if mention_bound and len(attrs)>1:
+            witnesses=direct_owner_witnesses(evidence,d,attrs,target if name else None)
+            if len(witnesses)!=1:continue
+            if name:target=witnesses
+        if not mention_bound and not name and len(attrs)>1:
             # Multiple values may belong to different people in the same doc.
             sets=[]
             for lab,t in attrs:
