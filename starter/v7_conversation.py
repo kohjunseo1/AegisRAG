@@ -5,7 +5,7 @@ from collections import OrderedDict
 
 ID=re.compile(r"[A-Za-z0-9_-]{16,80}\Z")
 RETRY=re.compile(r"(?:이제\s*)?(?:다시|한\s*번\s*더)\s*(?:검색|조회|알려|보여|확인|답변)(?:해)?(?:\s*(?:줘|주세요|봐|줄래))?\s*[?.!]*\Z")
-DETAIL=re.compile(r"(?:그\s*(?:건|고객|기록|문서)(?:의|은|는)?\s*)?(?:적용일|승인일|처리일|접수일|신청일|발급일|날짜|처리\s*상태|심사\s*결과|승인\s*여부|변경\s*한도|기존\s*한도|금액|연회비(?:\s*문의)?)(?:은|는|이|가|도)?\s*(?:언제(?:야|인가요)?|얼마(?:야|인가요)?|어떻게\s*됐(?:어|나요)|뭐(?:야|예요)|알려\s*(?:줘|주세요)|어때|[?])?\s*[?.!]*\Z")
+DETAIL=re.compile(r"(?:그\s*(?:건|고객|기록|문서)(?:의|은|는)?\s*)?(?:적용일|승인일|처리일|접수일|신청일|발급일|날짜|(?:처리|심사|진행|업무|접수|조치|신청|검토)\s*(?:상태|결과)|결과|상태|승인\s*여부|변경\s*한도|기존\s*한도|금액|연회비(?:\s*문의)?)(?:은|는|이|가|도)?\s*(?:언제(?:야|인가요)?|얼마(?:야|인가요)?|어떻게\s*됐(?:어|나요)|뭐(?:야|예요)|알려\s*(?:줘|주세요)|어때|[?])?\s*[?.!]*\Z")
 
 
 # These are schema-level field names, not dataset-specific business rules.
@@ -48,10 +48,13 @@ def route_turn(text,base,*,pending=False,known_names=()):
 
 class ConversationMemory:
     def __init__(self,limit=128,ttl=1800):
-        self.limit=limit;self.ttl=ttl;self.entries=OrderedDict();self.pending={};self.citations={};self.subjects={}
+        self.limit=limit;self.ttl=ttl;self.entries=OrderedDict();self.pending={};self.citations={};self.subjects={};self.parts={};self.last_status={}
 
     def discard(self,key):
-        self.entries.pop(key,None);self.pending.pop(key,None);self.citations.pop(key,None);self.subjects.pop(key,None)
+        self.entries.pop(key,None);self.pending.pop(key,None);self.citations.pop(key,None);self.subjects.pop(key,None);self.parts.pop(key,None);self.last_status.pop(key,None)
+
+    def record_status(self,key,status):
+        if key is not None and key in self.entries:self.last_status[key]=status
 
     def record_subjects(self,key,names):
         if key is not None and key in self.entries:self.subjects[key]=frozenset(names)
@@ -63,6 +66,7 @@ class ConversationMemory:
         if key is None:return
         now=time.monotonic() if now is None else now
         self.entries[key]=(base,now);self.entries.move_to_end(key)
+        self.parts.setdefault(key,(base,))
         self.pending[key]=frozenset(docs);self.citations.pop(key,None)
         while len(self.entries)>self.limit:self.discard(next(iter(self.entries)))
 
@@ -86,6 +90,7 @@ class ConversationMemory:
                     combined=base+"\n추가 조건: "+text
                     if len(combined)>2000:return base,None,"NO_CONTEXT"
                     self.entries[key]=(combined,now)
+                    self.parts[key]=(*self.parts.get(key,(base,)),text)
                     self.citations.pop(key,None)
                     return combined,None,"REFINE"
                 self.entries[key]=(base,now)
@@ -93,6 +98,7 @@ class ConversationMemory:
         if mode=="NEW_TOPIC" and key is not None:
             self.discard(key)
             self.entries[key]=(text,now);self.entries.move_to_end(key)
+            self.parts[key]=(text,)
             while len(self.entries)>self.limit:self.discard(next(iter(self.entries)))
         return text,None,mode
 
@@ -120,7 +126,9 @@ def self_test():
     assert mode=="REFINE" and "가상민" in base and "카드 관련 고객" in base
     c.record_subjects(a,["가상민"])
     c.record_citations(a,["H1"])
+    assert c.parts[a]==("가상민 관련 업무","카드 관련 고객")
     assert c.resolve(a,"승인 여부는?",2)[2]=="DETAIL" and c.citations[a]==("H1",)
+    assert c.resolve(a,"처리 결과는?",2)[2]=="DETAIL"
     assert c.resolve(a,"그 사람 전화번호도 알려줘",3)[2]=="DETAIL"
     assert c.resolve(a,"신규 발급 심사 메모 정리해줘",4)[2]=="NEW_TOPIC" and a not in c.citations and a not in c.subjects
     c.clarify(a,"가상민 관련 업무",[],4)
