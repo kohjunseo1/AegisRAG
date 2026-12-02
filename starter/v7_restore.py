@@ -109,6 +109,8 @@ def restore_response(request,user,scope,packet,claims,units,response,*,admin,sou
         response["restored_documents"]=sorted(docs & document_ids)
         response["restore_status"]="RESTORED"
         response["restore_policy"]=levels
+        # Internal only; server history wrapper removes this before HTTP output.
+        response["_history_restore_audit"]=dict(docs=sorted(docs),tokens=sorted(set(tokens.values())),levels={v["kind"]:v["level"] for v in out.values()})
     except Exception as exc:
         # Log bounded stage/code only, never raw values or exception messages.
         code=str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r"RESTORE_[A-Z_]{1,80}",str(exc)) else getattr(exc,"sqlstate",None)
