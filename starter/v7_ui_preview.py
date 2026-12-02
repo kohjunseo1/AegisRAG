@@ -380,7 +380,7 @@ def chat(request,text,conversation_id=None):
         packet,reports=sanitize_packet(packet,detector,document_wise=True)
         sanitize_seconds=time.perf_counter()-sanitize_start
         if packet is None:return empty("INPUT_RESCAN_REVIEW")
-        us=units(packet,whole_lines=os.getenv("AEGIS_V7_EVIDENCE_FIRST","0")=="1");claims=[];decisions={};attempts=0;trace=[];reject={};reviews=[];selection_audit={}
+        us=units(packet,whole_lines=os.getenv("AEGIS_V7_EVIDENCE_FIRST","0")=="1");claims=[];decisions={};attempts=0;trace=[];reject={};reviews=[];selection_audit={};diag={}
         if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         def attempt():
             nonlocal attempts
