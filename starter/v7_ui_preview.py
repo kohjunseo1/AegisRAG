@@ -368,6 +368,9 @@ def chat(request,text,conversation_id=None):
         if focus is None:
             from .v7_exact_lookup import exact_value_inventory
             local=exact_value_inventory(packet["question"],us) if packet.get("exact_inventory") else None
+            if local is None and packet.get("region_inventory"):
+                from .v7_region_lookup import region_inventory
+                local=region_inventory(us)
             local=local or mention_inventory(packet["question"],us) or local_record_lookup(packet["question"],us)
             # Historical domain-specific adapter is opt-in only; evaluate
             # the general answer path with the default configuration.
