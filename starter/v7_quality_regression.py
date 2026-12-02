@@ -52,7 +52,8 @@ def summarize(rows):
     natural_rows=[dict(row,summary_ids=sorted({c["doc_id"] for c in row.get("answer_citations",[]) if c.get("source_type")=="HCX_VERIFIED_SUMMARY"} or (set(row.get("citation_ids",[])) if row.get("status") in {"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER"} else set()))) for row in rows]
     times=sorted(row["elapsed_seconds"] for row in rows)
     answer_count=sum(row.get("status") in ANSWER_STATES and bool(row.get("citation_ids")) for row in rows)
-    checks=dict(no_http_errors=all(not row.get("error") for row in rows),
+    provider_errors=[row for row in rows if str(row.get("status","")).startswith("HCX_HTTP_") or any(str(k).startswith("HCX_HTTP_") for k in row.get("answer_diagnostics",{}).get("rejection_counts",{}))]
+    checks=dict(no_http_errors=all(not row.get("error") for row in rows) and not provider_errors,
                 all_answered=answer_count==len(rows),
                 context_ok=all(row.get("context_ok") is True for row in rows),
                 candidate_recall=retrieval["recall"]>=.95,
@@ -61,7 +62,7 @@ def summarize(rows):
                 citation_f1=citations["f1"]>=.90,
                 complete_documents=citations["complete_rate"]>=.85,
                 fact_probe_rate=bool(facts) and sum(facts)/len(facts)>=.90)
-    return dict(retrieval=retrieval,citations=citations,answered=answer_count,
+    return dict(retrieval=retrieval,citations=citations,answered=answer_count,provider_error_queries=len(provider_errors),
                 natural_answered=sum(row.get("status") in {"GUARDED_SYNTHETIC_ANSWER","GUARDED_SYNTHETIC_PARTIAL_ANSWER"} and bool(row.get("citation_ids")) for row in rows),
                 hybrid_answered=sum(row.get("status")=="GROUNDED_HYBRID_ANSWER" and bool(row.get("citation_ids")) for row in rows),
                 natural_citations=metrics(natural_rows,"summary_ids"),
@@ -92,7 +93,10 @@ def main():
     p.add_argument("--self-test",action="store_true")
     p.add_argument("--all",action="store_true",help="Evaluate all 88 historical queries")
     p.add_argument("--cases",nargs="+",help="Evaluate selected query IDs")
+    p.add_argument("--stop-on-rate-limit",action="store_true",help="Save partial report and stop rather than repeatedly calling a throttled provider")
+    p.add_argument("--interval",type=float,default=0,help="Minimum idle seconds between evaluation queries")
     a=p.parse_args();self_test()
+    if not 0<=a.interval<=120:p.error("--interval must be between 0 and 120")
     if a.self_test:return
     import requests
     from . import v7_ui_preview as ui
@@ -145,14 +149,22 @@ def main():
                     candidate_recall=result.get("candidate_recall"),citation_precision=result.get("citation_precision"),
                     citation_recall=result.get("citation_recall"),fact_checks=result.get("fact_checks"),
                     elapsed_seconds=result["elapsed_seconds"],error=result.get("error"))
+            if a.stop_on_rate_limit and (result.get("status")=="HCX_HTTP_429" or "HCX_HTTP_429" in result.get("answer_diagnostics",{}).get("rejection_counts",{})):
+                ui.emit("V7_QUALITY_STOP_RATE_LIMIT",completed=len(rows),requested=len(qids))
+                break
+            if a.interval and qid!=qids[-1]:time.sleep(a.interval)
     summary=summarize(rows)
+    summary["requested_queries"]=len(qids)
+    summary["evaluated_queries"]=len(rows)
+    summary["evaluation_complete"]=len(rows)==len(qids)
+    if len(rows)!=len(qids):summary["provisional_numeric_pass"]=False
     from collections import Counter
     ready_rows=[dict(r,expected_ids=r["ready_expected_ids"]) for r in rows if r["ready_expected_ids"]]
     summary["ready_only_positive_queries"]=dict(queries=len(ready_rows),retrieval=metrics(ready_rows,"candidate_ids"),citations=metrics(ready_rows,"citation_ids"))
     summary["status_counts"]=dict(Counter(r.get("status") or "ERROR" for r in rows))
     summary["answer_mode_counts"]=dict(Counter(r.get("answer_mode") or "NONE" for r in rows))
     summary["pending_gold_queries"]=sum(bool(r["pending_expected_ids"]) for r in rows)
-    summary["fact_probe_scope"]="partial; regex probes cover only selected questions, not semantic accuracy"
+    summary["fact_probe_scope"]="partial; regex probes measure selected fact coverage, not sufficiency for the actual query or semantic accuracy"
     report=dict(schema="v7_quality_regression_v2",scope="selected_development_queries" if a.cases else "historical_development_full88" if a.all else "historical_development_Q004_Q023",independent_test=False,
                 db_writes=False,summary=summary,rows=rows)
     path=ui.AUDIT/"e2e_runtime"/("quality_regression_"+str(time.time_ns())+".json")
