@@ -9,7 +9,17 @@ DETAIL=re.compile(r"(?:그\s*(?:건|고객|기록|문서)(?:의|은|는)?\s*)?(?
 
 class ConversationMemory:
     def __init__(self,limit=128,ttl=1800):
-        self.limit=limit;self.ttl=ttl;self.entries=OrderedDict()
+        self.limit=limit;self.ttl=ttl;self.entries=OrderedDict();self.pending={};self.selected={}
+
+    def discard(self,key):
+        self.entries.pop(key,None);self.pending.pop(key,None);self.selected.pop(key,None)
+
+    def clarify(self,key,base,docs,now=None):
+        if key is None:return
+        now=time.monotonic() if now is None else now
+        self.entries[key]=(base,now);self.entries.move_to_end(key)
+        self.pending[key]=frozenset(docs);self.selected.pop(key,None)
+        while len(self.entries)>self.limit:self.discard(next(iter(self.entries)))
 
     def resolve(self,key,text,now=None):
         """Return retrieval query, optional focused question and context mode.
@@ -18,7 +28,24 @@ class ConversationMemory:
         """
         now=time.monotonic() if now is None else now
         for k,(_,ts) in list(self.entries.items()):
-            if now-ts>self.ttl:del self.entries[k]
+            if now-ts>self.ttl:self.discard(k)
+        if re.match(r"^새\s*질문\s*[:：]",text):
+            self.discard(key);text=re.sub(r"^새\s*질문\s*[:：]\s*","",text)
+        if key in self.pending:
+            base,_=self.entries[key]
+            match=re.fullmatch(r"문서\s+([A-Za-z0-9_-]{1,40})\s*(?:선택)?[.!?]*",text)
+            if match:
+                doc=match.group(1)
+                if doc not in self.pending[key]:return base,None,"CLARIFY_INVALID_SELECTION"
+                self.selected[key]=doc;self.pending.pop(key,None)
+                self.entries[key]=(base,now)
+                return base,None,"CLARIFY_SELECT"
+            # A response to our question cannot silently become a broad new query.
+            # Keep original subject and let the full local gate evaluate new constraints.
+            combined=base+" / 추가 조건: "+text
+            if len(combined)>2000:return base,None,"CLARIFY_INVALID_SELECTION"
+            self.entries[key]=(combined,now);self.entries.move_to_end(key)
+            return combined,None,"CLARIFY_REPLY"
         retry=bool(RETRY.fullmatch(text))
         detail=bool(DETAIL.fullmatch(text))
         if retry or detail:
@@ -27,8 +54,9 @@ class ConversationMemory:
             self.entries.move_to_end(key);self.entries[key]=(base,now)
             return base,text if detail else None,"DETAIL" if detail else "RETRY"
         if key is not None:
+            self.pending.pop(key,None);self.selected.pop(key,None)
             self.entries[key]=(text,now);self.entries.move_to_end(key)
-            while len(self.entries)>self.limit:self.entries.popitem(last=False)
+            while len(self.entries)>self.limit:self.discard(next(iter(self.entries)))
         return text,None,"NEW_TOPIC"
 
 def focused_question(masked_question,focus):
@@ -47,6 +75,16 @@ def self_test():
     assert m.resolve(a,"다시 조회해줘",16)[2]=="NO_CONTEXT"
     assert m.resolve(None,"일반 질문",17)[2]=="NEW_TOPIC"
     assert focused_question("검색인물1 업무","적용일은 언제야?").count("검색인물1")==1
+    c=ConversationMemory()
+    c.resolve(a,"가상민 관련 업무",0);c.clarify(a,"가상민 관련 업무",["H1","H2"],0)
+    base,_,mode=c.resolve(a,"카드 관련 고객.",1)
+    assert mode=="CLARIFY_REPLY" and "가상민" in base and "카드 관련 고객" in base
+    c.clarify(a,base,["H1","H2"],1)
+    assert c.resolve(b,"문서 H1 선택",2)[2]=="NEW_TOPIC"
+    assert c.resolve(a,"문서 H9 선택",2)[2]=="CLARIFY_INVALID_SELECTION"
+    assert c.resolve(a,"문서 H1 선택",3)[2]=="CLARIFY_SELECT" and c.selected[a]=="H1"
+    assert c.resolve(a,"승인 여부는?",4)[2]=="DETAIL" and c.selected[a]=="H1"
+    assert c.resolve(a,"새 질문: 다른 업무",5)[2]=="NEW_TOPIC" and a not in c.selected
     print("V7_CONVERSATION_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
