@@ -475,7 +475,12 @@ async function bindV7Detect(){
     const panel=node("div",undefined,"margin-top:16px");
     panel.append(node("p","본문 전체에서 정확한 개인정보 부분을 드래그한 뒤 해당 의심 항목의 ‘선택 범위 적용’을 누르세요. 범위를 줄이면 제외된 부분은 개인정보 아님으로 판정됩니다.","font-size:13px;color:#785e41"));
     const chars=Array.from(d.text);
-    const pre=node("pre",undefined,"white-space:pre-wrap;overflow-wrap:anywhere;max-height:440px;overflow:auto;background:#fff6e5;border:1px solid #ead6ad;border-radius:10px;padding:15px;line-height:1.8;user-select:text");
+    const wrap=node("div",undefined,"position:relative;isolation:isolate");
+    const pre=node("pre",undefined,"margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:440px;overflow:auto;background:#fff6e5;border:1px solid #ead6ad;border-radius:10px;padding:15px;line-height:1.8;user-select:text;cursor:text");
+    pre.classList.add("review-selectable");
+    const overlay=node("div",undefined,"position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:2");
+    overlay.setAttribute("aria-hidden","true");wrap.append(pre,overlay);
+    if(!document.getElementById("review-selection-style")){const style=node("style",".review-selectable::selection,.review-selectable *::selection{background:#c5e1ff;color:#102e54}");style.id="review-selection-style";document.head.append(style)}
     function drawText(){
       pre.replaceChildren();let pos=0;
       const ranges=d.items.map(i=>({...d.choices[i.id],id:i.id})).sort((a,b)=>a.start-b.start);
@@ -483,10 +488,12 @@ async function bindV7Detect(){
         if(i.start>pos)pre.append(document.createTextNode(chars.slice(pos,i.start).join("")));
         if(i.start<pos)continue;
         const color=i.label==="NOT_PII"?"#dbe9d0":i.label?"#f7c46d":"#ffdb85";
-        const m=node("mark",chars.slice(i.start,i.end).join(""),"background:"+color+";color:inherit;border-radius:3px");m.dataset.item=i.id;pre.append(m);pos=i.end;
+        const original=d.items.find(x=>x.id===i.id);
+        const changed=i.start!==original.start||i.end!==original.end;
+        const m=node("mark",chars.slice(i.start,i.end).join(""),"background:"+color+";color:inherit;border-radius:3px;"+(changed?"outline:1.5px dashed #875015;outline-offset:2px;":""));m.dataset.item=i.id;pre.append(m);pos=i.end;
       }pre.append(document.createTextNode(chars.slice(pos).join("")));
     }
-    drawText();panel.append(pre);
+    drawText();panel.append(wrap);
     const status=node("p","", "color:#92501f;font-size:13px");status.setAttribute("role","status");
     let savedSelection=null;
     function getSelectionOffsets(){
@@ -497,12 +504,30 @@ async function bindV7Detect(){
       const start=Array.from(lead.toString()).length,end=start+Array.from(r.toString()).length;
       return {start,end};
     }
-    pre.addEventListener("mouseup",()=>{savedSelection=getSelectionOffsets()});pre.addEventListener("keyup",()=>{savedSelection=getSelectionOffsets()});
+    function paintSelection(){
+      const offsets=getSelectionOffsets(),sel=window.getSelection();
+      overlay.replaceChildren();
+      if(!offsets||!sel||!sel.rangeCount)return;
+      savedSelection=offsets;
+      const r=sel.getRangeAt(0),bounds=wrap.getBoundingClientRect(),clip=pre.getBoundingClientRect();
+      for(const rect of r.getClientRects()){
+        const l=Math.max(clip.left+1,rect.left),t=Math.max(clip.top+1,rect.top),
+              right=Math.min(clip.right-1,rect.right),bottom=Math.min(clip.bottom-1,rect.bottom);
+        if(right<=l||bottom<=t)continue;
+        overlay.append(node("div",undefined,"position:absolute;left:"+(l-bounds.left-1)+"px;top:"+(t-bounds.top-1)+"px;width:"+(right-l+2)+"px;height:"+(bottom-t+2)+"px;border:1.5px dashed #1d568b;border-radius:3px;background:rgba(49,128,205,.12);box-sizing:border-box"));
+      }
+      status.textContent="선택한 범위: "+chars.slice(offsets.start,offsets.end).join("")+" · 아래에서 선택 범위 적용을 눌러 주세요.";
+    }
+    pre.addEventListener("pointerdown",()=>{savedSelection=null;overlay.replaceChildren()});
+    pre.addEventListener("pointermove",e=>{if(e.buttons&1)requestAnimationFrame(paintSelection)});
+    pre.addEventListener("mouseup",()=>paintSelection());
+    pre.addEventListener("keyup",()=>paintSelection());
+    pre.addEventListener("scroll",()=>paintSelection());
     function updateReady(){
       if(ready(d))chosen.add(id);else chosen.delete(id);
       const cb=card.querySelector('input[type="checkbox"]');if(cb){cb.disabled=busy||!ready(d);cb.checked=chosen.has(id)}
       const heading=card.querySelector("[data-review-heading]");if(heading)heading.textContent=heading.dataset.prefix+(ready(d)?"검토 완료 · 적재 대기":"검토 대기");
-      drawText();savedSelection=null;bulkState();
+      drawText();overlay.replaceChildren();savedSelection=null;bulkState();
     }
     for(const i of d.items){
       const c=d.choices[i.id];
