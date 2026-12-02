@@ -109,6 +109,48 @@ def mention_inventory(question,us):
     return dict(message="조회된 문서에서 검색 대상의 이름이 확인되는 기록 "+str(len(sources))+"건을 찾았습니다. 문서별 언급 맥락은 아래 가명처리 문서에서 확인할 수 있습니다. 이름이 등장한다는 사실만으로 해당 인물이 모든 업무를 수행했다고 판단하지 않습니다.",sources=sources)
 
 
+# Explicit literal status lookup, using the already frozen business-status
+# vocabulary rather than treating any unmatched PERSON prediction as public.
+# This is local retrieval from the sanitized index, never the source corpus.
+STATUS_LOOKUP=re.compile(
+    r"(?P<term>[가-힣]{2,8})\s*"
+    r"(?:(?:이라는|라는|이란|란)\s*(?:내용|표현|문구|단어|키워드)(?:이|가)?\s*"
+    r"(?:(?:포함(?:된|되는)|있는|나오는|들어\s*있는)\s*)?(?:(?:문서|기록|자료)(?:를|을)?\s*)?"
+    r"|(?:관련\s*)?(?:건|껀|기록|문서|자료|내역|내용)(?:를|을)?\s*)"
+    r"(?:찾아\s*(?:줘(?:봐)?|주세요|줄래)?|검색(?:해\s*(?:줘(?:봐)?|주세요))?|"
+    r"조회(?:해\s*(?:줘(?:봐)?|주세요))?|보여\s*(?:줘(?:봐)?|주세요)?)\s*[?.!]*\Z")
+
+def explicit_status_term(text):
+    from .v7_frozen import STATUS_EVENT
+    m=STATUS_LOOKUP.fullmatch(" ".join(text.split()))
+    return m.group("term") if m and STATUS_EVENT.fullmatch(m.group("term")) else None
+
+def status_spans(text,term=None):
+    from .v7_frozen import classify_nonperson
+    words=re.finditer(r"(?<![가-힣A-Za-z0-9])[가-힣]{2,8}(?![가-힣A-Za-z0-9])",text)
+    return [(m.start(),m.end(),m.group()) for m in words if (term is None or m.group()==term)
+            and classify_nonperson(text,m.start(),m.end())=="event_status_nominal"]
+
+def literal_status_lookup(packet,us):
+    """Count only context-confirmed literal occurrences already in the local
+    index. Quote IDs are optional when the independent display scan redacts
+    the original matching phrase; never fabricate a quote.
+    """
+    info=packet.get("literal_status_inventory")
+    if not info:return None
+    term=info["term"];sources=[]
+    for d in packet["documents"]:
+        ids=[u["id"] for u in us if u["doc_id"]==d["doc_id"] and status_spans(u["quote"],term)]
+        sources.append(dict(doc_id=d["doc_id"],evidence_ids=ids[:8],
+                            identity_context_ids=[],source_type="LOCAL_STATUS_MATCH"))
+    if not sources:return None
+    total=info["total"]
+    msg="현재 조회 가능한 색인에서 '"+term+"' 업무 표현이 확인된 문서 "+str(total)+"건을 찾았습니다."
+    if total>len(sources):msg+=" 아래에는 "+str(len(sources))+"건을 표시합니다."
+    msg+=" 각 기록의 처리 내용과 결과는 아래 문서에서 확인하실 수 있습니다."
+    return dict(message=msg,sources=sources)
+
+
 def self_test():
     def u(i,d,q,t):return dict(id=i,doc_id=d,quote=q,target_aliases=t)
     a=[u("S1","A","분실 카드 접수 기록",["[D1_P1]"]),
@@ -139,6 +181,13 @@ def self_test():
     assert not mention_inventory_intent("검색인물1 직원이 처리한 분실 카드 접수 건 있어?")
     assert len(mention_inventory("검색인물1",a)["sources"])==2
     assert mention_inventory("검색인물1",a[:-1]) is None
+    assert explicit_status_term("미수신 껀 찾아줘봐")=="미수신"
+    assert explicit_status_term("미수신 이라는 내용 있는 문서 찾아줘")=="미수신"
+    assert explicit_status_term("미발송 관련 기록 찾아주세요")=="미발송"
+    assert explicit_status_term("가상민 문서 찾아줘") is None
+    assert explicit_status_term("미수신 고객 전화번호 찾아줘") is None
+    assert status_spans("결제 알림 미수신 (가림) | 처리 완료","미수신")
+    assert not status_spans("고객명: 미수신","미수신")
     print("V7_RECORD_LOOKUP_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
