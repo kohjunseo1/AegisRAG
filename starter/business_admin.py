@@ -188,6 +188,9 @@ def logout(request: Request):
     with connection() as conn:
         user, _ = current(request, conn, changing=True)
         conn.execute('UPDATE auth.user_info SET updated_by=user_id WHERE user_id=%s', (user['user_id'],))
+    if os.getenv('AEGIS_V7_SYNTHETIC_UI')=='1':
+        from .v7_chat_history import purge_session
+        purge_session(request,user['user_id'])
     result = JSONResponse({'ok': True})
     result.delete_cookie(COOKIE, path='/')
     return result
