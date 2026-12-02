@@ -217,7 +217,7 @@ def conversation_preflight(scope,detector):
     end-to-end answer test; failures do not block the administrator review UI.
     """
     from .v7_acl_runtime import prepare_query,combine_turn_queries
-    from .v7_evidence_gate import prepare_packet
+    from .v7_evidence_gate import prepare_packet,mention_roles
     known={n for d,g,n in scope.evidence.mentions.values() if d in scope.allowed}
     m=ConversationMemory();key=("startup-regression","local")
     try:
@@ -234,7 +234,16 @@ def conversation_preflight(scope,detector):
                 raw_documents=len(raw_ids),ready_raw_documents=len(raw_ids&scope.allowed),
                 exact_mention_documents=len(mention_ids),exact_token_documents=len(scope.corpus.names.get(name,())),
                 raw_ready_not_in_mention_index=len((raw_ids&scope.allowed)-mention_ids))
-        for i,q in enumerate(("김민수 정보","김민수","카드 관련 고객","처리 결과는?"),1):
+        # Only the known-present synthetic example tests clarification.
+        # Missing names are separate negative controls, not positive retrieval.
+        name="윤선영"
+        infos=mention_roles(scope.evidence,scope.views,scope.allowed,name)
+        emit("V7_RC0_IDENTITY_INDEX",mention_count=len(infos),
+             candidate_groups=len({g for d,g,n in scope.evidence.mentions.values() if n==name and d in scope.allowed}),
+             roles=dict(customer=sum("customer" in r for r,_ in infos.values()),
+                        staff=sum("staff" in r for r,_ in infos.values()),
+                        unknown=sum(not r for r,_ in infos.values())))
+        for i,q in enumerate((name+" 정보","고객","처리 결과는?"),1):
             base,focus,mode=m.resolve(key,q,known_names=known)
             parts=m.parts.get(key,(base,))
             ps=[];status="QUERY_NOT_READY"
@@ -251,9 +260,11 @@ def conversation_preflight(scope,detector):
             if status.startswith("CLARIFY"):m.clarify(key,base,[])
             else:m.pending.pop(key,None)
             emit("V7_CONVERSATION_PREFLIGHT",turn=i,mode=mode,status=status,
-                 subject_in_index="김민수" in known,name_count=len(prep[3]) if prep else 0,
+                 subject_in_index=name in known,name_count=len(prep[3]) if prep else 0,
                  matched_name_count=sum(n in known for n in prep[3]) if prep else 0,
-                 eligible_documents=len(packet["documents"]) if packet else 0,external_calls=0)
+                 eligible_documents=len(packet["documents"]) if packet else 0,
+                 expected_status="CLARIFY_AMBIGUOUS_PERSON" if i==1 else "LOCAL_CONTEXT_READY",
+                 passed=status==("CLARIFY_AMBIGUOUS_PERSON" if i==1 else "LOCAL_CONTEXT_READY"),external_calls=0)
     except Exception as e:
         emit("V7_CONVERSATION_PREFLIGHT_ERROR",code=type(e).__name__,external_calls=0)
 
