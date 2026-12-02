@@ -124,7 +124,14 @@ def prepare_packet(prepared, selected, allowed, corpus, evidence, views, mapping
             # roles and other same-name persons do not enter the target set.
             possible={evidence.mentions[m][1] for m in role_targets}
         observed_roles={r for roles,_ in infos.values() for r in roles}
-        if require_person_choice and (len(possible)!=1 or len(observed_roles)>1) and role_targets is None and not anchors:
+        exact_mentions={m for m,(d,g,n) in evidence.mentions.items() if d in allowed and n==name}
+        exact_docs={evidence.mentions[m][0] for m in exact_mentions}
+        # All candidate groups in this index are PROVISIONAL. A single group
+        # spanning documents is not a verified identity. Broad profile requests
+        # therefore require scope clarification even if ER merged the groups
+        # or the profile extractor failed to observe a conflicting role.
+        unverified_profile=len(exact_docs)>1 or len(exact_mentions)>1
+        if require_person_choice and (len(possible)!=1 or len(observed_roles)>1 or unverified_profile) and role_targets is None and not anchors:
             packet["role_options"]=role_options(infos)
             return stop("CLARIFY_AMBIGUOUS_PERSON")
         if anchors:
@@ -242,6 +249,14 @@ def self_test():
         assert [d["doc_id"] for d in chosen["documents"]]==[doc] and not chosen["identity_confirmed"]
     same=Evidence([("A",p,"g1","n",{}),("B",q,"g1","n",{})],mp,{"A","B"})
     assert prepare_packet(prep,["A","B"],{"A","B"},c,same,role_views,mp,allow_unresolved_mentions=True,require_person_choice=True)["status"]=="CLARIFY_AMBIGUOUS_PERSON"
+    # Regression: one provisional group and no visible role conflict.
+    # The previous implementation incorrectly answered a personal profile.
+    unknown=prepare_packet(prep,["A"],{"A","B"},c,same,views,mp,allow_unresolved_mentions=True,require_person_choice=True)
+    assert unknown["status"]=="CLARIFY_AMBIGUOUS_PERSON" and not unknown["documents"]
+    # An explicit document search remains available (not identity confirmation).
+    assert prepare_packet(prep,["A","B"],{"A","B"},c,same,views,mp,allow_unresolved_mentions=True)["status"]=="LOCAL_CONTEXT_READY"
+    # A truly single authorized mention can be searched normally.
+    assert prepare_packet(prep,["A"],{"A"},c,same,views,mp,allow_unresolved_mentions=True,require_person_choice=True)["status"]=="LOCAL_CONTEXT_READY"
     prep=("","검색인물1 전화번호 업무",[{"label":"phone_number","token":v}],["가상민"],())
     x=prepare_packet(prep,["B","A"],{"A","B"},c,ev,views,mp)
     assert x["status"]=="LOCAL_CONTEXT_READY" and [d["doc_id"] for d in x["documents"]]==["A"]
