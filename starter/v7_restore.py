@@ -1,10 +1,7 @@
-"""Synthetic V7 answer-only display restoration, never an identity decision.
-
-Use the exact request-local alias binding reconstructed from the scoped
-document view. Never restore query aliases, candidate-only documents,
-redaction markers, or values absent from the cited answer. This adapter
-is restricted to isolated synthetic staff accounts and explicit admin preview.
-Only admin may view restored aliases in cited document views.
+"""Synthetic V7 policy-scoped display restoration, never an identity decision.
+Restore displayed document aliases under fresh document ACL and field policy;
+answer aliases additionally require same-document cited support. Never restore
+query markers, unclassified redactions or raw document text.
 """
 import os
 import re
@@ -45,8 +42,8 @@ def plan(packet,scope,claims,units,answer,levels,*,document_ids=()):
         for a in ALIAS.findall(c["answer"]):
             need(a in support and a in bindings and bindings[a][0]==c["doc_id"],"RESTORE_REFERENCE_SCOPE")
             wanted.add(a)
-    # Admin-only document display is a distinct scope: already cited,
-    # locally sanitized document views, never arbitrary retrieved candidates.
+    # Document display is a separate ACL/policy decision. A search candidate
+    # is not a cited fact, but may be displayed if the document is authorized.
     wanted &= set(ALIAS.findall(answer))
     packet_docs={d["doc_id"]:d for d in packet["documents"]}
     need(document_ids<=set(packet_docs),"RESTORE_DOCUMENT_SCOPE")
@@ -71,15 +68,14 @@ def plan(packet,scope,claims,units,answer,levels,*,document_ids=()):
 
 def restore_response(request,user,scope,packet,claims,units,response,*,admin,source,fresh_scope):
     if os.getenv("AEGIS_V7_SYNTHETIC_RESTORE","0")!="1":return
-    if not claims and not (admin and response.get("answer_citations")):return
+    if not claims and not response.get("docs"):return
     from .business_admin import connection,current,restore_of,LOCK_ID
     from .v7_acl_runtime import target_guard,eligible_scope,synthetic_admin_enabled
     from psycopg.types.json import Jsonb
-    from .v7_ui_preview import FIXTURES
     target_guard()
     if admin:
         if not synthetic_admin_enabled(user):return
-    elif user.get("login_id") not in {x[0] for x in FIXTURES}:return
+    elif not eligible_scope(user):return
     # Recheck live policy under the existing policy-administration lock.
     # Audit and policy read are in the same transaction; failure never releases values.
     stage='CONNECT'
@@ -96,7 +92,9 @@ def restore_response(request,user,scope,packet,claims,units,response,*,admin,sou
             stage="ACL"
             if not fresh_scope(request,now,scope.allowed,source,synthetic_admin=admin):return
             stage="ALIAS_BINDING"
-            document_ids={c["doc_id"] for c in response.get("answer_citations",[])} if admin else set()
+            displayed={d["doc_id"] for d in response.get("docs",[]) if d.get("masked_text")}
+            document_ids=displayed & {d["doc_id"] for d in packet["documents"]}
+            need(document_ids<=scope.allowed,"RESTORE_DISPLAY_SCOPE")
             out,tokens,docs=plan(packet,scope,claims,units,response["answer"],levels,document_ids=document_ids)
             if not out:return
             stage="AUDIT_INSERT"
@@ -110,6 +108,7 @@ def restore_response(request,user,scope,packet,claims,units,response,*,admin,sou
         response["restore_authorized"]=True
         response["restored_documents"]=sorted(docs & document_ids)
         response["restore_status"]="RESTORED"
+        response["restore_policy"]=levels
     except Exception as exc:
         # Log bounded stage/code only, never raw values or exception messages.
         code=str(exc) if isinstance(exc,RuntimeError) and re.fullmatch(r"RESTORE_[A-Z_]{1,80}",str(exc)) else getattr(exc,"sqlstate",None)
