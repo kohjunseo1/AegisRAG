@@ -237,7 +237,7 @@ def bounded_identity_candidates(selected, rr4, eligible, *, name_count, limit=12
     return list(dict.fromkeys([*selected,*rr4,*sorted(eligible)]))
 
 
-def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False,allow_unresolved_mentions=False,prepared_override=None):
+def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False,allow_unresolved_mentions=False,prepared_override=None,role_filter=None,require_person_choice=False):
     """Same ranking as frozen offline runtime, with scope built before scoring."""
     import numpy as np
     from .v7_db_retrieval import Lexical,kiwi_terms
@@ -257,7 +257,7 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False,allow_unr
         # authenticated scope before spending CE compute. Keep full scope
         # for ambiguity checks, never use a subset to resolve identity.
         early=prepare_packet(prepared,dids,scope.allowed,scope.corpus,
-                             scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved_mentions)
+                             scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved_mentions,role_filter=role_filter,require_person_choice=require_person_choice)
         if early["status"]!="LOCAL_CONTEXT_READY":
             emit("V7_FAST_GATE",allowed=len(dids),eligible=0,status=early["status"])
             return status,traced(early,gate_status=early['status'],eligible_ids=[])
@@ -286,7 +286,7 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False,allow_unr
         exact=exact_record_candidates(early)
         if 0<len(exact)<=20:
             packet=prepare_packet(prepared,exact,scope.allowed,scope.corpus,
-                                  scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved_mentions)
+                                  scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved_mentions,role_filter=role_filter,require_person_choice=require_person_choice)
             need(packet["status"]=="LOCAL_CONTEXT_READY","EXACT_RECORD_SCOPE")
             emit("V7_FAST_RECORD_LOOKUP",eligible=len(eligible),matched=len(exact),ce_pairs=0)
             return status,traced(packet,route="record_match",selected_ids=exact)
@@ -299,7 +299,7 @@ def rank_scope(text,scope,*,detector,dense,ce,kiwi,lr,gate_prune=False,allow_unr
     need(all(set(r)<=scope.allowed for r in (base,rr4,selected)),"ACL_RANK_SCOPE")
     retained=bounded_identity_candidates(selected,rr4,eligible,name_count=len(prepared[3])) if os.getenv("AEGIS_V7_E2E_RECALL","0")=="1" else selected
     packet=prepare_packet(prepared,retained,scope.allowed,scope.corpus,
-                                 scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved_mentions)
+                                 scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved_mentions,role_filter=role_filter,require_person_choice=require_person_choice)
     return status,traced(packet,route="ranked",base_ids=base,rr4_ids=rr4,selected_ids=selected,retained_ids=retained,final_ids=[d["doc_id"] for d in packet["documents"]])
 
 
