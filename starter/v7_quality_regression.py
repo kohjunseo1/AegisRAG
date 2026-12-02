@@ -79,6 +79,42 @@ def summarize(rows):
                 numeric_gate=checks,provisional_numeric_pass=all(checks.values()),
                 semantic_accuracy_verified=False,manual_review_required=True)
 
+def shadow_comparison(rows):
+    """Paired comparison: same generation, with/without the semantic verdict.
+    Provider failures are explicitly separated from completed pairs.
+    """
+    observed=[r for r in rows if isinstance(r.get("first_pass_shadow"),dict) and not r["first_pass_shadow"].get("error")]
+    def provider_failure(r):
+        return str(r.get("status","")).startswith("HCX_HTTP_") or any(
+            str(k).startswith("HCX_HTTP_") for k in r.get("answer_diagnostics",{}).get("rejection_counts",{}))
+    paired=[r for r in observed if not r.get("error") and not provider_failure(r)]
+    def score(rs,first):
+        scored=[]
+        for r in rs:
+            if first:
+                sh=r["first_pass_shadow"]
+                text=sh.get("answer","");ids=sh.get("citation_ids",[])
+            else:
+                text=r.get("natural_summary_text","");ids=r.get("citation_ids",[])
+            scored.append(dict(expected_ids=r["expected_ids"],citation_ids=ids,
+                               facts=[bool(re.search(p,text,re.I)) for p in r.get("fact_patterns",[])],
+                               answer=bool(text and ids)))
+        facts=[v for r in scored for v in r["facts"]]
+        return dict(citations=metrics(scored,"citation_ids"),answered=sum(r["answer"] for r in scored),
+                    queries=len(scored),fact_probes=dict(passed=sum(facts),total=len(facts),rate=sum(facts)/len(facts) if facts else None))
+    changes=[]
+    for r in paired:
+        a=set(r["first_pass_shadow"]["citation_ids"]);b=set(r.get("citation_ids",[]));g=set(r["expected_ids"])
+        changes.append(dict(qid=r["qid"],removed_gold_ids=sorted((a-b)&g),
+                            removed_non_gold_ids=sorted((a-b)-g),added_ids=sorted(b-a),
+                            first_pass_text_changed=r["first_pass_shadow"]["answer"]!=r.get("natural_summary_text","")))
+    return dict(observed_queries=len(observed),paired_queries=len(paired),
+                unpaired_qids=[r["qid"] for r in rows if r not in paired],
+                first_pass_all_observed=score(observed,True),first_pass_paired=score(paired,True),
+                reviewed_paired=score(paired,False),changes=changes,manual_semantic_review_required=True,
+                first_pass_semantic_verified=False)
+
+
 def self_test():
     rows=[dict(expected_ids=["A"],citation_ids=["A"],candidate_ids=["A","B"],
                status="LOCAL_RECORD_LOOKUP",context_ok=True,fact_checks=[True],elapsed_seconds=2,timing={})]
@@ -86,6 +122,13 @@ def self_test():
     rows.append(dict(expected_ids=["B"],citation_ids=[],candidate_ids=["B"],fact_checks=[False],elapsed_seconds=4,error="X"))
     s=summarize(rows);assert not s["provisional_numeric_pass"] and s["citations"]["recall"]==.5
     assert s["latency"]["p95"]==4 and s["fact_probes"]["rate"]==.5
+    sh=dict(qid="Q",expected_ids=["A"],citation_ids=["A"],natural_summary_text="접수",fact_patterns=["접수"],
+            first_pass_shadow=dict(answer="접수",citation_ids=["A","B"]))
+    sc=shadow_comparison([sh])
+    assert sc["paired_queries"]==1 and sc["first_pass_paired"]["citations"]["precision"]==.5
+    assert sc["reviewed_paired"]["citations"]["precision"]==1 and sc["changes"][0]["removed_non_gold_ids"]==["B"]
+    sc=shadow_comparison([dict(sh,status="HCX_HTTP_429",citation_ids=[])])
+    assert sc["paired_queries"]==0 and sc["observed_queries"]==1
     print("V7_QUALITY_REGRESSION_SELF_TEST_PASS",flush=True)
 
 def main():
@@ -137,6 +180,7 @@ def main():
                 result["natural_summary_text"]=data.get("natural_summary_text","")
                 result["natural_fact_checks"]=[bool(re.search(pattern,result["natural_summary_text"],re.I)) for pattern in patterns]
                 result["answer_citations"]=data.get("answer_citations",[])
+                if "first_pass_shadow" in data:result["first_pass_shadow"]=data["first_pass_shadow"]
                 result["masked_documents"]=[{"doc_id":d["doc_id"],"masked_text":d.get("masked_text","")} for d in data.get("docs",[])]
                 if data.get("error"):result["error"]=data["error"][:180]
                 elif not data.get("synthetic_preview"):result["error"]="NOT_SYNTHETIC_PREVIEW"
@@ -154,6 +198,7 @@ def main():
                 break
             if a.interval and qid!=qids[-1]:time.sleep(a.interval)
     summary=summarize(rows)
+    if any("first_pass_shadow" in r for r in rows):summary["shadow_comparison"]=shadow_comparison(rows)
     summary["requested_queries"]=len(qids)
     summary["evaluated_queries"]=len(rows)
     summary["evaluation_complete"]=len(rows)==len(qids)
