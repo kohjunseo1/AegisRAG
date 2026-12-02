@@ -30,10 +30,23 @@ SENSITIVE_IDENTITY=re.compile(r"개인\s*정보|신상|실명|성명|주민(?:�
 def identity_sensitive(text):
     return bool(SENSITIVE_IDENTITY.search(text or "") or private_detail_kind(text or ""))
 
+def known_subject_spans(text,known_names):
+    """Local exact mention matching, allowing Korean grammatical particles.
+    No suffix-only name match and no match embedded inside a different word.
+    """
+    found=[]
+    for n in known_names:
+        if not n:continue
+        for m in re.finditer(re.escape(n),text,re.I):
+            a,b=m.span()
+            if a and (text[a-1].isalnum() or text[a-1]=="_"):continue
+            tail=text[b:]
+            if tail and (tail[0].isalnum() or tail[0]=="_") and not re.match(r"(?:에게서|께서|에게|으로|에서|부터|까지|이랑|하고|이나|와|과|은|는|이|가|을|를|의|도|만|님)(?:$|[^\w])",tail):continue
+            found.append((a,b,n))
+    return [x for x in found if not any(y[0]<=x[0] and x[1]<=y[1] and (y[0],y[1])!=(x[0],x[1]) for y in found)]
+
 def known_subjects(text,known_names):
-    matches={n for n in known_names if n and n in text}
-    # A shortened name inside a longer known name is not a second subject.
-    return {n for n in matches if not any(n!=m and n in m for m in matches)}
+    return {n for a,b,n in known_subject_spans(text,known_names)}
 
 def route_turn(text,base,*,pending=False,known_names=()):
     # Exact names from the already scoped local corpus are never transmitted.
