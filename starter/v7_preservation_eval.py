@@ -116,7 +116,19 @@ def self_test():
         assert not ok and all(m[a:b])
     m,ok=candidate(t,[e],meta,classify_nonperson)
     assert not ok and all(m[a:b])
-    assert not candidate("고객명: 미수신",[],dict(meta,guard_events=[]),classify_nonperson)[1]
+    # Offsets always belong to the input text, not a different fixture.
+    negative="고객명: 미수신"
+    na=negative.index("미수신");nb=na+len("미수신")
+    ne=dict(label="person",start=na,end=nb)
+    nm=dict(meta,raw_spans=[ne],mask_intervals=[ne],core_mask_intervals=[ne],
+            guard_events=[dict(ne,reason="event_status_nominal")])
+    assert classify_nonperson(negative,na,nb) is None
+    m,ok=candidate(negative,[],nm,classify_nonperson)
+    assert not ok and all(m[na:nb])
+    # Invalid coordinates still fail closed.
+    try:covered([dict(start=0,end=len(negative)+1)],len(negative))
+    except RuntimeError as exc:assert str(exc)=="INVALID_OFFSET"
+    else:raise AssertionError("INVALID_OFFSET_ACCEPTED")
     c=Counter();score(c,{("person",a,b)},[e],covered([e],len(t)),t)
     assert metrics(c)["entity"]["f1"]==1 and metrics(c)["pii_char_recall"]==1
     print("V7_PRESERVATION_SELF_TEST_PASS",flush=True)
