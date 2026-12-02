@@ -457,7 +457,7 @@ async function bindV7Detect(){
       const line=node("div",undefined,"display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap");
       const left=node("div",undefined,"display:flex;align-items:center;gap:9px");
       if(!done){const cb=node("input");cb.type="checkbox";cb.checked=chosen.has(id);cb.disabled=busy||!ready(d);cb.setAttribute("aria-label",id+" 일괄 적재 선택");cb.onchange=()=>{if(cb.checked)chosen.add(id);else chosen.delete(id);bulkState()};left.append(cb)}
-      left.append(node("strong","문서 "+id+" · "+(x.doc_type||"업무 문서")+" · "+(done?"적재 완료":ready(d)?"검토 완료 · 적재 대기":"검토 대기")));line.append(left);
+      const heading=node("strong","문서 "+id+" · "+(x.doc_type||"업무 문서")+" · "+(done?"적재 완료":ready(d)?"검토 완료 · 적재 대기":"검토 대기"));heading.dataset.reviewHeading="1";heading.dataset.prefix="문서 "+id+" · "+(x.doc_type||"업무 문서")+" · ";left.append(heading);line.append(left);
       if(!done){
         const b=node("button",opened.has(id)?"접기":"본문 전체 보기");b.type="button";b.className="ghostBtn";b.disabled=busy;
         b.onclick=async()=>{if(busy)return;if(opened.has(id)){opened.delete(id);render();return}if(!drafts.has(id)){b.disabled=true;b.textContent="불러오는 중…";try{const data=await liveApi("/api/v7-review/"+encodeURIComponent(id));if(!alive())return;drafts.set(id,{...data,choices:Object.fromEntries(data.items.map(i=>[i.id,{start:i.start,end:i.end,label:""}]))});}catch(e){results.set(id,errorText(e));render();return}}opened.add(id);render()};
@@ -478,9 +478,12 @@ async function bindV7Detect(){
     const pre=node("pre",undefined,"white-space:pre-wrap;overflow-wrap:anywhere;max-height:440px;overflow:auto;background:#fff6e5;border:1px solid #ead6ad;border-radius:10px;padding:15px;line-height:1.8;user-select:text");
     function drawText(){
       pre.replaceChildren();let pos=0;
-      for(const i of [...d.items].sort((a,b)=>a.start-b.start)){
+      const ranges=d.items.map(i=>({...d.choices[i.id],id:i.id})).sort((a,b)=>a.start-b.start);
+      for(const i of ranges){
         if(i.start>pos)pre.append(document.createTextNode(chars.slice(pos,i.start).join("")));
-        const m=node("mark",chars.slice(i.start,i.end).join(""),"background:#ffdb85;color:inherit;border-radius:3px");m.dataset.item=i.id;pre.append(m);pos=i.end;
+        if(i.start<pos)continue;
+        const color=i.label==="NOT_PII"?"#dbe9d0":i.label?"#f7c46d":"#ffdb85";
+        const m=node("mark",chars.slice(i.start,i.end).join(""),"background:"+color+";color:inherit;border-radius:3px");m.dataset.item=i.id;pre.append(m);pos=i.end;
       }pre.append(document.createTextNode(chars.slice(pos).join("")));
     }
     drawText();panel.append(pre);
@@ -498,7 +501,8 @@ async function bindV7Detect(){
     function updateReady(){
       if(ready(d))chosen.add(id);else chosen.delete(id);
       const cb=card.querySelector('input[type="checkbox"]');if(cb){cb.disabled=busy||!ready(d);cb.checked=chosen.has(id)}
-      bulkState();
+      const heading=card.querySelector("[data-review-heading]");if(heading)heading.textContent=heading.dataset.prefix+(ready(d)?"검토 완료 · 적재 대기":"검토 대기");
+      drawText();savedSelection=null;bulkState();
     }
     for(const i of d.items){
       const c=d.choices[i.id];
@@ -513,7 +517,7 @@ async function bindV7Detect(){
       select.onchange=()=>{c.label=select.value;if(["NOT_PII","MASK"].includes(c.label)){c.start=i.start;c.end=i.end;show()}updateReady()};
       const apply=node("button","선택 범위 적용");apply.type="button";apply.className="ghostBtn";apply.disabled=busy;apply.onmousedown=e=>e.preventDefault();
       apply.onclick=()=>{const r=getSelectionOffsets()||savedSelection;if(!r||r.start>=i.end||r.end<=i.start||!chars.slice(r.start,r.end).join("").trim()){status.textContent="본문에서 해당 의심 부분과 겹치는 정확한 범위를 먼저 드래그해 주세요.";return}
-        if(d.items.some(j=>j.id!==i.id&&r.start<j.end&&j.start<r.end)){status.textContent="다른 의심 항목과 겹치는 범위는 지정할 수 없습니다.";return}
+        if(d.items.some(j=>j.id!==i.id&&((r.start<j.end&&j.start<r.end)||(r.start<d.choices[j.id].end&&d.choices[j.id].start<r.end)))){status.textContent="다른 의심 항목과 겹치는 범위는 지정할 수 없습니다.";return}
         c.start=r.start;c.end=r.end;if(["NOT_PII","MASK"].includes(c.label)){c.label="";select.value=""}show();status.textContent="범위를 수정했습니다. 제외된 부분과 유형을 확인해 주세요.";updateReady()};
       const reset=node("button","원래 범위");reset.type="button";reset.className="ghostBtn";reset.disabled=busy;reset.onclick=()=>{c.start=i.start;c.end=i.end;show();updateReady()};
       block.append(select,apply,reset);panel.append(block);
