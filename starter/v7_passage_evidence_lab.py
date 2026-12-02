@@ -369,9 +369,12 @@ def best_passages(passage_scores,passages,indices,names):
     for d,ix in indices.items():
         target=[i for i in ix if any(n==v or suffix(v,n) for n in names for v in passages[i][1])]
         # A local name mention is a relevance hint, never proof of ownership.
-        # Keep context-only views as a candidate; choose the best semantic view.
-        best=max(ix,key=lambda i:(float(passage_scores[i]),i in target,-i))
-        scores[d]=float(passage_scores[best]);views[d]=passages[best][0]
+        # Use the global passage max for recall; for the CE view prefer a
+        # name-bearing window only when its semantic score is near that max.
+        best=max(ix,key=lambda i:(float(passage_scores[i]),-i))
+        near=[i for i in target if float(passage_scores[i])>=float(passage_scores[best])-.03]
+        view=max(near,key=lambda i:(float(passage_scores[i]),-i)) if near else best
+        scores[d]=float(passage_scores[best]);views[d]=passages[view][0]
     return scores,views
 
 def group_balanced_prefix(prior,cond,k,groups_by_doc):
@@ -449,6 +452,11 @@ def extra_test():
     require(group_balanced_prefix(["a","b","c"],lambda d:(1,),2,g)==["a","c"],"GROUP_BALANCE")
     require(rank_with_ce(["a","b","c"],["a","c"],{"a":0,"c":1},lambda d:(1,))==["c","b","a"],"RANK_SLOTS")
     require(boundaries(["a","b","c"],{"a":.9,"b":.89,"c":.5},{}, "name",True)["DENSE_GAP"]==["a","b","c"],"PROVISIONAL_PROTECT")
+    views=[("context",set()),("named",{"name"}),("other",{"name"})]
+    ps,chosen=best_passages([.80,.79,.70],views,{"D":[0,1,2]},["name"])
+    require(ps["D"]==.80 and chosen["D"]=="named","NEAR_NAME_WINDOW")
+    ps,chosen=best_passages([.80,.70,.60],views,{"D":[0,1,2]},["name"])
+    require(chosen["D"]=="context","SEMANTIC_WINDOW_FALLBACK")
     print("V7_PASSAGE_SELECTION_SELF_TEST_PASS",flush=True)
 
 
@@ -559,6 +567,8 @@ def main():
                 if g in registry.pending:continue
                 for d in registry.docs[g]&allowed:group_map[d].add(g)
         passage_extra=passage_times[q]+time.perf_counter()-t0
+        components[q]=dict(query_prep_ms=query_prep[q]*1000,dense_query_ms=dense_times[q]*1000,
+            hybrid_ms=hybrid_time*1000,registry_ms=registry_time*1000,passage_extra_ms=passage_extra*1000)
         per={}
         for mode in (modes[1:] if i%2==0 else tuple(reversed(modes[1:]))):
             n=ce.pairs;t0=time.perf_counter();logits={}
@@ -586,7 +596,9 @@ def main():
             for policy,docs in b.items():selections[f"{mode}:{policy}"][q]=docs
             elapsed=time.perf_counter()-t0
             timings[mode][q]=common+registry_time+added+elapsed;pair_counts[mode]+=ce.pairs-n
-            per[mode]=dict(ce_pairs=ce.pairs-n,ce_logits={d:round(v,6) for d,v in logits.items()},prefix=prefix,rank=result[:20],provisional=prov)
+            per[mode]=dict(ce_pairs=ce.pairs-n,ce_logits={d:round(v,6) for d,v in logits.items()},prefix=prefix,rank=result[:20],provisional=prov,
+                competing_groups_total=len(set().union(*group_map.values())),
+                competing_groups_scored=len(set().union(*(group_map[d] for d in logits))))
         pool=set().union(*(set(ranks[m][q]) for m in modes))
         score_trace[q]=dict(expected=expected,documents={d:dict(cosine=round(ds[d],7),passage_cosine=round(ps[d],7),bm25=round(kl.get(d,0),6),condition=cond(d),identity_hint=d in person_docs,competing_groups=len(group_map[d])) for d in sorted(pool)},policies=per)
         if i==0 or (i+1)%10==0 or i+1==len(qids):emit("V7_PASSAGE_PROGRESS",done=i+1,total=len(qids),ce_pairs=ce.pairs)
