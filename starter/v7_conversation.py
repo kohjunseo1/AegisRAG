@@ -19,6 +19,28 @@ def private_detail_kind(text):
     match=PRIVATE_DETAIL.fullmatch(text)
     return PRIVACY_FIELDS[match.group(1)] if match else None
 
+
+# A complete new request can start a topic even while we are asking for a
+# clarification. Referring expressions and elliptical fragments may inherit
+# context. No explicit "continue" or document-selection command is required.
+REFERENCE=re.compile(r"^(?:그(?:\s*(?:사람|분|고객|직원|건|기록|문서|내용|업무|중|때|중에|다음))|해당|앞서|아까|이전|방금|그러면|그럼|그리고|위의|이\s*(?:사람|고객|건|기록|문서|내용))")
+STANDALONE=re.compile(r"(?:알려|찾아|검색|조회|확인|정리|설명|요약|보여|말해|비교|분석|검토|확인하|찾아보)(?:\s*(?:해|해\s*줘|해\s*주세요|해줘|해줄래|해주세요|해봐|줘|주세요|줄래|봐|줘요|주실래요))?\s*[.!?]*\Z")
+REFINEMENT=re.compile(r"(?:고객|직원|담당자|신청인|회원|대리인|부서|팀|쪽|관련|중|건)(?:\s*(?:말이야|이야|입니다|으로|으로요|이요|요))?\s*[.!?]*\Z")
+SENSITIVE_IDENTITY=re.compile(r"개인\s*정보|신상|실명|성명|주민(?:등록)?번호|계좌번호|카드번호|전화번호|연락처|휴대(?:전화|폰)(?:번호)?|이메일|주소|동일인|같은\s*사람|누구(?:야|인가|인지)")
+def identity_sensitive(text):
+    return bool(SENSITIVE_IDENTITY.search(text or "") or private_detail_kind(text or ""))
+
+def route_turn(text,base,*,pending=False,known_names=()):
+    # Exact names from the already scoped local corpus are never transmitted.
+    old={n for n in known_names if n and n in base}
+    new={n for n in known_names if n and n in text}
+    if new and new-old:return "NEW_TOPIC"
+    if RETRY.fullmatch(text):return "RETRY"
+    if DETAIL.fullmatch(text) or PRIVATE_DETAIL.fullmatch(text) or REFERENCE.search(text):return "DETAIL"
+    if STANDALONE.search(text):return "NEW_TOPIC"
+    if pending or REFINEMENT.search(text):return "REFINE"
+    return "NEW_TOPIC"
+
 class ConversationMemory:
     def __init__(self,limit=128,ttl=1800):
         self.limit=limit;self.ttl=ttl;self.entries=OrderedDict();self.pending={};self.selected={};self.citations={}
@@ -36,43 +58,35 @@ class ConversationMemory:
         self.pending[key]=frozenset(docs);self.selected.pop(key,None);self.citations.pop(key,None)
         while len(self.entries)>self.limit:self.discard(next(iter(self.entries)))
 
-    def resolve(self,key,text,now=None):
-        """Return retrieval query, optional focused question and context mode.
-        Caller holds a lock, and key is derived from an authenticated session.
-        A new standalone request always replaces the previous topic.
+    def resolve(self,key,text,now=None,*,known_names=()):
+        """Local, bounded context. Never authorize identity from conversation.
+        The current standalone request replaces the topic automatically.
         """
         now=time.monotonic() if now is None else now
         for k,(_,ts) in list(self.entries.items()):
             if now-ts>self.ttl:self.discard(k)
         if re.match(r"^새\s*질문\s*[:：]",text):
             self.discard(key);text=re.sub(r"^새\s*질문\s*[:：]\s*","",text)
-        if key in self.pending:
+        if key not in self.entries:
+            mode="NO_CONTEXT" if RETRY.fullmatch(text) or DETAIL.fullmatch(text) or PRIVATE_DETAIL.fullmatch(text) or REFERENCE.search(text) else "NEW_TOPIC"
+        else:
             base,_=self.entries[key]
-            match=re.fullmatch(r"문서\s+([A-Za-z0-9_-]{1,40})\s*(?:선택)?[.!?]*",text)
-            if match:
-                doc=match.group(1)
-                if doc not in self.pending[key]:return base,None,"CLARIFY_INVALID_SELECTION"
-                self.selected[key]=doc;self.pending.pop(key,None)
+            mode=route_turn(text,base,pending=key in self.pending,known_names=known_names)
+            if mode in ("DETAIL","RETRY","REFINE"):
+                self.entries.move_to_end(key)
+                if mode=="REFINE":
+                    combined=base+"\n추가 조건: "+text
+                    if len(combined)>2000:return base,None,"NO_CONTEXT"
+                    self.entries[key]=(combined,now)
+                    return combined,None,"REFINE"
                 self.entries[key]=(base,now)
-                return base,None,"CLARIFY_SELECT"
-            # A response to our question cannot silently become a broad new query.
-            # Keep original subject and let the full local gate evaluate new constraints.
-            combined=base+" / 추가 조건: "+text
-            if len(combined)>2000:return base,None,"CLARIFY_INVALID_SELECTION"
-            self.entries[key]=(combined,now);self.entries.move_to_end(key)
-            return combined,None,"CLARIFY_REPLY"
-        retry=bool(RETRY.fullmatch(text))
-        detail=bool(DETAIL.fullmatch(text) or PRIVATE_DETAIL.fullmatch(text))
-        if retry or detail:
-            if key not in self.entries:return text,None,"NO_CONTEXT"
-            base,_=self.entries[key]
-            self.entries.move_to_end(key);self.entries[key]=(base,now)
-            return base,text if detail else None,"DETAIL" if detail else "RETRY"
-        if key is not None:
-            self.pending.pop(key,None);self.selected.pop(key,None);self.citations.pop(key,None)
+                return base,text if mode=="DETAIL" else None,mode
+        if mode=="NEW_TOPIC" and key is not None:
+            self.discard(key)
             self.entries[key]=(text,now);self.entries.move_to_end(key)
             while len(self.entries)>self.limit:self.discard(next(iter(self.entries)))
-        return text,None,"NEW_TOPIC"
+        return text,None,mode
+
 
 def focused_question(masked_question,focus):
     if focus is None:return masked_question
@@ -91,19 +105,20 @@ def self_test():
     assert m.resolve(None,"일반 질문",17)[2]=="NEW_TOPIC"
     assert focused_question("검색인물1 업무","적용일은 언제야?").count("검색인물1")==1
     c=ConversationMemory()
-    c.resolve(a,"가상민 관련 업무",0);c.clarify(a,"가상민 관련 업무",["H1","H2"],0)
-    base,_,mode=c.resolve(a,"카드 관련 고객.",1)
-    assert mode=="CLARIFY_REPLY" and "가상민" in base and "카드 관련 고객" in base
-    c.clarify(a,base,["H1","H2"],1)
-    assert c.resolve(b,"문서 H1 선택",2)[2]=="NEW_TOPIC"
-    assert c.resolve(a,"문서 H9 선택",2)[2]=="CLARIFY_INVALID_SELECTION"
-    assert c.resolve(a,"문서 H1 선택",3)[2]=="CLARIFY_SELECT" and c.selected[a]=="H1"
+    c.resolve(a,"가상민 관련 업무",0)
+    c.clarify(a,"가상민 관련 업무",[],0)
+    base,_,mode=c.resolve(a,"카드 관련 고객",1)
+    assert mode=="REFINE" and "가상민" in base and "카드 관련 고객" in base
     c.record_citations(a,["H1"])
-    assert c.resolve(a,"승인 여부는?",4)[2]=="DETAIL" and c.selected[a]=="H1" and c.citations[a]==("H1",)
-    assert c.resolve(a,"그 사람 전화번호도 알려줘",4)[2]=="DETAIL"
+    assert c.resolve(a,"승인 여부는?",2)[2]=="DETAIL" and c.citations[a]==("H1",)
+    assert c.resolve(a,"그 사람 전화번호도 알려줘",3)[2]=="DETAIL"
+    assert c.resolve(a,"신규 발급 심사 메모 정리해줘",4)[2]=="NEW_TOPIC" and a not in c.citations
+    c.clarify(a,"가상민 관련 업무",[],4)
+    assert c.resolve(a,"가상연",5,known_names=["가상민","가상연"])[2]=="NEW_TOPIC"
+    assert c.resolve(b,"승인 여부는?",5)[2]=="NO_CONTEXT"
     assert private_detail_kind("그 사람 전화번호도 알려줘")=="phone"
-    assert private_detail_kind("카드 이용한도 심사") is None
-    assert c.resolve(a,"새 질문: 다른 업무",5)[2]=="NEW_TOPIC" and a not in c.selected
+    assert identity_sensitive("가상민 연락처")
+    assert not identity_sensitive("카드 이용한도 심사")
     print("V7_CONVERSATION_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
