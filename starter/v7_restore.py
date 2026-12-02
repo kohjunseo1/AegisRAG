@@ -171,6 +171,17 @@ def self_test():
     try:plan(packet,s,[dict(c[0],answer="[D2_P1]")],units,"[D2_P1]",{"person":"FULL"})
     except RuntimeError:pass
     else:raise AssertionError("FOREIGN_ALIAS")
+    # Same displayed documents, different field policies, no identity inference.
+    q="<PERSON_"+"c"*32+">"
+    s.allowed.add("B");s.views["B"]=q;s.evidence.mentions[q]=("B","other","가상연")
+    b,ba,_=render_doc("B",s.views["B"],s.evidence,s.mapping,2)
+    both={"documents":[*packet["documents"],dict(doc_id="B",aliases=[x[0] for x in ba.values()],text=b)]}
+    full,_,docs=plan(both,s,c,units,text,{"person":"FULL","card":"NONE"},document_ids={"A","B"})
+    assert full["[D1_P1]"]["value"]=="가상민" and full["[D2_P1]"]["value"]=="가상연"
+    assert "[D1_V1]" not in full and docs=={"A","B"}
+    partial_values,_,_=plan(both,s,[],units,"문서 조회",{"person":"PARTIAL"},document_ids={"A","B"})
+    assert partial_values["[D1_P1]"]["value"]=="가*민" and partial_values["[D2_P1]"]["value"]=="가*연"
+    assert plan(both,s,[],units,"문서 조회",{"person":"NONE"},document_ids={"A","B"})[0]=={}
     print("V7_RESTORE_SELF_TEST_PASS",flush=True)
 
 
