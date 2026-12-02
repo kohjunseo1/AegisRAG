@@ -206,8 +206,31 @@ def combine_turn_queries(prepared_parts,known_names,*,record_mode=False):
     return (" ".join(p[0] for p in prepared_parts),"\n추가 조건: ".join(marked),attrs,names,regions)
 
 
+def exact_subject_request(text,known_names):
+    """Closed grammar for a recorded-name lookup, not unrestricted NER bypass.
+    No additional identifiers or arbitrary text survive this local route.
+    """
+    import re
+    from .v7_conversation import known_subject_spans
+    from .v7_person_profile import TITLES
+    spans=known_subject_spans(text,known_names)
+    if len(spans)!=1:return None
+    a,b,name=spans[0]
+    roles="|".join(re.escape(x) for x in ["고객","회원","직원","임직원",*TITLES])
+    head=text[:a].strip();tail=text[b:].strip()
+    if head and not re.fullmatch(roles,head):return None
+    pattern=r"(?:님)?\s*(?:(?:"+roles+r")\s*)?(?:의\s*)?(?:(?:관련\s*)?(?:정보|업무|기록|문서|자료|프로필))?\s*(?:알려\s*(?:줘|주세요)|찾아\s*(?:줘|주세요)|조회(?:해\s*(?:줘|주세요))?)?\s*[?.!]*"
+    if not re.fullmatch(pattern,tail):return None
+    return (" ".join((head+" "+tail).split())," ".join((head+" 검색인물1 "+tail).split()),[],[name],())
+
+
 def prepare_query(text,detector,scope,*,record_mode=False):
     from .v7_db_retrieval import from_detector,project,canonicalize,marked_view
+    known={n for d,g,n in scope.evidence.mentions.values() if d in scope.allowed}
+    # Name-only/profile/record lookup has no attribute or ownership condition.
+    # Its name is replaced locally even when the detector refuses the query.
+    exact=exact_subject_request(text,known)
+    if exact is not None:return "SEARCH_READY",exact
     if record_mode:
         from .v7_record_lookup import explicit_status_term
         term=explicit_status_term(text)
@@ -236,7 +259,6 @@ def prepare_query(text,detector,scope,*,record_mode=False):
     prepared=(qplain,qm,m,names,regs)
     # Exact local dictionary recovery must also run on strict named requests;
     # no value/region condition is relaxed and every query mask is preserved.
-    known={n for d,g,n in scope.evidence.mentions.values() if d in scope.allowed}
     prepared=reconcile_record_subjects(text,prepared,cap.typed,masks,known)
     return dec.status,prepared
 
@@ -400,6 +422,12 @@ def self_test():
     joined=combine_turn_queries([fixed,follow],{"가상민"},record_mode=True)
     assert joined[3]==["가상민"] and "검색인물2" not in joined[1]
     assert combine_turn_queries([fixed,follow],{"가상민"},record_mode=False)[3]==["가상민","가상표현"]
+    assert exact_subject_request("가상민 정보",{"가상민"})[3]==["가상민"]
+    assert exact_subject_request("가상민",{"가상민"})[1]=="검색인물1"
+    assert exact_subject_request("고객 가상민 정보",{"가상민"})[3]==["가상민"]
+    assert exact_subject_request("가상민 전화번호",{"가상민"}) is None
+    assert exact_subject_request("가상민 가상연",{"가상민","가상연"}) is None
+    assert exact_subject_request("가상민 정보 123",{"가상민"}) is None
     print("V7_ACL_ADAPTER_SELF_TEST_PASS",flush=True)
 
 
