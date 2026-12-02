@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
 from .v7_record_lookup import local_record_lookup, mention_inventory
 from .v7_typed_records import complaint_records
-from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question, private_detail_kind
+from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question, private_detail_kind, identity_sensitive
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
     sanitize_packet, units, document_answer, chat_preview, candidate_documents,
     user_message, hcx_config_check, need, emit)
@@ -331,42 +331,6 @@ def contains_config_secret(text):
 
 
 
-def clarification_options(text,scope,detector,kiwi):
-    """Document candidates, NOT person identity candidates. Never return raw
-    attributes, tentative group IDs, or document text as disambiguation clues.
-    Only exact name mentions in the current authorized scope are eligible.
-    """
-    from .v7_acl_runtime import prepare_query
-    from .v7_db_retrieval import kiwi_terms
-    from .db import rag_conn
-    _,prepared=prepare_query(text,detector,scope)
-    if prepared is None or len(prepared[3])!=1 or prepared[4] or any(e["label"]!="person" for e in prepared[2]):
-        return []
-    name=prepared[3][0]
-    docs={d for d,g,n in scope.evidence.mentions.values() if n==name and d in scope.allowed}
-    if not docs:return []
-    with rag_conn() as c:
-        types=dict(c.execute("SELECT document_id,doc_type FROM rag.document_info WHERE privacy_status='READY' AND document_id=ANY(%s)",(sorted(docs),)).fetchall())
-    # Hint overlap is presentation order only; it is not role/identity proof.
-    terms=set(kiwi_terms(kiwi,prepared[0]))
-    order=sorted(types,key=lambda d:(-len(terms&set(kiwi_terms(kiwi,scope.corpus.plain[d]))),d))
-    return [dict(doc_id=d,doc_type=types[d] or "업무 문서") for d in order[:20]]
-
-
-def selected_document_packet(text,scope,detector,doc):
-    """An explicit record selection narrows one request without confirming
-    cross-document identity or bypassing a contradictory supplied anchor."""
-    from .v7_acl_runtime import prepare_query
-    from .v7_evidence_gate import prepare_packet
-    status,prepared=prepare_query(text,detector,scope)
-    if prepared is None or doc not in scope.allowed:return status,None
-    if len(prepared[3])!=1:return status,None
-    if prepared[4] or any(e["label"]!="person" for e in prepared[2]):
-        # Ownership/attribute checks still see the entire authorized scope.
-        return status,prepare_packet(prepared,[doc],scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping)
-    return status,prepare_packet(prepared,[doc],{doc},scope.corpus,scope.evidence,scope.views,scope.mapping)
-
-
 def chat(request,text,conversation_id=None):
     from fastapi import HTTPException
     from .business_admin import COOKIE
@@ -394,19 +358,6 @@ def chat(request,text,conversation_id=None):
                 raise HTTPException(400,"대화 식별자를 확인해 주세요.")
             cookie=request.cookies.get(COOKIE,"")
             key=(user["user_id"],hashlib.sha256(cookie.encode()).hexdigest(),conversation_id)
-        text,focus,conversation_mode=CONVERSATIONS.resolve(key,text)
-        if conversation_mode=="CLARIFY_INVALID_SELECTION":
-            result=empty("CLARIFY_AMBIGUOUS_PERSON")
-            result["answer"]="앞서 안내한 기록 중 하나를 선택하거나 새 질문을 시작해 주세요."
-            result["conversation_mode"]=conversation_mode
-            return result
-        if conversation_mode=="NO_CONTEXT":
-            result=empty("QUERY_NOT_READY")
-            result["answer"]="어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요."
-            result["conversation_mode"]=conversation_mode
-            return result
-        if contains_config_secret(text) or (focus and contains_config_secret(focus)):
-            return empty("QUERY_NOT_READY")
         queue_seconds=time.perf_counter()-started
         detector=RequestDetector(m["detector"])
         acl_start=time.perf_counter()
@@ -415,33 +366,38 @@ def chat(request,text,conversation_id=None):
         need(scope.allowed<=set(m["source"]),"SYNTHETIC_SOURCE_SCOPE")
         if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
         acl_seconds=time.perf_counter()-acl_start
+        known_names=tuple(scope.corpus.names)
+        previous=CONVERSATIONS.entries.get(key,("",0))[0]
+        text,focus,conversation_mode=CONVERSATIONS.resolve(key,text,known_names=known_names)
+        if conversation_mode=="NO_CONTEXT":
+            result=empty("QUERY_NOT_READY")
+            result["answer"]="어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요."
+            return result
+        if contains_config_secret(text) or (focus and contains_config_secret(focus)):
+            return empty("QUERY_NOT_READY")
+        required_names={n for n in known_names if n and n in previous} if conversation_mode in ("REFINE","DETAIL","RETRY") else {n for n in known_names if n and n in text}
+        allow_unresolved=not identity_sensitive(text) and not identity_sensitive(focus)
         before=m["ce"].pairs;ce_seconds=m["ce"].seconds;ce_padding=getattr(m["ce"],"padded_tokens",0)
         ranking_start=time.perf_counter()
-        selected=CONVERSATIONS.selected.get(key)
-        if conversation_mode=="CLARIFY_REPLY":
-            from .v7_acl_runtime import prepare_query
-            _,refined=prepare_query(text,detector,scope)
-            old=set(CONVERSATIONS.pending.get(key,()))
-            exact={d for d,g,n in scope.evidence.mentions.values() if refined is not None
-                   and len(refined[3])==1 and n==refined[3][0] and d in scope.allowed}
-            if refined is None or len(refined[3])!=1 or (old and not old&exact):
-                result=empty("CLARIFY_AMBIGUOUS_PERSON")
-                result["answer"]="추가 단서만으로 대상을 확정하기 어렵습니다. 기존 기록을 선택하거나 새 질문을 시작해 주세요."
-                result["conversation_mode"]=conversation_mode
-                return result
-        if selected:
-            qstatus,packet=selected_document_packet(text,scope,detector,selected)
-        elif conversation_mode=="DETAIL":
-            from .v7_acl_runtime import prepare_query
-            from .v7_evidence_gate import prepare_packet
-            prior=CONVERSATIONS.citations.get(key,())
-            if not prior or not set(prior)<=scope.allowed:
-                result=empty("QUERY_NOT_READY");result["answer"]="먼저 조회할 업무 또는 기록을 확인해 주세요.";return result
-            qstatus,prepared=prepare_query(text,detector,scope)
-            packet=prepare_packet(prepared,list(prior),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping) if prepared is not None else None
-            if packet is not None:packet["retrieval_diagnostics"]={"route":"prior_cited_records","selected_ids":list(prior)}
+        from .v7_acl_runtime import prepare_query
+        from .v7_evidence_gate import prepare_packet
+        qstatus,prepared=prepare_query(text,detector,scope)
+        # Do not turn an inherited name into an unrestricted semantic search
+        # if query detection lost its subject. Unknown/private conditions still
+        # go through the strict gate and never get replaced by guesses.
+        if prepared is None or not required_names<=set(prepared[3]):
+            result=empty("QUERY_NOT_READY")
+            result["answer"]="검색 대상이나 조건을 안전하게 확인하지 못했습니다. 찾으시는 이름과 업무를 함께 알려주세요."
+            result["conversation_mode"]=conversation_mode
+            return result
+        prior=CONVERSATIONS.citations.get(key,())
+        if conversation_mode=="DETAIL" and prior and set(prior)<=scope.allowed:
+            packet=prepare_packet(prepared,list(prior),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved)
+            packet["retrieval_diagnostics"]={"route":"prior_cited_records","selected_ids":list(prior)}
         else:
-            qstatus,packet=rank_scope(text,scope,detector=detector,gate_prune=m["gate_prune"],**{k:m[k] for k in ("dense","ce","kiwi","lr")})
+            # If the last turn asked for clarification there may be no citations
+            # yet; retain the previous subject and search, rather than dead-end.
+            qstatus,packet=rank_scope(text,scope,detector=detector,gate_prune=m["gate_prune"],allow_unresolved_mentions=allow_unresolved,**{k:m[k] for k in ("dense","ce","kiwi","lr")})
         ranking_only_seconds=time.perf_counter()-ranking_start
         query_detector_seconds=detector.seconds
         rank_elapsed=time.perf_counter()-started
@@ -456,12 +412,10 @@ def chat(request,text,conversation_id=None):
             result["conversation_mode"]=conversation_mode
             result["retrieval_diagnostics"]=packet.get("retrieval_diagnostics",{}) if packet else {}
             if packet and packet["status"].startswith("CLARIFY"):
-                options=clarification_options(text,scope,detector,m["kiwi"]) if packet["status"]=="CLARIFY_AMBIGUOUS_PERSON" else []
                 if not fresh_scope(request,user,scope.allowed,m["source"],synthetic_admin=admin):return empty("NO_RETRIEVAL")
-                CONVERSATIONS.clarify(key,text,[x["doc_id"] for x in options])
-                result["clarification_options"]=options
-                if options:
-                    result["answer"]="같은 이름이 여러 인물 기록에서 확인됩니다. 찾으시는 업무 기록을 선택하거나 소속·업무 관련 단서를 더 알려주세요. 아래 항목은 문서 후보이며 동일인으로 확정한 목록은 아닙니다."
+                CONVERSATIONS.clarify(key,text,[])
+                if packet["status"]=="CLARIFY_AMBIGUOUS_PERSON":
+                    result["answer"]="같은 이름의 인물이 여러 기록에 있어 요청하신 정보를 특정인에게 연결할 수 없습니다. 찾으시는 업무나 확인 가능한 식별 단서를 알려주세요."
             return result
         if key is not None:CONVERSATIONS.pending.pop(key,None)
         sanitize_start=time.perf_counter()
@@ -618,6 +572,8 @@ def chat(request,text,conversation_id=None):
                     detector_seconds=round(detector.seconds,3),detector_calls=detector.calls,detector_cache_hits=detector.hits,
                     total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts,peak_rss_mib=peak_rss_mib())
         response=response_for(packet,us,claims,status,decisions,timing,local=local)
+        if packet.get("unresolved_mentions") and response.get("answer_citations"):
+            response["answer"]="동일한 이름이 확인된 관련 기록을 각각 안내합니다. 서로 다른 기록의 인물이 동일인이라는 의미는 아닙니다.\n\n"+response["answer"]
         # Synthetic admin-only diagnostic, not the chatbot response, never restored.
         # Both arms use the same first generation, same ACL and final PII scan.
         shadow=(diag.get("first_pass_shadow") if isinstance(diag,dict) else None) if admin and os.getenv("AEGIS_V7_ANSWER_SHADOW","0")=="1" and os.getenv("AEGIS_V7_ANSWER_AUDIT","0")!="1" else None
@@ -641,7 +597,7 @@ def chat(request,text,conversation_id=None):
             exact_condition_documents=sum(bool(d.get("matched_value_aliases")) for d in packet["documents"]),
             selection_audit=selection_audit,
             document_targets={d["doc_id"]:dict(target_aliases=d["target_aliases"],matched_value_aliases=d.get("matched_value_aliases",[]),matched_region_aliases=d.get("matched_region_aliases",[])) for d in packet["documents"]})
-        if conversation_mode!="DETAIL":
+        if response["answer_citations"]:
             CONVERSATIONS.record_citations(key,[c["doc_id"] for c in response["answer_citations"]])
         from .v7_restore import restore_response
         restore_response(request,user,scope,packet,claims,us,response,admin=admin,source=m["source"],fresh_scope=fresh_scope)
