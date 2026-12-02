@@ -1069,18 +1069,27 @@ def audit_and_repair(question,us,candidates,decisions,detector,attempted,*,inter
             rv=dict(doc_ids=sorted(changed),candidates=repaired,verdicts=None,completed=False,model="HCX-007",independent=False)
             reviews.append(rv)
             try:
-                vr=call_hcx(question,repair_us,attempted,review_candidates=repaired,document_wise=True,
-                            compact=True,interactive=interactive,alias_answer=True)
-                checked,verdicts=verify_claims(vr,repaired)
+                checked=[];verdicts={}
+                for offset in range(0,len(repaired),40):
+                    chunk=repaired[offset:offset+40]
+                    vr=call_hcx(question,repair_us,attempted,review_candidates=chunk,document_wise=True,
+                                compact=True,interactive=interactive,alias_answer=True)
+                    good,chunk_verdicts=verify_claims(vr,chunk)
+                    checked.extend(good)
+                    verdicts.update({"C"+str(offset+int(k[1:])):v for k,v in chunk_verdicts.items()})
                 rv.update(verdicts=verdicts,completed=True)
                 reject.update("REPAIR_SEMANTIC_"+v for v in verdicts.values() if v!="SUPPORTED")
                 for d in changed:
                     proposed=[c for c in repaired if c["doc_id"]==d]
                     passed=[c for c in checked if c["doc_id"]==d]
-                    # Do not replace a verified previous answer with an incomplete repair.
+                    # Never discard a verified first-pass answer for incomplete
+                    # repair. With no first-pass answer, keep verified repairs
+                    # as a partial answer rather than returning nothing.
                     if proposed and len(passed)==len(proposed)==len(rows[d]["claims"]):
                         verified=[c for c in verified if c["doc_id"]!=d]+passed
-                    else:reject["FULL_AUDIT_REPAIR_INCOMPLETE"]+=1
+                    else:
+                        reject["FULL_AUDIT_REPAIR_INCOMPLETE"]+=1
+                        if not any(c["doc_id"]==d for c in verified):verified.extend(passed)
             except Exception as e:
                 reason=str(e) if isinstance(e,RuntimeError) and re.fullmatch("[A-Z0-9_]+",str(e)) else "FULL_AUDIT_REPAIR_ERROR"
                 reject[reason]+=1;limited=reason=="HCX_HTTP_429"
