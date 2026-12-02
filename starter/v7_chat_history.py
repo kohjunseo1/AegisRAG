@@ -26,12 +26,16 @@ FIELDS=("answer","docs","masked_query","query_tokens","restored","restored_docum
 def session_state(request):
     from . import v7_ui_preview as ui
     from .business_admin import COOKIE,restore_of
-    from .v7_acl_runtime import eligible_scope
+    from .v7_acl_runtime import eligible_scope,ready_scope
+    from .db import rag_conn
     user,ids,admin=ui.preview_access(request,ui.MODELS["source"])
     owner=(user["user_id"],hashlib.sha256(request.cookies.get(COOKIE,"").encode()).hexdigest())
     policy=(admin,eligible_scope(user),user.get("role_code"),user.get("team_id"),
             user.get("position_code"),tuple(sorted(restore_of(user).items())))
-    return owner,user,policy,admin
+    with rag_conn() as conn,conn.cursor() as cur:
+        cur.execute(ui.READ_ONLY_SNAPSHOT)
+        allowed=ready_scope(cur,user,ids,synthetic_admin=admin)
+    return owner,user,policy,admin,allowed
 
 
 def discard(key):
@@ -49,7 +53,7 @@ def prune():
 
 def valid(request,key,h,user,policy,admin):
     from . import v7_ui_preview as ui
-    if h["policy"]!=policy or not ui.fresh_scope(request,user,h["docs"],ui.MODELS["source"],synthetic_admin=admin):
+    if h["policy"]!=policy or not ui.fresh_scope(request,user,h["scope"]|h["docs"],ui.MODELS["source"],synthetic_admin=admin):
         discard(key);return False
     return True
 
@@ -62,11 +66,12 @@ def summary(key,h):
 def remember(request,query,cid,run):
     """Called exclusively for the isolated V7 chat path."""
     from . import v7_ui_preview as ui
-    if not cid:return run()
+    if not cid:
+        result=run();result.pop("_history_restore_audit",None);return result
     if not ID.fullmatch(cid):raise HTTPException(400,"대화 식별자를 확인해 주세요.")
     with LOCK:
         prune()
-        owner,user,policy,admin=session_state(request)
+        owner,user,policy,admin,allowed=session_state(request)
         key=(*owner,cid)
         old=HISTORY.get(key)
         if old and not valid(request,key,old,user,policy,admin):
@@ -74,15 +79,16 @@ def remember(request,query,cid,run):
         result=run()
         audit=result.pop("_history_restore_audit",None)
         if not query.strip() or len(query)>2000 or ui.contains_config_secret(query):return result
-        after,now,policy_after,admin_after=session_state(request)
+        after,now,policy_after,admin_after,allowed_after=session_state(request)
         docs={d["doc_id"] for d in result.get("docs",[])}
-        if after!=owner or policy_after!=policy or not ui.fresh_scope(request,now,docs,ui.MODELS["source"],synthetic_admin=admin_after):
+        if after!=owner or policy_after!=policy or not allowed<=allowed_after or not ui.fresh_scope(request,now,docs,ui.MODELS["source"],synthetic_admin=admin_after):
             discard(key);raise HTTPException(409,"조회 권한이 변경되었습니다. 다시 질문해 주세요.")
         stored={k:result[k] for k in FIELDS if k in result}
         # Never replay a restored value without the original server audit binding.
         if stored.get("restored") and not audit:
             stored["restored"]={};stored["restored_documents"]=[]
-        h=old or {"policy":policy,"docs":set(),"turns":[],"title":"대화"}
+        h=old or {"policy":policy,"scope":set(),"docs":set(),"turns":[],"title":"대화"}
+        h["scope"].update(allowed)
         if not h["turns"]:
             # Titles must not contain raw user-entered PII.
             masked=result.get("masked_query","")
@@ -103,7 +109,7 @@ def remember(request,query,cid,run):
 def list_history(request:Request):
     with LOCK:
         prune()
-        owner,user,policy,admin=session_state(request)
+        owner,user,policy,admin,allowed=session_state(request)
         rows=[]
         for key,h in list(HISTORY.items())[::-1]:
             if key[:2]==owner and valid(request,key,h,user,policy,admin):rows.append(summary(key,h))
@@ -118,7 +124,7 @@ def open_history(cid:str,request:Request):
     from . import v7_ui_preview as ui
     with LOCK:
         prune()
-        owner,user,policy,admin=session_state(request);key=(*owner,cid)
+        owner,user,policy,admin,allowed=session_state(request);key=(*owner,cid)
         h=HISTORY.get(key)
         if not h or not valid(request,key,h,user,policy,admin):
             raise HTTPException(404,"대화가 만료되었거나 조회 권한이 변경되었습니다.")
@@ -128,7 +134,7 @@ def open_history(cid:str,request:Request):
             now,_=current(request,conn)
             if (now["user_id"]!=user["user_id"] or restore_of(now)!=restore_of(user)
                 or synthetic_admin_enabled(now)!=admin
-                or not ui.fresh_scope(request,user,h["docs"],ui.MODELS["source"],synthetic_admin=admin)):
+                or not ui.fresh_scope(request,user,h["scope"]|h["docs"],ui.MODELS["source"],synthetic_admin=admin)):
                 discard(key);raise HTTPException(409,"권한이 변경되었습니다.")
             for t in h["turns"]:
                 a=t["audit"]
@@ -145,7 +151,7 @@ def open_history(cid:str,request:Request):
 @router.delete("/api/v7-history/{cid}")
 def delete_history(cid:str,request:Request):
     with LOCK:
-        owner,_,_,_=session_state(request)
+        owner,_,_,_,_=session_state(request)
         discard((*owner,cid))
         return {"ok":True}
 
