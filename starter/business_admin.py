@@ -624,6 +624,8 @@ def prepare():
         conn.execute('GRANT USAGE ON SCHEMA auth TO auth_user')
         conn.execute('GRANT SELECT,INSERT,UPDATE ON auth.user_info,auth.employee_info,auth.team_info,auth.role_info,auth.team_position_policy TO auth_user')
         conn.execute('GRANT SELECT,INSERT ON auth.permission_change_log TO auth_user')
+        if conn.execute("SELECT to_regclass('auth.restore_log')").fetchone()[0] is not None:
+            conn.execute('GRANT SELECT,INSERT ON auth.restore_log TO auth_user')
         conn.execute('GRANT USAGE ON SCHEMA rag TO auth_user')
         conn.execute('GRANT SELECT,UPDATE ON rag.document_info TO auth_user')
         conn.execute('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA auth TO auth_user')
