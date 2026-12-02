@@ -123,6 +123,31 @@ def restore_response(request,user,scope,packet,claims,units,response,*,admin,sou
         response["restored_documents"]=[]
 
 
+
+def prepare_audit_permissions():
+    """Local launcher maintenance only; no web endpoint or schema changes.
+    Migration 0006 grants only if auth_user already exists; later-created
+    business users otherwise have no INSERT privilege on restore_log.
+    """
+    import psycopg
+    from .v7_acl_runtime import target_guard
+    from .business_admin import connection,LOCK_ID
+    env=target_guard()
+    def ready():
+        with connection() as conn:
+            row=conn.execute("""SELECT has_table_privilege(current_user,'auth.restore_log','SELECT') AS can_read,
+                has_table_privilege(current_user,'auth.restore_log','INSERT') AS can_insert""").fetchone()
+        return row["can_read"] and row["can_insert"]
+    if not ready():
+        with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
+             user=env.get("POSTGRES_USER","admin"),password=env["POSTGRES_PASSWORD"],connect_timeout=5) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
+            need(conn.execute("SELECT version_num FROM public.alembic_version").fetchall()==[("0008",)],"RESTORE_SCHEMA_GUARD")
+            conn.execute("GRANT SELECT,INSERT ON auth.restore_log TO auth_user")
+    need(ready(),"RESTORE_AUDIT_PERMISSION")
+    print("V7_RESTORE_AUDIT_PERMISSION_OK",flush=True)
+
+
 def self_test():
     from types import SimpleNamespace
     from .v7_evidence_gate import render_doc
@@ -150,4 +175,8 @@ def self_test():
     print("V7_RESTORE_SELF_TEST_PASS",flush=True)
 
 
-if __name__=="__main__":self_test()
+if __name__=="__main__":
+    import argparse
+    p=argparse.ArgumentParser();p.add_argument("--self-test",action="store_true");p.add_argument("--prepare-audit",action="store_true");a=p.parse_args()
+    self_test()
+    if a.prepare_audit:prepare_audit_permissions()
