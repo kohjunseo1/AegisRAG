@@ -30,6 +30,27 @@ SENSITIVE_IDENTITY=re.compile(r"개인\s*정보|신상|실명|성명|주민(?:�
 def identity_sensitive(text):
     return bool(SENSITIVE_IDENTITY.search(text or "") or private_detail_kind(text or ""))
 
+def person_request_scope(parts,names):
+    """Distinguish person profile requests, explicit record listing and role
+    refinements. Role hints must be tied to the named subject or short reply.
+    """
+    from .v7_person_profile import TITLES
+    roles={"고객":"customer","회원":"customer","직원":"staff","임직원":"staff",**{t:t for t in TITLES}}
+    labels="|".join(map(re.escape,sorted(roles,key=len,reverse=True)))
+    role=None; broad=False
+    for part in parts:
+        for name in names:
+            n=re.escape(name)
+            if re.search(n+r"(?:님|의|에\s*대한)?\s*(?:관련\s*)?(?:정보|신상|프로필|인적\s*사항)(?:\s|$|[?.!])",part):
+                broad=True
+            match=re.search(r"(?<!\w)("+labels+r")\s+"+n+r"(?![가-힣A-Za-z0-9])|"+n+r"\s*("+labels+r")(?=$|[\s?.!]|님)",part)
+            if match:role=roles[match.group(1) or match.group(2)]
+        if names and len(part)<=40:
+            match=re.fullmatch(r"(?:[가-힣A-Za-z0-9]+\s+){0,4}("+labels+r")(?:님|이요|요|입니다|입니다요|말이야)?\s*[?.!]*",part)
+            if match:role=roles[match.group(1)]
+    return role,broad
+
+
 def known_subject_spans(text,known_names):
     """Local exact mention matching, allowing Korean grammatical particles.
     No suffix-only name match and no match embedded inside a different word.
