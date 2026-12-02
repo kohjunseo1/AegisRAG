@@ -200,6 +200,13 @@ def main():
     old=json.loads(a.gate.read_text())
     require(old["schema"]=="v7_local_evidence_gate_v1" and old["registry_revision"]==registry.revision and old["source_index"]==ready and old["retrieval_handoff_sha256"]==hashlib.sha256(a.handoff.read_bytes()).hexdigest() and old["queries"]==decisions,"GATE_REPLAY_DRIFT")
     require(old["external_transfer_approved"] is False and old["restore_authorized"] is False,"GATE_FLAGS")
+    # Check the entire source-ordered typed token sequence, not merely sets.
+    # Repeated names must remain tied to the correct occurrence order.
+    ordered_detected=[(d,raw,sorted(es,key=lambda e:(e["start"],e["end"]))) for d,raw,es in detected]
+    mentions,attrs=occurrence_index(snap,ordered_detected,key,ready)
+    for d,raw,es in ordered_detected:
+        expected=[make_hmac_token(key,e["label"],raw[e["start"]:e["end"]])[0] for e in es]
+        require(TOKEN.findall(corpus.text[d])==expected,"DOC_SOURCE_TOKEN_ORDER_DRIFT")
     chosen=sample_queries(prepared,decisions,a.limit)
     plans={};outputs={};summary={};calls=0;stop=False
     if a.send_synthetic:
@@ -218,6 +225,7 @@ def main():
             plans[q][mode]=(payload,aliases,ids)
     emit("V7_REFINEMENT_PLAN",queries=len(chosen),planned_calls=sum(len(x) for x in plans.values()),send_synthetic=a.send_synthetic)
     # Store outputs locally. On rate-limit stop rather than repeatedly billing.
+    # A dry run creates only plan summaries, never request content.
     for i,q in enumerate(chosen,1):
         outputs[q]={};summary[q]={}
         for mode,(payload,aliases,ids) in plans[q].items():
@@ -263,7 +271,7 @@ def main():
         pruning.update(dict(gold_retained=len(u&g),gold_lost=len((o-u)&g),non_gold_removed=len((o-u)-g)))
     result=dict(development_only=True,synthetic_only=True,live_acl_tested=False,restore_tested=False,
         answer_faithfulness_tested=False,query_subject_gold_tested=False,db_writes=False,retriever_changed=False,
-        prompt_sha256=hashlib.sha256(PROMPT.encode()).hexdigest(),sample=chosen,planned_calls=sum(len(x) for x in plans.values()),attempted_calls=calls,
+        prompt_sha256=hashlib.sha256(PROMPT.encode()).hexdigest(),sample=chosen,plan_counts={q:{m:len(v[2]) for m,v in modes.items()} for q,modes in plans.items()},planned_calls=sum(len(x) for x in plans.values()),attempted_calls=calls,
         primary_success=len(primary_ok),paired_success=len(paired),stopped=stop,
         primary_baseline=base(list(primary_ok)),primary_cited=report(list(primary_ok),"PRIMARY"),
         paired_baseline=base(paired),paired_primary=report(paired,"PRIMARY"),paired_reserve=report(paired,"RESERVE"),
