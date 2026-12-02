@@ -1109,6 +1109,8 @@ def document_answer(question,us,detector,on_attempt,trace,*,compact=False,intera
     """
     need(not alias_answer or (direct and compact and not plain),"ALIAS_ANSWER_MODE")
     accepted=[];reject=Counter();items=[];decisions={};reviews=[];limited=False;failed=False
+    shadow_enabled=(alias_answer and os.getenv("AEGIS_V7_ANSWER_SHADOW","0")=="1" and os.getenv("AEGIS_V7_ANSWER_AUDIT","0")!="1")
+    shadow=None
     for batch in ([us] if compact else document_batches(us)):
         docs=list(dict.fromkeys(u["doc_id"] for u in batch))
         log=dict(doc_ids=docs,evidence_ids=[u["id"] for u in batch],attempted=False,status="PENDING")
@@ -1124,6 +1126,10 @@ def document_answer(question,us,detector,on_attempt,trace,*,compact=False,intera
             candidates,r,diag=parse_document_batch(raw,batch,detector,compact=compact,direct=direct or plain,alias_answer=alias_answer)
             reject.update(r);items.extend(diag["items"]);decisions.update(diag["document_decisions"])
             log["document_decisions"]=diag["document_decisions"]
+            if shadow_enabled:
+                # Capture locally validated first-pass claims before semantic review.
+                # Internal only; the synthetic admin diagnostic applies final scans.
+                shadow=dict(claims=list(candidates),rejections=dict(r),decisions=dict(diag["document_decisions"]))
             if alias_answer and os.getenv("AEGIS_V7_ANSWER_AUDIT","0")=="1":
                 verified,ar,ai,ad,av,al=audit_and_repair(question,batch,candidates,diag["document_decisions"],detector,attempted,interactive=interactive)
                 accepted.extend(verified);reject.update(ar);items.extend(ai);decisions.update(ad);reviews.extend(av)
@@ -1153,7 +1159,9 @@ def document_answer(question,us,detector,on_attempt,trace,*,compact=False,intera
     missing={d for d,v in decisions.items() if v=="RELEVANT"}-{c["doc_id"] for c in accepted}
     partial=bool(reject or missing or failed or any(v=="UNCERTAIN" for v in decisions.values()))
     status=("GUARDED_SYNTHETIC_PARTIAL_ANSWER" if partial else "GUARDED_SYNTHETIC_ANSWER") if accepted else ("HCX_HTTP_429" if limited else "OUTPUT_CLAIMS_REJECTED" if reject else "MODEL_NO_EVIDENCE")
-    return status,accepted,dict(reject),dict(raw_claim_count=len(items),items=items,document_decisions=decisions),reviews,limited
+    summary=dict(raw_claim_count=len(items),items=items,document_decisions=decisions)
+    if shadow_enabled:summary["first_pass_shadow"]=shadow
+    return status,accepted,dict(reject),summary,reviews,limited
 
 def hcx_config_check():
     from . import config
