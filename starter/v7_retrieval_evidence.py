@@ -9,7 +9,7 @@ def require(ok, reason):
 
 class Evidence:
     def __init__(self, rows, mapping, allowed):
-        self.mentions={}; self.by_doc=defaultdict(list); self.occurrences={}; self.groups=defaultdict(set)
+        self.mentions={}; self.by_doc=defaultdict(list); self.occurrences={}; self.groups=defaultdict(set); self.profiles={}
         self.stats=Counter(); orphan={}
         for doc,mt,g,nt,ev in rows:
             require(doc in allowed and isinstance(ev,dict),'EVIDENCE_SCOPE')
@@ -19,6 +19,9 @@ class Evidence:
                 continue
             require(mt not in self.mentions and nt in mapping and mapping[nt][0]=='person' and g,'MENTION_EVIDENCE')
             self.mentions[mt]=(doc,g,mapping[nt][1]);self.by_doc[doc].append(mt);self.groups[g].add(doc)
+            profile=ev.get('profile_observation',{})
+            if isinstance(profile,dict) and profile.get('status')=='PROVISIONAL':
+                self.profiles[mt]={k:tuple(v for v in profile.get(k,[]) if isinstance(v,str)) for k in ('role','rank','org') if isinstance(profile.get(k,[]),list)}
             for e in ev.get('ownership',[]):
                 k=(e['doc_id'],e['label'],e['start'],e['end']);v=e['value_token'];owners=tuple(sorted(e['owner_mention_candidates']))
                 require(k[0]==doc and mt in owners and v in mapping and mapping[v][0]==k[1] and e['status']=='PROVISIONAL' and e['restore_authorized'] is False,'OWNERSHIP_EVIDENCE')
