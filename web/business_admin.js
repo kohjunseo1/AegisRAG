@@ -446,7 +446,7 @@ async function bindV7Detect(){
     const q=$('dQ').value.trim().toLowerCase();
     root.replaceChildren();
     for(const x of rows.filter(x=>(tab==="all"||(tab==="ready")===(x.privacy_status==="READY"))&&(!q||(x.document_id+" "+(x.doc_type||"")).toLowerCase().includes(q)))){
-      const card=document.createElement("section");card.className="ditem";card.style.cssText="border:1px solid #ead6ad;border-radius:16px;background:#fffdf8;padding:20px;margin:12px 0";
+      const card=document.createElement("section");card.className="ditem";card.style.cssText="display:block;border:1px solid #ead6ad;border-radius:16px;background:#fffdf8;padding:20px;margin:12px 0";
       const line=document.createElement("div");line.style.cssText="display:flex;align-items:center;justify-content:space-between;gap:12px";
       const head=document.createElement("div");head.textContent="문서 "+x.document_id+" · "+(x.doc_type||"업무 문서")+" · "+(x.privacy_status==="READY"?"적재 완료":"검토 대기");head.style.fontWeight="600";line.append(head);
       if(x.privacy_status!=="READY"){
@@ -475,7 +475,8 @@ async function bindV7Detect(){
       for(const item of d.items){
         const block=document.createElement("div");block.style.cssText="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding:12px 0;border-top:1px solid #ead6ad";
         const label=document.createElement("div");label.textContent="의심 부분 "+item.id+" · ";
-        const mark=document.createElement("mark");mark.style.cssText="background:#fff0c5;border-radius:4px;padding:2px 6px;white-space:pre-wrap;overflow-wrap:anywhere";mark.textContent=item.text;label.append(mark);
+        const mark=document.createElement("mark");mark.style.cssText="background:#fff0c5;border-radius:4px;padding:2px 6px;white-space:pre-wrap;overflow-wrap:anywhere";mark.textContent=item.text;
+        const context=document.createElement("div");context.className="snip";context.style.cssText="margin-top:6px;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere";context.append(document.createTextNode("… "+(item.context_before||"")),mark,document.createTextNode((item.context_after||"")+" …"));label.append(context);
         const select=document.createElement("select");select.className="fld";select.setAttribute("aria-label","의심 부분 "+item.id+" 유형");select.style.cssText="padding:8px 12px;border:1px solid #dcc69c;border-radius:8px;background:white";
         select.add(new Option("판정 선택",""));
         for(const [value,name] of V7_REVIEW_LABELS)select.add(new Option(name+(value===item.suggested_label?" (탐지 제안)":""),value));
