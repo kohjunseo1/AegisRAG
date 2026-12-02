@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from .v7_acl_runtime import target_guard, eligible_scope, ready_scope, load_scope, rank_scope, synthetic_admin_enabled
 from .v7_record_lookup import local_record_lookup, mention_inventory
 from .v7_typed_records import complaint_records
-from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question, private_detail_kind, identity_sensitive, known_subjects, DETAIL, PRIVATE_DETAIL
+from .v7_conversation import ConversationMemory, ID as CONVERSATION_ID, focused_question, private_detail_kind, identity_sensitive, known_subjects, DETAIL, PRIVATE_DETAIL, person_request_scope
 from .v7_answer_replay import (AUDIT, EVAL, DOC_SHA, read_jsonl, load_detector,
     sanitize_packet, units, document_answer, chat_preview, candidate_documents,
     user_message, hcx_config_check, need, emit)
@@ -453,16 +453,22 @@ def chat(request,text,conversation_id=None):
             result["answer"]="검색 조건을 안전하게 해석하지 못했습니다. 찾으시는 업무와 이름을 확인해 주세요."
             result["conversation_mode"]=conversation_mode
             return result
+        role_filter,broad_person=person_request_scope(CONVERSATIONS.parts.get(key,(text,)),prepared[3])
+        # Broad "person information" requires disambiguation, unless the
+        # user explicitly scoped to an observed role. Role scope never
+        # authorizes a sensitive attribute or confirms a person ID.
+        gate_options=dict(allow_unresolved_mentions=allow_unresolved,role_filter=role_filter,
+                          require_person_choice=broad_person)
         CONVERSATIONS.record_subjects(key,prepared[3])
         prior=CONVERSATIONS.citations.get(key,())
         if conversation_mode=="DETAIL" and prior and not set(prior)<=scope.allowed:
             CONVERSATIONS.discard(key)
             return empty("NO_RETRIEVAL")
         if conversation_mode=="DETAIL" and prior:
-            packet=prepare_packet(prepared,list(prior),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping,allow_unresolved_mentions=allow_unresolved)
+            packet=prepare_packet(prepared,list(prior),scope.allowed,scope.corpus,scope.evidence,scope.views,scope.mapping,**gate_options)
             packet["retrieval_diagnostics"]={"route":"prior_cited_records","selected_ids":list(prior)}
         else:
-            qstatus,packet=rank_scope(text,scope,detector=detector,gate_prune=m["gate_prune"],allow_unresolved_mentions=allow_unresolved,prepared_override=(qstatus,prepared),**{k:m[k] for k in ("dense","ce","kiwi","lr")})
+            qstatus,packet=rank_scope(text,scope,detector=detector,gate_prune=m["gate_prune"],prepared_override=(qstatus,prepared),**gate_options,**{k:m[k] for k in ("dense","ce","kiwi","lr")})
         emit("V7_CONVERSATION_ROUTE",mode=conversation_mode,parts=len(parts),name_count=len(prepared[3]),matched_name_count=sum(n in known_names for n in prepared[3]),attribute_count=sum(e["label"]!="person" for e in prepared[2]),gate_status=packet["status"] if packet else qstatus)
         ranking_only_seconds=time.perf_counter()-ranking_start
         query_detector_seconds=detector.seconds
@@ -485,8 +491,16 @@ def chat(request,text,conversation_id=None):
                     result["answer"]="현재 조회 권한이 있는 문서에서 입력한 이름과 정확히 일치하는 기록을 확인하지 못했습니다. 이름을 확인하거나 찾으시는 업무를 알려주세요."
                 elif state=="CLARIFY_MULTIPLE_TARGETS":
                     result["answer"]="질문에서 여러 인물 조건이 감지되었습니다. 인물별로 확인할 업무를 구분해 알려주세요."
-                elif state=="CLARIFY_AMBIGUOUS_PERSON":
-                    result["answer"]="같은 이름의 인물이 여러 기록에 있어 요청하신 개인정보를 특정인에게 연결할 수 없습니다. 업무 기록은 별도로 조회할 수 있습니다."
+                elif state in ("CLARIFY_AMBIGUOUS_PERSON","CLARIFY_ROLE_NOT_FOUND"):
+                    options=packet.get("role_options",[])
+                    if state=="CLARIFY_ROLE_NOT_FOUND":
+                        result["answer"]="요청하신 역할과 일치하는 인물 기록을 확인하지 못했습니다."
+                    else:
+                        result["answer"]="같은 이름으로 구분이 필요한 인물 기록이 있습니다."
+                    if options:
+                        result["answer"]+=" 문서에서 확인된 역할은 "+", ".join(options)+"입니다. 어느 쪽을 찾으시는지 알려주세요."
+                    else:
+                        result["answer"]+=" 찾으시는 분의 소속이나 업무 단서를 알려주세요."
                 elif state.startswith("CLARIFY_ANCHOR"):
                     result["answer"]="입력한 개인정보가 검색 대상에게 속한다는 근거를 확인하지 못했습니다. 업무 기록을 조회하거나 식별 조건을 확인해 주세요."
                 CONVERSATIONS.record_status(key,state)
@@ -646,7 +660,7 @@ def chat(request,text,conversation_id=None):
                     detector_seconds=round(detector.seconds,3),detector_calls=detector.calls,detector_cache_hits=detector.hits,
                     total_seconds=round(time.perf_counter()-started,3),ce_pairs=m["ce"].pairs-before,http_attempts=attempts,peak_rss_mib=peak_rss_mib())
         response=response_for(packet,us,claims,status,decisions,timing,local=local)
-        if packet.get("unresolved_mentions") and response.get("answer_citations"):
+        if (packet.get("unresolved_mentions") or packet.get("role_scoped")) and response.get("answer_citations"):
             response["answer"]="동일한 이름이 확인된 관련 기록을 각각 안내합니다. 서로 다른 기록의 인물이 동일인이라는 의미는 아닙니다.\n\n"+response["answer"]
         # Synthetic admin-only diagnostic, not the chatbot response, never restored.
         # Both arms use the same first generation, same ACL and final PII scan.
