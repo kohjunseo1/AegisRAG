@@ -259,6 +259,9 @@ def refinement_self_test():
         except RuntimeError:pass
         else:raise RuntimeError("INVALID_TEST")
     require(not fallback(p,"HTTP_429")["used_document_ids"] and len(fallback(p,"HTTP_429")["candidates"])==1,"FALLBACK_TEST")
+    require("문서 유형" in guidance(dict(p,identity_state="DEFERRED"),"QUERY_DEFERRED"),"DEFERRED_GUIDANCE_TEST")
+    require("일부 조건" in guidance(dict(p,identity_state="MULTI_SUBJECT",documents=[dict(p["documents"][0],partial_condition=True)]),"CONDITION_UNCERTAIN"),"PARTIAL_GUIDANCE_TEST")
+    require("역할" in guidance(dict(p,identity_state="AMBIGUOUS_OR_PENDING_NAME"),"MODEL_CLARIFICATION"),"AMBIGUOUS_GUIDANCE_TEST")
     print("V7_FULL88_ANSWER_SELF_TEST_PASS",flush=True)
 
 def fingerprint(value):
@@ -422,9 +425,12 @@ def main():
             elif local is not None:
                 # Local exact lookup must still run even after external failure.
                 if local["source_ids"]:
-                    obj=validate_answer(local,payload,aliases)
-                    outputs[q][mode]=obj;summary[q][mode]=dict(ok=True,used=obj["used_document_ids"],input_ids=ids,seconds=0.0,local_inventory=True)
-                    local_rows[q]=obj["used_document_ids"];outcome[q]="LOCAL_EXACT_LOOKUP"
+                    try:
+                        obj=validate_answer(local,payload,aliases)
+                        outputs[q][mode]=obj;summary[q][mode]=dict(ok=True,used=obj["used_document_ids"],input_ids=ids,seconds=0.0,local_inventory=True)
+                        local_rows[q]=obj["used_document_ids"];outcome[q]="LOCAL_EXACT_LOOKUP"
+                    except RuntimeError as e:
+                        summary[q][mode]=dict(ok=False,input_ids=ids,error=str(e) if re.fullmatch(r"[A-Z_]+",str(e)) else "LOCAL_OUTPUT_VALIDATION")
                 else:
                     summary[q][mode]=dict(ok=False,input_ids=ids,error="LOCAL_NO_EXACT_MATCH")
             elif saved is not None:
@@ -537,7 +543,7 @@ def main():
             identity_state=decisions[q]["identity_state"],category=buckets[q],error=rec.get("error"),
             answer=aobj["answer"],follow_up=aobj.get("follow_up"),gold_document_ids=sorted(gold),
             primary_document_ids=list(decisions[q]["document_candidates"]),used_document_ids=aobj["source_ids"],
-            missing_retrieval_gold=sorted(gold-primary),lost_primary_gold=sorted((gold&primary)-used),
+            missing_retrieval_gold=sorted(gold-primary),lost_primary_gold=sorted((gold&primary)-used) if buckets[q] not in ("API_ERROR","NOT_RUN") else None,
             used_non_gold=sorted(used-gold),candidate_count=len(payload["documents"]),
             human_review=dict(intent=None,correctness=None,completeness=None,role_attribution=None,
                 naturalness=None,clarification_appropriate=None,multiturn_ready=None,verdict=None,notes="")))
