@@ -206,7 +206,13 @@ def chat(request,text,conversation_id=None):
             remember_turn(key,dict(pending=diag["partial_subject"],base=effective))
         elif out["display_source_ids"] and payload["identity_state"] not in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") and not any(d["partial_condition"] for d in payload["documents"] if d["document_id"] in out["display_source_ids"]):
             original=prior["payload"] if mode=="DETAIL" else payload
-            remember_turn(key,dict(payload=original,aliases=aliases,sources=frozenset(out["display_source_ids"])))
+            # Keep the original topic's displayed evidence scope across DETAIL.
+            # A four-document extract or a single-date reply must not permanently
+            # erase the other originally selected records. Never add reserve or
+            # candidate-only documents, and keep the current output sources separate.
+            topic_sources=prior["sources"] if mode=="DETAIL" else frozenset(out["display_source_ids"])
+            require(set(out["display_source_ids"])<=set(topic_sources),"TURN_SOURCE_WIDENED")
+            remember_turn(key,dict(payload=original,aliases=aliases,sources=topic_sources))
         elif key is not None:
             TURNS.pop(key,None)
         emit("V7_FINAL_UI_ANSWER",route=diag["route"],status=out["status"],
