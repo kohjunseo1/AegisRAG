@@ -1,0 +1,265 @@
+"""Temporary A187 live-query smoke using the frozen V3 + Safe Final modules.
+Single local operator, synthetic data only. No live ACL, restoration, review writes,
+conversation memory, HTTP server, gold, or fixed evaluation query allowlist.
+Snapshot drift stops the process; approvals require a rebuilt registry.
+"""
+import argparse, hashlib, json, os, time
+from pathlib import Path
+from collections import defaultdict, Counter
+from .v7_retrieval_final_v3 import (
+    Registry, Corpus, review_audit, supplement_regions, Dense, Lexical, kiwi_terms,
+    cached_vectors, passage_views, LocalCE, canonicalize, make_hmac_token,
+    from_detector, project, marked_view, ranked, fusion, condition_ranks, cov,
+    registry_ranks, adaptive_k, best_passages, focused_prefix, rank_with_ce,
+    provisional_selection, clear_gap, rescue_top1, reserve_candidates, require, emit)
+from . import v7_answer_safe_final_lab as A
+from .v7_evidence_gate_lab import gate_query
+from .v7_grounded_response import extractive_response, protect_generated
+
+def load_runtime(a):
+    from dotenv import dotenv_values
+    from . import config
+    from .v7_model_store import read_manifest,verify,provision,DEFAULT_LOCAL
+    from .v7_context_validated import ContextValidatedOnepass
+    import psycopg
+    env=dotenv_values(Path.cwd()/'.env');require(Path.cwd().name=='privacy-rag-e2e' and config.DB_HOST==env.get('DB_HOST')=='127.0.0.1' and config.DB_PORT==5545 and env.get('DB_PORT')=='5545' and config.DB_NAME==env.get('POSTGRES_DB')=='aegisrag_v7_e2e' and config.DATA_VERSION=='v1' and config.EMBED_DIM==1024,'DB_TARGET_GUARD');key=bytes.fromhex(config.HMAC_KEY);require(len(key)==32 and config.HMAC_KEY==env.get('HMAC_KEY'),'KEY_GUARD')
+    from . import v7_reer_eval as V
+    require(V.sha(a.documents)==V.DOC_SHA,'DOCUMENT_HASH')
+    detected,dk,ready=V.read_detected(a.documents);require(dk==key and len(ready)==185,'READY_SCOPE')
+    t0=time.perf_counter();registry=Registry(json.loads(a.snapshot.read_text()),detected,key,ready);registry_init=time.perf_counter()-t0
+    def connect():return psycopg.connect(host='127.0.0.1',port=5545,dbname='aegisrag_v7_e2e',user='migration_user',password=env['MIGRATION_PASSWORD'],connect_timeout=5)
+    def guard(cur):
+        cur.execute('SELECT version_num FROM public.alembic_version');require(cur.fetchall()==[('0008',)],'MIGRATION_GUARD');cur.execute("SELECT status FROM auth.data_version WHERE version='v1'");require(cur.fetchall()==[('BUILDING',)],'NOT_BUILDING')
+    def read(cur):
+        cur.execute("SELECT c.chunk_id,c.doc_id,c.chunk_idx,c.masked_text,c.tokens FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id WHERE d.privacy_status='READY' ORDER BY c.doc_id,c.chunk_idx");return cur.fetchall()
+    with connect() as conn,conn.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        guard(cur)
+        cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+        require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
+        status_counts=review_audit(cur,ready)
+        rows=read(cur);allowed={r[1] for r in rows};require(allowed==set(ready),"A187_READY_SCOPE")
+        ts=sorted({t for r in rows for t in r[4] if not t.startswith('region_v1_')})
+        cur.execute('SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)',(ts,))
+        mapping={t:(l,n) for t,l,n in cur.fetchall()};require(set(mapping)==set(ts),"MAPPING_SCOPE")
+        bydoc=defaultdict(set)
+        for _,did,_,_,tokens in rows:bydoc[did].update(t for t in tokens if not t.startswith('region_v1_'))
+        require(all(registry.doc_tokens[d]==bydoc[d] for d in allowed),"REGISTRY_CHUNK_TOKEN_DRIFT")
+    corpus=Corpus(rows,mapping,registry.group_rows,key,allowed)
+    region_update=supplement_regions(corpus,detected,ready,key)
+    emit('V7_REGION_SUPPLEMENT',**region_update)
+    dids=sorted(corpus.plain)
+    emit("V7_PERSON_CORPUS_READY",docs=len(dids),chunks=len(rows),registry=registry.counts,scope="offline_all_READY_not_live_ACL")
+    os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',TOKENIZERS_PARALLELISM='false',PII_SPANS_CACHE='',PII_SPANS_FALLBACK='0',PII_SPANS_FILTER='0',PII_NUM_THREADS=str(a.threads))
+    manifest=read_manifest(Path.cwd()/'models/v7_model_release.json');require(manifest['revision']=='8ff10e86137c4abb2f402a0fd91264b7c02f6404','V7_REVISION')
+    if a.model_dir:folder=verify(a.model_dir,manifest)
+    else:
+        from huggingface_hub import snapshot_download
+        folder,_=provision(manifest,DEFAULT_LOCAL,fetch=lambda m:snapshot_download(m['repo_id'],revision=m['revision'],allow_patterns=sorted(m['sha256']),local_files_only=True,token=False))
+    t0=time.perf_counter();detector=ContextValidatedOnepass(folder);ner_init=time.perf_counter()-t0;prepared={};states=Counter();query_prep={}
+    class Capture:
+        def detect(self,text):self.typed,self.meta=detector.detect(text);return self.typed,self.meta
+    from kiwipiepy import Kiwi
+    t0=time.perf_counter();kiwi=Kiwi(num_workers=1);lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids});lex_init=time.perf_counter()-t0
+    t0=time.perf_counter();dense=Dense(a.batch,a.threads);dense_init=time.perf_counter()-t0
+    t0=time.perf_counter();dv,doc_cache_hit=cached_vectors(dense,[corpus.plain[d] for d in dids],'document',a.embedding_cache);doc_embedding=time.perf_counter()-t0
+    t0=time.perf_counter();passages=[];indices={}
+    for d in dids:
+        views=passage_views(corpus.text[d],mapping)
+        indices[d]=list(range(len(passages),len(passages)+len(views)));passages.extend(views)
+    pv,passage_cache_hit=cached_vectors(dense,[v[0] for v in passages],"passage",a.embedding_cache);passage_init=time.perf_counter()-t0
+    ce=LocalCE(a.batch,a.threads)
+    from .v7_evidence_gate_lab import occurrence_index
+    snap=json.loads(a.snapshot.read_text())
+    ordered=[(d,raw,sorted(es,key=lambda e:(e["start"],e["end"]))) for d,raw,es in detected]
+    mentions,attrs=occurrence_index(snap,ordered,key,ready)
+    for d,raw,es in ordered:
+        expected=[make_hmac_token(key,e["label"],raw[e["start"]:e["end"]])[0] for e in es]
+        require(A.TOKEN.findall(corpus.text[d])==expected,"DOC_SOURCE_TOKEN_ORDER_DRIFT")
+    def verify_current():
+        with connect() as conn,conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            guard(cur)
+            cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+            require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
+            require(read(cur)==rows,"DB_CHUNK_DRIFT")
+            cur.execute('SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)',(ts,))
+            require({t:(l,n) for t,l,n in cur.fetchall()}==mapping,"DB_MAPPING_DRIFT")
+    return dict(detector=detector,Capture=Capture,registry=registry,corpus=corpus,key=key,
+        ready=ready,allowed=allowed,mapping=mapping,mentions=mentions,attrs=attrs,
+        dids=dids,kiwi=kiwi,lex=lex,dense=dense,dv=dv,pv=pv,passages=passages,indices=indices,ce=ce,verify_current=verify_current,env=env)
+
+def query_packet(text,rt):
+    rt["verify_current"]()
+    corpus,key,registry=rt["corpus"],rt["key"],rt["registry"]
+    allowed,ready,mapping,dids=rt["allowed"],rt["ready"],rt["mapping"],rt["dids"]
+    kiwi,lex,ce=rt["kiwi"],rt["lex"],rt["ce"]
+    passages,indices=rt["passages"],rt["indices"]
+    cap=rt["Capture"]()
+    dec=from_detector(text,cap,key=key,lookup=corpus.index.__contains__,region_lookup=corpus.regions.__contains__)
+    if dec.output is None or dec.status not in ("SEARCH_READY","RECOVERED_LOCAL"):
+        return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0)
+    require(dec.external_transfer_approved is False,"QUERY_EGRESS")
+    manifest=dec.output.safe_token_manifest
+    names=list(dict.fromkeys(canonicalize("person",text[e["start"]:e["end"]]) for e in manifest if e["label"]=="person"))
+    proj=project(text,dec.output,cap.meta,key=key,query=True,region_lookup=corpus.regions.__contains__)
+    regs=tuple(sorted(set(dec.region_keys)|set(proj.region_keys)))
+    mask=cap.meta["mask_intervals"];record={"mask_intervals":mask,"entities":cap.typed}
+    qp_=" ".join("".join(" " if any(e["start"]<=j<e["end"] for e in mask) else ch for j,ch in enumerate(text)).split())
+    qm=marked_view(text,record,names)
+    if not (qp_ or manifest or names or regs):
+        return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0)
+    v=rt["dense"].encode([qp_],"single_query")
+    dense_scores=(v@rt["dv"].T)[0];passage_scores=(v@rt["pv"].T)[0]
+    ds=dict(zip(dids,map(float,dense_scores)));kl=lex.score(kiwi_terms(kiwi,qp_));dr=ranked(dids,ds,{});kr=ranked([d for d,v in kl.items() if v>0],kl,{})
+    req,ns,exact,rs,route=corpus.conditions(manifest,names,regs);sem=fusion([(dr,2),(kr,1)],20);base,_=condition_ranks(sem,ns,req,rs,exact)
+    cond=lambda d:(cov(d,req),cov(d,rs),cov(d,ns));expected=(len(req),len(rs),len(ns))
+    state,person_docs=registry.select(names,manifest,allowed)
+    k=adaptive_k(base,cond,route,state);can_ce=route in ("name","semantic","mixed") and bool(qp_)
+    use_passage=route in ("name","mixed") and can_ce
+    n=ce.pairs;logits={}
+    if use_passage:
+        ps,views=best_passages(passage_scores,passages,indices,names)
+        pr=ranked(dids,ps,{})
+        sem2=fusion([(dr,1),(pr,1),(kr,1)],20)
+        pbase,_=condition_ranks(sem2,ns,req,rs,exact)
+        combined=sorted(set(pbase)|set(base)|person_docs,key=lambda d:(tuple(-v for v in cond(d)),-sem2.get(d,0),-cov(d,exact),d))
+        prior=registry_ranks(combined,sem2,person_docs,req,ns,rs,exact)[0]
+        prefix=focused_prefix(prior,cond,k)
+        if len(prefix)>=2:logits=dict(zip(prefix,ce.score([(qp_,views[d]) for d in prefix])))
+        result=rank_with_ce(prior,prefix,logits,cond)
+    else:
+        prefix=base[:k] if can_ce else []
+        if len(prefix)>=2:logits=dict(zip(prefix,ce.score([(qp_,corpus.plain[d]) for d in prefix])))
+        result=rank_with_ce(base,prefix,logits,cond)
+        result,_=registry_ranks(result,sem,person_docs,req,ns,rs,exact)
+    chosen,prov=provisional_selection(result,ds,cond,expected,route)
+    if route=="semantic" and not prov:
+        rejected=clear_gap(chosen,ds,.02)
+        chosen=[d for d in chosen if d not in rejected]
+
+    rescue=None
+    if use_passage:chosen,rescue=rescue_top1(result,chosen,cond,expected,ps,prov)
+    reserve=reserve_candidates(result,chosen,cond,expected,route)
+    require(set(chosen)<=set(result)<=allowed and not set(reserve)&set(chosen),"FINAL_SCOPE")
+    row=dict(expected_condition=expected,selected=[dict(document_id=d,source_hash=ready[d],
+        condition=cond(d),status="PROVISIONAL_ONLY" if prov or d==rescue else "RETRIEVED_UNVERIFIED") for d in chosen],
+        reserve=[dict(document_id=d,source_hash=ready[d],condition=cond(d),status="RESERVE_UNVERIFIED") for d in reserve])
+    mentions,attrs=rt["mentions"],rt["attrs"]
+    decision=gate_query(row,req,ns,rs,names,manifest,registry,mentions,attrs,allowed)
+    # Preserve provisional status in the serving adapter even for top1 rescue.
+    provisional={e["document_id"] for e in row["selected"] if e["status"]=="PROVISIONAL_ONLY"}
+    for e in decision["decisions"]:
+        if e["document_id"] in provisional:
+            e["partial_condition"]=True
+            e["local_claim_candidates"]=[]
+    qtext=dec.output.sanitized_text
+    qmeta=A.query_aliases(qtext,manifest)
+    payload,aliases=A.build_payload(qtext,decision,corpus.text,mentions,attrs,mapping,chosen,[],names,regs,corpus)
+    payload["query_placeholders"]=[dict(alias=v,label=l) for v,l in qmeta.values()]
+    payload=A.graph_payload(payload,mentions,attrs,registry,decision,qmeta)
+    return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n)
+
+def normalize_display(payload,out):
+    # Source semantics remain separate. Never upgrade an excerpt to a verified
+    # claim, never use candidate membership as restoration authorization.
+    docs={d["document_id"]:d for d in payload["documents"]}
+    cited=list(out.get("source_ids",[]))
+    excerpts=list(out.get("excerpt_source_ids",[]))
+    require(set(cited+excerpts)<=set(docs),"DISPLAY_SCOPE")
+    for e in out.get("excerpts",[]):
+        d=docs[e["document_id"]];lines=d["text"].splitlines()
+        require(all(type(i) is int and 1<=i<=len(lines) for i in e["line_numbers"]),"EXCERPT_OFFSETS")
+        require("\n".join(lines[i-1] for i in e["line_numbers"])==e["quote"],"EXCERPT_SOURCE_DRIFT")
+    return dict(out,source_ids=cited,excerpt_source_ids=excerpts,
+        display_source_ids=list(dict.fromkeys(cited+excerpts)),
+        candidates=A.candidate_cards(payload),restore_authorized=False,
+        serving_authorized=False,live_acl_tested=False)
+
+def answer_packet(payload,aliases,call=None):
+    reason=None;out=None
+    if payload["documents"]:
+        local=A.local_owner_lookup(payload) or A.local_inventory(payload)
+        if local is not None and local["source_ids"]:
+            try:out=A.validate_answer(local,payload,aliases)
+            except RuntimeError:reason="LOCAL_OUTPUT_VALIDATION"
+        elif call is not None:
+            try:
+                obj,info=call(payload)
+                if obj is None:reason=info.get("error","MODEL_NO_OUTPUT")
+                else:
+                    checked=A.validate_answer(obj,payload,aliases)
+                    if checked["status"]=="CLARIFICATION_UNVERIFIED":reason="MODEL_CLARIFICATION"
+                    else:
+                        reason=protect_generated(payload,checked)
+                        if reason=="DOCUMENT_LIST_RELEVANCE_UNCERTAIN":
+                            out=extractive_response(payload,reason,restrict_ids=set(checked["source_ids"]))
+                        elif not reason:out=checked
+            except Exception as e:
+                reason=str(e) if type(e) is RuntimeError and str(e).replace("_","").isalnum() else type(e).__name__
+        else:reason="OFFLINE_ONLY"
+    else:reason="QUERY_DEFERRED" if payload["identity_state"]=="DEFERRED" else "NO_CANDIDATES"
+    if out is None:
+        out=extractive_response(payload,reason) if payload["documents"] else None
+    if out is None:out=A.fallback(payload,reason or "MODEL_NO_OUTPUT")
+    return normalize_display(payload,out)
+
+def self_test():
+    p=dict(question="[[Q1]] 처리 상태",identity_state="NAME_ONLY_HYPOTHESIS",
+        query_placeholders=[dict(alias="[[Q1]]",label="person")],
+        documents=[dict(document_id="D1",text="업무\n[[P1]] | 신청 | 진행 중",partial_condition=False,
+            matching_occurrences=[dict(query_alias="[[Q1]]",occurrence="[[P1]]",match="EXACT_NAME_TOKEN",line_number=2)],
+            attributes=[],local_person_groups=[])])
+    o=answer_packet(p,{"[[Q1]]","[[P1]]"})
+    require(o["status"]=="EXTRACTIVE_EVIDENCE" and o["display_source_ids"]==["D1"] and not o["source_ids"] and not o["restore_authorized"],"DISPLAY_FALLBACK_TEST")
+    e=answer_packet(dict(p,documents=[]),set())
+    require(not e["display_source_ids"] and not e["restore_authorized"],"NO_EVIDENCE_TEST")
+    print("V7_FINAL_LIVE_SMOKE_SELF_TEST_PASS",flush=True)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--self-test",action="store_true");p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=4)
+    p.add_argument("--snapshot",type=Path,default=Path.home()/"aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json")
+    p.add_argument("--documents",type=Path,default=Path.home()/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
+    p.add_argument("--model-dir",type=Path);p.add_argument("--embedding-cache",type=Path,default=Path.home()/"aegis_private_audit/e2e_runtime/embedding_cache")
+    p.add_argument("--send-synthetic",action="store_true");a=p.parse_args()
+    self_test()
+    if a.self_test:return
+    require(1<=a.threads<=8 and 1<=a.batch<=16,"LAB_ARGS")
+    os.umask(0o077)
+    require(a.embedding_cache.resolve().is_relative_to((Path.home()/"aegis_private_audit").resolve()),"CACHE_SCOPE")
+    rt=load_runtime(a)
+    call=None
+    if a.send_synthetic:
+        import requests
+        session=requests.Session();session.trust_env=False
+        env=rt["env"]
+        api_key=next((env.get(k) for k in ("LLM_API_KEY","CLOVA_STUDIO_API_KEY","CLOVA_API_KEY","HCX_API_KEY") if env.get(k)),None)
+        require(api_key and env.get("LLM_MODEL","HCX-007").upper()=="HCX-007","HCX_CONFIG")
+        def call(payload):
+            return A.call_with_backoff(lambda:A.hcx_call(session,api_key,payload),retries=1,base=30,max_wait=60,
+                notify=lambda n,w,err:emit("V7_HCX_429_RETRY",retry=n,wait_seconds=w,provider_code=err.get("provider_code")))
+    emit("V7_FINAL_LIVE_READY",docs=len(rt["ready"]),synthetic_only=True,hcx=a.send_synthetic,
+        policy="retriever_final_v3+safe_final_v1",live_acl=False,restore=False)
+    print("합성 데이터 질문만 입력하세요. 독립 질문 테스트이며 멀티턴은 연결 전입니다. 종료: /exit",flush=True)
+    while True:
+        try:text=input("질문> ").strip()
+        except (EOFError,KeyboardInterrupt):break
+        if text=="/exit":break
+        if not text or len(text)>2000:continue
+        try:
+            t=time.perf_counter()
+            payload,aliases,diag=query_packet(text,rt)
+            retrieval=time.perf_counter()-t
+            out=answer_packet(payload,aliases,call)
+            rt["verify_current"]()
+            emit("V7_FINAL_LIVE_ANSWER",route=diag["route"],status=out["status"],candidate_count=diag["candidate_count"],
+                display_source_ids=out["display_source_ids"],retrieval_seconds=round(retrieval,3),
+                total_seconds=round(time.perf_counter()-t,3),restore_authorized=False)
+            print(out["answer"],flush=True)
+        except Exception as e:
+            code=str(e) if type(e) is RuntimeError and str(e).replace("_","").isalnum() else type(e).__name__
+            emit("V7_FINAL_LIVE_STOP",reason=code)
+            break
+
+if __name__=="__main__":main()
