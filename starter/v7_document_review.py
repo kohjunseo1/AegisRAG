@@ -313,6 +313,8 @@ def approve(body:Approve,request:Request):
     raw,source=source_rows()
     with connection() as c:
         authorize(request,c);pending_row(c,body.doc_id,source)
+    if os.getenv("AEGIS_V7_FINAL_UI")=="1":
+        raise HTTPException(409,"현재 최신 엔진 검증 중입니다. 인물사전 증분 갱신을 연결하기 전까지 승인 적재는 비활성화됩니다.")
     if os.getenv("AEGIS_V7_AUTO_REVIEW","0")!="1":
         raise HTTPException(503,"합성 자동 적재 설정이 비활성화되어 있습니다.")
     if not body.confirmed or body.source_hash!=source.get(body.doc_id):
