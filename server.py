@@ -17,6 +17,9 @@ from starlette.concurrency import run_in_threadpool
 
 os.environ.setdefault("SEARCH_MODE", "v3")
 V7_SYNTHETIC_UI = os.getenv("AEGIS_V7_SYNTHETIC_UI") == "1"
+V7_FINAL_UI = os.getenv("AEGIS_V7_FINAL_UI") == "1"
+if V7_FINAL_UI and not V7_SYNTHETIC_UI:
+    raise RuntimeError("FINAL_PREVIEW_REQUIRES_SYNTHETIC_UI")
 
 import requests
 from fastapi import FastAPI, Request, HTTPException
@@ -48,7 +51,10 @@ async def lifespan(app):
     if V7_SYNTHETIC_UI:
         # Explicit isolated BUILDING-mode preview. Never migrate, activate, or
         # fall back to legacy V6 on this path.
-        from starter.v7_ui_preview import preload
+        if V7_FINAL_UI:
+            from starter.v7_final_ui_preview import preload
+        else:
+            from starter.v7_ui_preview import preload
         await run_in_threadpool(preload)
         yield
         return
@@ -60,7 +66,7 @@ async def lifespan(app):
 
 app = FastAPI(title="가명처리 검색 챗봇", lifespan=lifespan)
 app.include_router(business_router)
-if V7_SYNTHETIC_UI:
+if V7_SYNTHETIC_UI and not V7_FINAL_UI:
     from starter.v7_document_review import router as v7_review_router
     app.include_router(v7_review_router)
     from starter.v7_chat_history import router as v7_history_router
@@ -108,7 +114,7 @@ def start(request: Request):
 @app.get("/api/info")
 def info():
     if V7_SYNTHETIC_UI:
-        return {"search_mode":"V7 합성 테스트 · Adaptive", "embed_model":"BAAI/bge-m3",
+        return {"search_mode":"V7 Final V3 + Safe Final" if V7_FINAL_UI else "V7 합성 테스트 · Adaptive", "embed_model":"BAAI/bge-m3",
                 "llm_model":"HCX-007", "data_version":config.DATA_VERSION, "synthetic_preview":True}
     return {"search_mode": SEARCH_MODE, "embed_model": config.EMBED_MODEL, "llm_model": config.LLM_MODEL,
             "data_version": config.DATA_VERSION}
@@ -117,8 +123,11 @@ def info():
 @app.post("/api/chat")
 def chat(req: Ask, request: Request):            # 일반 def → FastAPI가 스레드에서 실행 (탐지·API 호출이 블로킹이라)
     if V7_SYNTHETIC_UI:
-        from starter.v7_ui_preview import chat as v7_chat
         try:
+            if V7_FINAL_UI:
+                from starter.v7_final_ui_preview import chat as final_chat
+                return final_chat(request,req.query)
+            from starter.v7_ui_preview import chat as v7_chat
             from starter.v7_chat_history import remember
             return remember(request,req.query,req.conversation_id,lambda:v7_chat(request,req.query,req.conversation_id))
         except HTTPException:
@@ -207,7 +216,11 @@ if(!businessCsrf){const r=await originalFetch('/api/me',{cache:'no-store'});if(!
 options={...options,headers:{...options.headers,'X-CSRF-Token':businessCsrf}};}
 const response=await originalFetch(input,options);if(typeof input==='string'&&input==='/api/chat'&&!response.ok){let d;try{d=await response.clone().json()}catch{}return new Response(JSON.stringify({error:d?.detail||'요청을 처리하지 못했습니다.'}),{status:200,headers:{'Content-Type':'application/json'}})}return response};</script>"""
     if V7_SYNTHETIC_UI:
-        bootstrap += '<style>label:has(#k){display:none}</style><script>window.V7_HISTORY_ENABLED=true;</script>'
+        bootstrap += '<style>label:has(#k){display:none}</style>'
+        if not V7_FINAL_UI:
+            bootstrap += '<script>window.V7_HISTORY_ENABLED=true;</script>'
+        else:
+            bootstrap += '<script>window.V7_HISTORY_ENABLED=false;</script>'
     with open(path, encoding='utf-8') as handle:
         html = handle.read()
     return HTMLResponse(html.replace('<head>', '<head>' + bootstrap, 1), headers={'Cache-Control': 'no-store'})
