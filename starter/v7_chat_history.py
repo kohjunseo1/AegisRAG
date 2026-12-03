@@ -74,7 +74,7 @@ def valid(request,key,h,user,policy,admin):
     from . import v7_ui_preview as ui
     if final_mode():
         from . import v7_final_ui_preview as final
-        if final.RUNTIME is None or not admin:
+        if final.RUNTIME is None:
             discard(key);return False
     if h["policy"]!=policy or not ui.fresh_scope(request,user,h["scope"]|h["docs"],ui.MODELS["source"],synthetic_admin=admin):
         discard(key);return False
