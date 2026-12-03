@@ -174,7 +174,7 @@ def local_owner_lookup(payload):
         groups.update(local_groups);ids.append(d["document_id"])
         lines.append(f"- {d['document_id']}: {next(iter(mentions))}")
     if not ids or len(groups)!=1:return None
-    answer=f"입력하신 {desc}와 일치하는 문서에서 연결된 인물은 다음과 같습니다.\n"+"\n".join(lines)+"\n문서에 기재된 관계를 기준으로 한 결과이며, 실제 현재 소유권이나 동일 인물을 확정하는 것은 아닙니다."
+    answer=f"입력하신 {desc} 값과 일치하는 문서에서 연결된 인물은 다음과 같습니다.\n"+"\n".join(lines)+"\n문서에 기재된 관계를 기준으로 한 결과이며, 실제 현재 소유권이나 동일 인물을 확정하는 것은 아닙니다."
     return dict(kind="FACTS",answer=answer,source_ids=ids)
 
 def local_inventory(payload):
