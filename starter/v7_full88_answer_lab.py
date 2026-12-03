@@ -2,7 +2,8 @@
 No retrieval/DB changes. Gold enters only after all outputs are frozen.
 Explicit --send-synthetic required for HCX. No raw values in model payload.
 """
-import argparse, hashlib, json, os, time, gc, re, uuid, tempfile
+import argparse, hashlib, json, os, time, gc, re, uuid, tempfile, math
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from collections import Counter, defaultdict, deque
 from .v7_evidence_gate_lab import (validate_handoff, occurrence_index, gate_query, gate_self_test)
@@ -227,6 +228,61 @@ def sample_queries(qids,decisions,limit):
             if bins[k] and len(chosen)<limit:chosen.append(bins[k].popleft())
     return chosen
 
+def rate_headers(response):
+    out={}
+    for kind in ("requests","tokens"):
+        for field in ("limit","remaining","reset"):
+            k=f"x-ratelimit-{field}-{kind}"
+            v=response.headers.get(k,"")
+            if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:ms|s|m|h)?",v):out[k]=v
+    return out
+
+def reset_seconds(value):
+    m=re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(ms|s|m|h)?",str(value or ""))
+    if not m:return 0.0
+    return float(m[1])*{None:1,"ms":.001,"s":1,"m":60,"h":3600}[m[2]]
+
+def retry_after_seconds(value):
+    if re.fullmatch(r"[0-9]{1,8}",value):return float(value)
+    if value:
+        try:return max(0.0,parsedate_to_datetime(value).timestamp()-time.time())
+        except (ValueError,TypeError,OverflowError):pass
+    return 0.0
+
+def retry_delay(info,base,n):
+    headers=info.get("rate_headers",{})
+    return math.ceil(max(base*2**n,info.get("retry_after_seconds",0) or 0,
+        reset_seconds(headers.get("x-ratelimit-reset-requests")),
+        reset_seconds(headers.get("x-ratelimit-reset-tokens"))))+1
+
+def call_with_backoff(call,*,retries,base,max_wait,sleep=time.sleep,notify=None):
+    attempts=[]
+    total_wait=0
+    for n in range(retries+1):
+        obj,info=call()
+        attempts.append(dict(info))
+        if info.get("error")!="HTTP_429" or n==retries:break
+        wait=retry_delay(info,base,n)
+        if wait>max_wait:
+            info=dict(info,retry_wait_exceeds_cap=True);break
+        if notify:notify(n+1,wait,info)
+        sleep(wait);total_wait+=wait
+    return obj,dict(info,http_attempts=len(attempts),retry_wait_seconds=total_wait,http_attempt_details=attempts)
+
+def rate_limit_self_test():
+    responses=iter([(None,dict(error="HTTP_429",rate_headers={"x-ratelimit-reset-tokens":"45s"})),
+                    (None,dict(error="HTTP_429",retry_after_seconds=70)),
+                    ({"answer":"ok"},dict(seconds=1))])
+    waits=[]
+    obj,info=call_with_backoff(lambda:next(responses),retries=3,base=30,max_wait=180,sleep=waits.append)
+    require(obj=={"answer":"ok"} and waits==[46,71] and info["http_attempts"]==3,"BACKOFF_TEST")
+    waits=[]
+    _,info=call_with_backoff(lambda:(None,dict(error="HTTP_429",retry_after_seconds=999)),retries=3,base=30,max_wait=180,sleep=waits.append)
+    require(not waits and info["http_attempts"]==1 and info["retry_wait_exceeds_cap"],"BACKOFF_CAP_TEST")
+    _,info=call_with_backoff(lambda:(None,dict(error="HTTP_401")),retries=3,base=30,max_wait=180,sleep=waits.append)
+    require(not waits and info["http_attempts"]==1,"NO_AUTH_RETRY_TEST")
+    print("V7_RATE_LIMIT_SELF_TEST_PASS",flush=True)
+
 def hcx_call(session,key,payload):
     body=dict(messages=[dict(role="system",content=PROMPT),dict(role="user",content=json.dumps(compact(payload),ensure_ascii=False))],
         temperature=0.0,topP=0.8,maxCompletionTokens=4096,thinking={"effort":"none"},responseFormat={"type":"json","schema":SCHEMA})
@@ -237,11 +293,16 @@ def hcx_call(session,key,payload):
     elapsed=time.perf_counter()-t
     if r.status_code!=200:
         retry=r.headers.get("Retry-After","")
+        code=None
+        try:
+            raw=r.json().get("status",{}).get("code")
+            if re.fullmatch(r"[0-9]{3,6}",str(raw)):code=str(raw)
+        except (ValueError,TypeError,AttributeError):pass
         return None,dict(error="HTTP_"+str(r.status_code),seconds=elapsed,
-            retry_after=retry if re.fullmatch(r"[0-9]{1,8}",retry) else None)
+            provider_code=code,retry_after_seconds=retry_after_seconds(retry),rate_headers=rate_headers(r))
     data=r.json();result=data.get("result",{});content=result.get("message",{}).get("content")
     require(type(content) is str,"HCX_CONTENT")
-    info=dict(seconds=elapsed,usage=result.get("usage",{}),finish_reason=result.get("finishReason"))
+    info=dict(seconds=elapsed,usage=result.get("usage",{}),finish_reason=result.get("finishReason"),rate_headers=rate_headers(r))
     try:return json.loads(content),info
     except (ValueError,TypeError):return None,dict(**info,error="OUTPUT_JSON")
 
@@ -295,9 +356,9 @@ def open_checkpoint(path,plans):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--out',type=Path);p.add_argument('--batch',type=int,default=4);p.add_argument('--threads',type=int,default=4);p.add_argument('--model-dir',type=Path);p.add_argument('--snapshot',type=Path,default=Path.home()/'aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json');p.add_argument('--documents',type=Path,default=Path.home()/'AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl');p.add_argument('--self-test',action='store_true');p.add_argument('--handoff',type=Path);p.add_argument('--gate',type=Path);p.add_argument('--limit',type=int,default=88);p.add_argument('--reserve-k',type=int,default=8);p.add_argument('--prior',type=Path,required=False);p.add_argument('--modes',nargs='+',choices=['PRIMARY'],default=['PRIMARY']);p.add_argument('--diagnostic',nargs='*',default=[]);p.add_argument('--send-synthetic',action='store_true');p.add_argument('--interval',type=float,default=10.0);p.add_argument('--checkpoint',type=Path);p.add_argument('--selection-answers',type=Path);p.add_argument('--max-calls',type=int,default=88);a=p.parse_args();gate_self_test();refinement_self_test()
+    p=argparse.ArgumentParser();p.add_argument('--out',type=Path);p.add_argument('--batch',type=int,default=4);p.add_argument('--threads',type=int,default=4);p.add_argument('--model-dir',type=Path);p.add_argument('--snapshot',type=Path,default=Path.home()/'aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json');p.add_argument('--documents',type=Path,default=Path.home()/'AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl');p.add_argument('--self-test',action='store_true');p.add_argument('--handoff',type=Path);p.add_argument('--gate',type=Path);p.add_argument('--limit',type=int,default=88);p.add_argument('--reserve-k',type=int,default=8);p.add_argument('--prior',type=Path,required=False);p.add_argument('--modes',nargs='+',choices=['PRIMARY'],default=['PRIMARY']);p.add_argument('--diagnostic',nargs='*',default=[]);p.add_argument('--send-synthetic',action='store_true');p.add_argument('--interval',type=float,default=10.0);p.add_argument('--checkpoint',type=Path);p.add_argument('--selection-answers',type=Path);p.add_argument('--max-calls',type=int,default=88);p.add_argument('--retry-429',type=int,default=3);p.add_argument('--retry-base',type=float,default=30);p.add_argument('--max-retry-wait',type=float,default=180);a=p.parse_args();gate_self_test();refinement_self_test();rate_limit_self_test()
     if a.self_test:return
-    require(a.gate and a.gate.is_file() and 1<=a.limit<=88 and 1<=a.reserve_k<=8 and a.interval>=0 and 0<=a.max_calls<=88,'LAB_ARGS')
+    require(a.gate and a.gate.is_file() and 1<=a.limit<=88 and 1<=a.reserve_k<=8 and a.interval>=0 and 0<=a.max_calls<=88 and 0<=a.retry_429<=5 and 1<=a.retry_base<=180 and 1<=a.max_retry_wait<=600,'LAB_ARGS')
     require(a.handoff and a.handoff.is_file(),'HANDOFF_REQUIRED')
     require(a.out and not a.out.exists() and a.out.resolve().is_relative_to((Path.home()/'aegis_private_audit').resolve()),'OUTPUT_REQUIRED_OR_EXISTS');require(a.batch>0 and a.threads>0,'BAD_ARGS');os.umask(0o077)
     from dotenv import dotenv_values
@@ -441,7 +502,10 @@ def main():
             else:
                 obj=None;info={};calls+=1
                 try:
-                    obj,info=hcx_call(session,api_key,payload)
+                    obj,info=call_with_backoff(lambda:hcx_call(session,api_key,payload),
+                        retries=a.retry_429,base=a.retry_base,max_wait=a.max_retry_wait,
+                        notify=lambda n,w,err:emit("V7_HCX_429_RETRY",query=q,retry=n,wait_seconds=w,
+                            provider_code=err.get("provider_code"),rate_headers=err.get("rate_headers",{})))
                     if obj is not None:
                         diag=structural_diagnostic(obj,payload)
                         checked=validate_answer(obj,payload,aliases)
@@ -457,10 +521,22 @@ def main():
                 except Exception as e:
                     summary[q][mode]=dict(ok=False,input_ids=ids,**info,diagnostic=structural_diagnostic(obj,payload),error=str(e) if isinstance(e,RuntimeError) and re.fullmatch(r"[A-Z_]+",str(e)) else type(e).__name__)
                 rec=summary[q][mode]
-                state["attempts"].append(dict(query=q,mode=mode,ok=rec["ok"],error=rec.get("error"),seconds=rec.get("seconds")))
+                state["attempts"].append(dict(query=q,mode=mode,ok=rec["ok"],error=rec.get("error"),seconds=rec.get("seconds"),http_attempts=rec.get("http_attempts",1),provider_code=rec.get("provider_code"),rate_headers=rec.get("rate_headers",{}),retry_wait_seconds=rec.get("retry_wait_seconds",0)))
                 if rec["ok"]:state["accepted"].setdefault(q,{})[mode]=dict(answer=outputs[q][mode],summary=rec)
                 save_checkpoint(cp,state)
-                if not stop:time.sleep(a.interval)
+                if not stop:
+                    headers=rec.get("rate_headers",{})
+                    wait=a.interval
+                    if headers.get("x-ratelimit-remaining-requests")=="0":
+                        wait=max(wait,reset_seconds(headers.get("x-ratelimit-reset-requests"))+1)
+                    # Reserve completion budget plus conservative next-input allowance.
+                    # Avoid waiting on token headers if no reset interval was provided.
+                    remaining=headers.get("x-ratelimit-remaining-tokens")
+                    if remaining is not None and reset_seconds(headers.get("x-ratelimit-reset-tokens"))>0 and re.fullmatch(r"[0-9]+",remaining) and int(remaining)<8192:
+                        wait=max(wait,reset_seconds(headers.get("x-ratelimit-reset-tokens"))+1)
+                    if wait>a.max_retry_wait and wait>a.interval:
+                        stop=True;emit("V7_HCX_RESET_WAIT_EXCEEDS_CAP",wait_seconds=wait)
+                    else:time.sleep(wait)
             if not summary[q][mode]["ok"]:
                 outputs[q][mode]=fallback(payload,summary[q][mode]["error"])
                 fallback_rows[q]=ids;outcome[q]="CANDIDATES_ONLY"
@@ -550,6 +626,8 @@ def main():
     review_path=a.out.with_name(a.out.stem+"_review.json")
     with review_path.open("x") as f:json.dump(review,f,ensure_ascii=False,indent=2)
     result["review_file"]=str(review_path)
+    result["cumulative_http_attempts"]=sum(x.get("http_attempts",1) for x in state["attempts"])
+    result["retry_wait_seconds_cumulative"]=sum(x.get("retry_wait_seconds",0) for x in state["attempts"])
     result["human_answer_accuracy_measured"]=False
     result["natural_language_multiturn_tested"]=False
     with a.out.open("x") as f:json.dump(result,f,indent=2)
