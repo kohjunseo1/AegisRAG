@@ -1,6 +1,6 @@
 """Opt-in local A187 browser preview of frozen V3 + Safe Final.
-Full-scope synthetic admin only, existing authentication, no restoration,
-history, review writes, or production serving. No implicit legacy fallback.
+Existing authenticated local accounts, ACL-scoped retrieval and optional audited
+field restoration. No review writes or production serving. No legacy fallback.
 """
 import argparse
 import hashlib
@@ -76,7 +76,7 @@ def preload():
     require(1<=a.threads<=8,"FINAL_PREVIEW_THREADS")
     os.umask(0o077)
     rt=live.load_runtime(a)
-    # A full-scope synthetic admin is the ONLY supported preview principal.
+    # Admin full scope is explicit synthetic preview only. Staff use live ACL.
     # No migration credentials are accepted from an HTTP request.
     if os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")=="1":
         import requests
@@ -251,7 +251,11 @@ def chat(request,text,conversation_id=None):
         mode,effective=resolve_turn(text,prior,tuple(rt["corpus"].names))
         t=time.perf_counter()
         if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE"):
-            msg={"PRIVATE_DETAIL":"현재 미리보기에서는 개인정보 복원을 지원하지 않습니다. 업무 내용은 확인할 수 있습니다.",
+            from .v7_conversation import private_detail_kind
+            kind=private_detail_kind(text)
+            permitted=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" and state["levels"].get(kind,"NONE") in ("PARTIAL","FULL")
+            privacy_msg=("후속 질문만으로 개인정보의 소유 관계를 확정하기 어렵습니다. 앞서 조회한 문서에서 확인해 주세요." if permitted else "현재 계정 또는 조회 모드에서는 요청하신 개인정보를 제공할 수 없습니다.")
+            msg={"PRIVATE_DETAIL":privacy_msg,
                  "NO_CONTEXT":"어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요.",
                  "UNSUPPORTED_REFERENCE":"어떤 기록을 말씀하시는지 확인할 수 있도록 대상과 궁금한 내용을 조금 더 구체적으로 알려주세요."}[mode]
             response=old.empty("CLARIFY_CONTEXT")
