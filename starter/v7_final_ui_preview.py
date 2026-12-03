@@ -3,6 +3,8 @@ Full-scope synthetic admin only, existing authentication, no restoration,
 history, review writes, or production serving. No implicit legacy fallback.
 """
 import argparse
+import hashlib
+from collections import OrderedDict
 import os
 import re
 import time
@@ -12,11 +14,53 @@ from types import SimpleNamespace
 from . import v7_final_live_smoke as live
 from . import v7_ui_preview as old
 from .v7_acl_runtime import target_guard, synthetic_admin_enabled
+from .v7_conversation import ID, DETAIL, RETRY, PRIVATE_DETAIL, REFERENCE, known_subject_spans
+from .v7_ranking import suffix
 from .v7_answer_safe_final_lab import ALIAS, TOKEN, hcx_call, require, emit
 
 LOCK=RLock()
 RUNTIME=None
 CALL=None
+TURNS=OrderedDict()
+TTL=1800
+MAX_TURNS=64
+# Closed follow-up grammar. No arbitrary new name or identifier can be
+# concatenated into the prior subject. The prior user/assistant prose is not
+# sent to the provider; only masked query and previously displayed sources.
+ROLE_DETAIL=re.compile(r"(?:그\s*(?:건|문서|신청|사건|고객)(?:의)?\s*)?(?:담당자|담당\s*직원|담당\s*부서|심사역|신청인|대리인|승인자|처리\s*담당자)(?:은|는|이|가|도)?\s*(?:누구(?:야|인가요|인지)?|어디(?:야|인가요)?|알려\s*(?:줘|주세요))?\s*[?.!]*\Z")
+def resolve_turn(text,prior,known_names):
+    if re.match(r"^새\s*질문\s*[:：]",text):
+        return "NEW_TOPIC",re.sub(r"^새\s*질문\s*[:：]\s*","",text)
+    if prior and prior.get("pending"):
+        partial,a,b=prior["pending"]
+        base=prior["base"]
+        found=known_subject_spans(text,known_names)
+        if len(found)==1:
+            start,end,name=found[0]
+            tail=text[end:].strip()
+            if not text[:start].strip() and re.fullmatch(r"(?:님|씨)?\s*(?:고객|직원)?\s*(?:이야|이에요|입니다|이요|요|말이야)?\s*[?.!]*",tail) and suffix(name,partial) and len(name)>len(partial) and base[a:b]==partial:
+                return "REFINE_NAME",base[:a]+name+base[b:]
+    if PRIVATE_DETAIL.fullmatch(text):return "PRIVATE_DETAIL",text
+    if DETAIL.fullmatch(text) or ROLE_DETAIL.fullmatch(text) or RETRY.fullmatch(text):
+        if not prior or not prior.get("payload") or not prior.get("sources"):return "NO_CONTEXT",text
+        return "DETAIL",text
+    if REFERENCE.search(text) and not known_subject_spans(text,known_names):
+        return "UNSUPPORTED_REFERENCE",text
+    return "NEW_TOPIC",text
+
+def remember_turn(key,entry,now=None):
+    if key is None:return
+    now=time.monotonic() if now is None else now
+    TURNS.pop(key,None)
+    TURNS[key]=dict(entry,ts=now)
+    while len(TURNS)>MAX_TURNS:TURNS.popitem(last=False)
+
+def prior_turn(key,now=None):
+    now=time.monotonic() if now is None else now
+    for k,v in list(TURNS.items()):
+        if now-v["ts"]>TTL:TURNS.pop(k,None)
+    return TURNS.get(key)
+
 LABELS={"person":"인물","phone_number":"전화번호","email":"이메일",
         "address":"주소","resident_registration_number":"주민등록번호",
         "account_number":"계좌번호","card_number":"카드번호"}
@@ -46,8 +90,13 @@ def preload():
         CALL=call
     else:CALL=None
     RUNTIME=rt
+    TURNS.clear()
+    # Reuse resident detector in existing team review detail route. Approval
+    # stays disabled until append registry and runtime refresh are integrated.
+    old.MODELS=dict(detector=rt["detector"],dense=rt["dense"],source=old.source_hashes())
+    old.LOCK=LOCK
     emit("V7_FINAL_UI_READY",documents=len(rt["ready"]),hcx=CALL is not None,
-        synthetic_admin_only=True,restore=False,multiturn=False,db_writes=False)
+        synthetic_admin_only=True,restore=False,multiturn=True,review_read_only=True,db_writes=False)
 
 def access(request,rt,principal=None):
     from fastapi import HTTPException
@@ -109,7 +158,7 @@ def render(payload,out,timing):
         restored={},restored_documents=[],restore_authorized=False,answer_authorized=False,
         restore_status="PREVIEW_DISABLED",conversation_mode="INDEPENDENT",timing=timing)
 
-def chat(request,text):
+def chat(request,text,conversation_id=None):
     require(RUNTIME is not None,"FINAL_UI_NOT_READY")
     rt=RUNTIME
     with LOCK:
@@ -117,17 +166,52 @@ def chat(request,text):
         text=text.strip()
         if not text or len(text)>2000 or old.contains_config_secret(text):
             return old.empty("QUERY_NOT_READY")
+        from .business_admin import COOKIE
+        from fastapi import HTTPException
+        if conversation_id is not None and (not isinstance(conversation_id,str) or not ID.fullmatch(conversation_id)):
+            raise HTTPException(400,"대화 식별자를 확인해 주세요.")
+        key=(principal,hashlib.sha256(request.cookies.get(COOKIE,"").encode()).hexdigest(),conversation_id) if conversation_id else None
+        rt["verify_current"]()
+        prior=prior_turn(key)
+        mode,effective=resolve_turn(text,prior,tuple(rt["registry"].by_name))
         t=time.perf_counter()
-        payload,aliases,diag=live.query_packet(text,rt)
+        if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE"):
+            msg={"PRIVATE_DETAIL":"현재 미리보기에서는 개인정보 복원을 지원하지 않습니다. 업무 내용은 확인할 수 있습니다.",
+                 "NO_CONTEXT":"어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요.",
+                 "UNSUPPORTED_REFERENCE":"어떤 기록을 말씀하시는지 확인할 수 있도록 대상과 궁금한 내용을 조금 더 구체적으로 알려주세요."}[mode]
+            response=old.empty("CLARIFY_CONTEXT")
+            response.update(answer=msg,conversation_mode=mode,restore_status="PREVIEW_DISABLED")
+            return response
+        if mode=="DETAIL":
+            payload=dict(prior["payload"])
+            payload["documents"]=[d for d in payload["documents"] if d["document_id"] in prior["sources"]]
+            require(bool(payload["documents"]),"FINAL_TURN_SOURCE_SCOPE")
+            if not RETRY.fullmatch(effective):
+                payload["question"]="이전 조회 조건: "+payload["question"]+"\n현재 질문: "+effective+"\n현재 질문에만 답하세요."
+            aliases=prior["aliases"]
+            diag=dict(route="PRIOR_DISPLAYED_EVIDENCE",ce_pairs=0)
+        else:
+            if key is not None:TURNS.pop(key,None)
+            payload,aliases,diag=live.query_packet(effective,rt)
         retrieval=time.perf_counter()-t
         out=live.answer_packet(payload,aliases,CALL)
         answer_time=time.perf_counter()-t-retrieval
         rt["verify_current"]()
         access(request,rt,principal)
         response=render(payload,out,dict(retrieval_seconds=retrieval,answer_seconds=answer_time,total_seconds=time.perf_counter()-t))
+        response["conversation_mode"]=mode
+        # Store only masked evidence for ordinary turns. Raw base exists in RAM
+        # for a pending partial-name repair only; never sent or logged as-is.
+        if out["status"]=="CLARIFY_PARTIAL_NAME" and diag.get("partial_subject"):
+            remember_turn(key,dict(pending=diag["partial_subject"],base=effective))
+        elif out["display_source_ids"] and payload["identity_state"] not in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") and not any(d["partial_condition"] for d in payload["documents"] if d["document_id"] in out["display_source_ids"]):
+            original=prior["payload"] if mode=="DETAIL" else payload
+            remember_turn(key,dict(payload=original,aliases=aliases,sources=frozenset(out["display_source_ids"])))
+        elif key is not None:
+            TURNS.pop(key,None)
         emit("V7_FINAL_UI_ANSWER",route=diag["route"],status=out["status"],
             candidates=len(response["docs"]),display_sources=response["display_source_ids"],
-            identity_state=payload["identity_state"],fallback_reason=out.get("reason"),
+            identity_state=payload["identity_state"],fallback_reason=out.get("reason"),conversation_mode=mode,
             answer_kind=out.get("kind"),ce_pairs=diag.get("ce_pairs",0),
             retrieval_seconds=round(retrieval,3),answer_seconds=round(answer_time,3),
             total_seconds=round(response["timing"]["total_seconds"],3),restore=False)
@@ -144,6 +228,19 @@ def self_test():
     try:render(p,dict(o,answer="[[P9]]"),{})
     except RuntimeError:pass
     else:raise RuntimeError("FINAL_UI_FOREIGN_ALIAS_TEST")
+    names=("가상민","나상민","가상연")
+    pending=dict(pending=("상민",0,2),base="상민 고객 심사 결과")
+    require(resolve_turn("가상민 고객이야.",pending,names)==("REFINE_NAME","가상민 고객 심사 결과"),"TURN_NAME_REFINEMENT")
+    require(resolve_turn("가상연 고객 심사 결과",pending,names)[0]=="NEW_TOPIC","TURN_NEW_SUBJECT")
+    prior=dict(payload=p,aliases={"[[P1]]","[[A1]]"},sources={"D"})
+    require(resolve_turn("적용일은 언제야?",prior,names)[0]=="DETAIL","TURN_DETAIL")
+    require(resolve_turn("담당자는?",prior,names)[0]=="DETAIL","TURN_ROLE")
+    require(resolve_turn("그 사람 전화번호도 알려줘",prior,names)[0]=="PRIVATE_DETAIL","TURN_PRIVACY")
+    require(resolve_turn("적용일은 언제야?",None,names)[0]=="NO_CONTEXT","TURN_NO_CONTEXT")
+    remember_turn(("a","s","c"),prior,now=0)
+    require(prior_turn(("b","s","c"),now=1) is None,"TURN_SESSION_SCOPE")
+    require(prior_turn(("a","s","c"),now=TTL+1) is None,"TURN_TTL")
+    TURNS.clear()
     print("V7_FINAL_UI_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":
