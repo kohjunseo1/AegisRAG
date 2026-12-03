@@ -206,7 +206,7 @@ def business_script():
 def authenticated_chat_page(request, path):
     try:
         with connection() as conn:
-            current(request, conn)
+            user, _ = current(request, conn)
     except HTTPException as error:
         if error.status_code in (401, 403):
             return RedirectResponse('/login', status_code=303)
@@ -223,6 +223,9 @@ const response=await originalFetch(input,options);if(typeof input==='string'&&in
     with open(path, encoding='utf-8') as handle:
         html = handle.read()
     if V7_FINAL_UI:
+        # Keep navigation outside the scrolling message pane. Isolate stacking
+        # so long responses/document cards cannot intercept header clicks.
+        bootstrap += '<style>.chat,.history-main{min-height:0;min-width:0;overflow:hidden}.chat>.top,.history-main>header{position:relative;z-index:10;flex:0 0 auto;background:var(--bg);flex-wrap:wrap}#log{position:relative;z-index:0;isolation:isolate;min-height:0;flex:1 1 0;overflow-y:auto}html,body{overflow:hidden}#adminLink{position:relative;z-index:11;pointer-events:auto}</style>'
         # User-facing final preview only: retain team pages and document cards,
         # suppress developer-only timing/token diagnostics. No HTML file edits.
         html=html.replace('${timingText ? `<div class="meta">${esc(timingText)}</div>` : ""}', '')
@@ -233,6 +236,9 @@ const response=await originalFetch(input,options);if(typeof input==='string'&&in
         html=html.replace('<span class="tail">💡 주황색 이름표는 개인정보를 숨긴 표시예요.${Object.keys(shown).length ? " 초록색은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 거예요." : ""}</span>', '')
         html=html.replace('어흥이가 찾은 자료 보기 (${docs.length}건)', '관련 문서 보기 (${docs.length}건)')
         html=html.replace('처리 과정 보기 (문서 ${docs.length}건)', '관련 문서 보기 (${docs.length}건)')
+    if not user.get("can_manage_users"):
+        html=html.replace('<a id="adminLink" href="/admin" hidden>관리자 페이지</a>', '')
+    html=html.replace('document.getElementById("adminLink").hidden = !me.can_manage_users;', 'const adminLink=document.getElementById("adminLink");if(adminLink)adminLink.hidden=!me.can_manage_users;')
     return HTMLResponse(html.replace('<head>', '<head>' + bootstrap, 1), headers={'Cache-Control': 'no-store'})
 
 
