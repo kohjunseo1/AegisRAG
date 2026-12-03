@@ -227,10 +227,10 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":
 // 권한에 따라 서버가 보내 준 표시값(restored)이 있으면 토큰 자리에 넣고, 없으면 가명 토큰을 그대로 보여줍니다.
 // 일부 복원 값의 * 는 &#42; 로 바꿔 답변의 **굵게** 변환과 섞이지 않게 합니다.
 let shown = {};
-const chips = (s, allowRestore = true) => esc(s).replace(/&lt;([A-Z_]+_[0-9a-f]{8})&gt;|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?/g, (m, t) => {
+const chips = (s, allowRestore = true, values = shown) => esc(s).replace(/&lt;([A-Z_]+_[0-9a-f]{8})&gt;|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?/g, (m, t) => {
   const key = t ? "<" + t + ">" : m.match(/^\[D\d+_[PV]\d+\]/)[0];
   const label = t || m;
-  const r = allowRestore ? shown[key] : null;
+  const r = allowRestore ? values[key] : null;
   return r ? `<span class="tok restored" title="${label} · ${r.level === "FULL" ? "전체" : "일부"} 복원">${esc(r.value).replace(/\*/g, "&#42;")}</span>` : `<span class="tok">${label}</span>`;
 });
 const br = s => s.replace(/\n/g, "<br>");
@@ -273,6 +273,7 @@ function row(who, html){
 // 오른쪽 채팅에 넣을 답변 (LLM 답변은 그대로 표시)
 function answerHtml(res){
   shown = res.restored || {};
+  const docShown = res.document_restored || shown;
   const tm = res.timing || {};
   const timingText = Number.isFinite(tm.total_seconds) ? `처리 시간 ${tm.total_seconds.toFixed(1)}초 (검색 ${(tm.retrieval_seconds || 0).toFixed(1)}초 · 답변 ${(tm.answer_seconds || 0).toFixed(1)}초)` : '';
   const restoreNote = res.restore_status === 'RESTORE_NOT_RELEASED' ? '<div class="meta">복원 검증을 통과하지 못해 개인정보는 가명 상태로 표시합니다.</div>' : '';
@@ -280,9 +281,9 @@ function answerHtml(res){
   const list = docs.map((d, i) => {
     const hit = (d.tokens || []).some(t => qt.has(t));
     const canShow = !res.synthetic_preview || (res.restored_documents || []).includes(d.doc_id);
-    const targets = (d.target_aliases || []).map(t => chips(t, canShow)).join(" · ");
+    const targets = (d.target_aliases || []).map(t => chips(t, canShow, docShown)).join(" · ");
     const docText = canShow && res.synthetic_preview ? d.masked_text.replace("[가명처리 문서]", "[권한에 따라 복원된 문서]") : d.masked_text;
-    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · 점수 " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">🔑 이름표 일치</span>' : ""}${targets ? `<div class="key">검색 대상: ${targets}</div>` : ""}<pre>${chips(docText, canShow)}</pre></div>`;
+    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · 점수 " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">🔑 이름표 일치</span>' : ""}${targets ? `<div class="key">검색 대상: ${targets}</div>` : ""}<pre>${chips(docText, canShow, docShown)}</pre></div>`;
   }).join("");
   const tokens = [...qt].map(t => chips(t)).join(" ") || "표시된 문서별 검색 대상을 확인하세요.";
   const body = res.answer ? br(chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")) : "LLM 키가 없어서 답변 대신 찾은 자료만 보여드려요.";
