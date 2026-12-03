@@ -69,7 +69,7 @@ app.include_router(business_router)
 if V7_SYNTHETIC_UI:
     from starter.v7_document_review import router as v7_review_router
     app.include_router(v7_review_router)
-if V7_SYNTHETIC_UI and not V7_FINAL_UI:
+if V7_SYNTHETIC_UI:
     from starter.v7_chat_history import router as v7_history_router
     app.include_router(v7_history_router)
 
@@ -127,7 +127,8 @@ def chat(req: Ask, request: Request):            # 일반 def → FastAPI가 스
         try:
             if V7_FINAL_UI:
                 from starter.v7_final_ui_preview import chat as final_chat
-                return final_chat(request,req.query,req.conversation_id)
+                from starter.v7_chat_history import remember
+                return remember(request,req.query,req.conversation_id,lambda:final_chat(request,req.query,req.conversation_id))
             from starter.v7_ui_preview import chat as v7_chat
             from starter.v7_chat_history import remember
             return remember(request,req.query,req.conversation_id,lambda:v7_chat(request,req.query,req.conversation_id))
@@ -218,10 +219,7 @@ options={...options,headers:{...options.headers,'X-CSRF-Token':businessCsrf}};}
 const response=await originalFetch(input,options);if(typeof input==='string'&&input==='/api/chat'&&!response.ok){let d;try{d=await response.clone().json()}catch{}return new Response(JSON.stringify({error:d?.detail||'요청을 처리하지 못했습니다.'}),{status:200,headers:{'Content-Type':'application/json'}})}return response};</script>"""
     if V7_SYNTHETIC_UI:
         bootstrap += '<style>label:has(#k){display:none}</style>'
-        if not V7_FINAL_UI:
-            bootstrap += '<script>window.V7_HISTORY_ENABLED=true;</script>'
-        else:
-            bootstrap += '<script>window.V7_HISTORY_ENABLED=false;</script>'
+        bootstrap += '<script>window.V7_HISTORY_ENABLED=true;</script>'
     with open(path, encoding='utf-8') as handle:
         html = handle.read()
     if V7_FINAL_UI:
