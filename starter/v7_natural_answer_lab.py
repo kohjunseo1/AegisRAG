@@ -260,6 +260,17 @@ def main():
     require(a.gate and a.gate.is_file() and 1<=a.limit<=88 and 1<=a.reserve_k<=8 and a.interval>=0,'LAB_ARGS')
     require(a.handoff and a.handoff.is_file(),'HANDOFF_REQUIRED')
     require(a.out and not a.out.exists() and a.out.resolve().is_relative_to((Path.home()/'aegis_private_audit').resolve()),'OUTPUT_REQUIRED_OR_EXISTS');require(a.batch>0 and a.threads>0,'BAD_ARGS');os.umask(0o077)
+    # Optional selection dependency is resolved only when requested, before NER/DB setup.
+    selection=None
+    validate_selection=None
+    if "CONSERVATIVE" in a.modes:
+        require(a.selection_answers is not None and a.selection_answers.is_file(),"SELECTION_REQUIRED")
+        try:
+            from .v7_evidence_selection_lab import validate_answer as validate_selection
+        except ModuleNotFoundError as e:
+            if e.name!="starter.v7_evidence_selection_lab":raise
+            p.error("CONSERVATIVE requires starter/v7_evidence_selection_lab.py; restore it from origin/feature/v7-rag-e2e")
+        selection=json.loads(a.selection_answers.read_text())
     from dotenv import dotenv_values
     from . import config
     from .v7_model_store import read_manifest,verify,provision,DEFAULT_LOCAL
@@ -352,9 +363,6 @@ def main():
         session=requests.Session();session.trust_env=False
         api_key=next((env.get(k) for k in ("LLM_API_KEY","CLOVA_STUDIO_API_KEY","CLOVA_API_KEY","HCX_API_KEY") if env.get(k)),None)
         require(api_key and env.get("LLM_MODEL","HCX-007").upper()=="HCX-007","HCX_CONFIG")
-    selection=json.loads(a.selection_answers.read_text()) if a.selection_answers else None
-    require("CONSERVATIVE" not in a.modes or selection is not None,"SELECTION_REQUIRED")
-    from .v7_evidence_selection_lab import validate_answer as validate_selection
     # Build every request before any network call. No gold in request or sample.
     for q in chosen:
         d=decisions[q];primary=d["document_candidates"];reserve=d["reserve_candidates"][:a.reserve_k]
