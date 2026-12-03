@@ -223,6 +223,17 @@ const response=await originalFetch(input,options);if(typeof input==='string'&&in
             bootstrap += '<script>window.V7_HISTORY_ENABLED=false;</script>'
     with open(path, encoding='utf-8') as handle:
         html = handle.read()
+    if V7_FINAL_UI:
+        # User-facing final preview only: retain team pages and document cards,
+        # suppress developer-only timing/token diagnostics. No HTML file edits.
+        html=html.replace('${timingText ? `<div class="meta">${esc(timingText)}</div>` : ""}', '')
+        html=html.replace('<div class="meta">가명처리된 질문: ${chips(res.masked_query, !res.synthetic_preview)}</div>', '')
+        html=html.replace('<div class="meta">질문 속 이름표: ${tokens}</div>', '')
+        html=html.replace('<div class="meta">가명처리된 질의: ${chips(res.masked_query, !res.synthetic_preview)}</div>', '')
+        html=html.replace('<div class="meta">질의 토큰: ${[...qt].map(t => chips(t)).join(" ") || "표시된 문서별 검색 대상을 확인하세요."}</div>', '')
+        html=html.replace('<span class="tail">💡 주황색 이름표는 개인정보를 숨긴 표시예요.${Object.keys(shown).length ? " 초록색은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 거예요." : ""}</span>', '')
+        html=html.replace('어흥이가 찾은 자료 보기 (${docs.length}건)', '관련 문서 보기 (${docs.length}건)')
+        html=html.replace('처리 과정 보기 (문서 ${docs.length}건)', '관련 문서 보기 (${docs.length}건)')
     return HTMLResponse(html.replace('<head>', '<head>' + bootstrap, 1), headers={'Cache-Control': 'no-store'})
 
 
