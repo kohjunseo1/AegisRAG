@@ -66,9 +66,10 @@ async def lifespan(app):
 
 app = FastAPI(title="가명처리 검색 챗봇", lifespan=lifespan)
 app.include_router(business_router)
-if V7_SYNTHETIC_UI and not V7_FINAL_UI:
+if V7_SYNTHETIC_UI:
     from starter.v7_document_review import router as v7_review_router
     app.include_router(v7_review_router)
+if V7_SYNTHETIC_UI and not V7_FINAL_UI:
     from starter.v7_chat_history import router as v7_history_router
     app.include_router(v7_history_router)
 
@@ -126,7 +127,7 @@ def chat(req: Ask, request: Request):            # 일반 def → FastAPI가 스
         try:
             if V7_FINAL_UI:
                 from starter.v7_final_ui_preview import chat as final_chat
-                return final_chat(request,req.query)
+                return final_chat(request,req.query,req.conversation_id)
             from starter.v7_ui_preview import chat as v7_chat
             from starter.v7_chat_history import remember
             return remember(request,req.query,req.conversation_id,lambda:v7_chat(request,req.query,req.conversation_id))
