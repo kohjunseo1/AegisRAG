@@ -127,6 +127,9 @@ def chat(request,text):
         response=render(payload,out,dict(retrieval_seconds=retrieval,answer_seconds=answer_time,total_seconds=time.perf_counter()-t))
         emit("V7_FINAL_UI_ANSWER",route=diag["route"],status=out["status"],
             candidates=len(response["docs"]),display_sources=response["display_source_ids"],
+            identity_state=payload["identity_state"],fallback_reason=out.get("reason"),
+            answer_kind=out.get("kind"),ce_pairs=diag.get("ce_pairs",0),
+            retrieval_seconds=round(retrieval,3),answer_seconds=round(answer_time,3),
             total_seconds=round(response["timing"]["total_seconds"],3),restore=False)
         return response
 
