@@ -89,6 +89,17 @@ def load_runtime(a):
         ready=ready,allowed=allowed,mapping=mapping,mentions=mentions,attrs=attrs,
         dids=dids,kiwi=kiwi,lex=lex,dense=dense,dv=dv,pv=pv,passages=passages,indices=indices,ce=ce,verify_current=verify_current,env=env)
 
+def ambiguous_partial_name(registry,names,manifest,regions):
+    """A suffix is a retrieval hint, not evidence that a surname can be inferred.
+    Keep the benchmark ranker unchanged. Ask only when a single non-exact
+    supplied name can denote multiple recorded names without another condition."""
+    if len(names)!=1 or regions or any(e["label"]!="person" for e in manifest):
+        return False
+    name=names[0]
+    if name in registry.by_name:return False
+    matches={n for n,gs in registry.by_name.items() if gs and suffix(n,name)}
+    return len(matches)>1
+
 def query_packet(text,rt):
     rt["verify_current"]()
     corpus,key,registry=rt["corpus"],rt["key"],rt["registry"]
@@ -107,6 +118,9 @@ def query_packet(text,rt):
     mask=cap.meta["mask_intervals"];record={"mask_intervals":mask,"entities":cap.typed}
     qp_=" ".join("".join(" " if any(e["start"]<=j<e["end"] for e in mask) else ch for j,ch in enumerate(text)).split())
     qm=marked_view(text,record,names)
+    if ambiguous_partial_name(registry,names,manifest,regs):
+        # Do not disclose candidate names or assume one person's records.
+        return dict(question="[인물]",identity_state="AMBIGUOUS_PARTIAL_NAME",query_placeholders=[],documents=[]),set(),dict(route="CLARIFY_PARTIAL_NAME",candidate_count=0)
     if not (qp_ or manifest or names or regs):
         return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0)
     v=rt["dense"].encode([qp_],"single_query")
@@ -178,10 +192,21 @@ def normalize_display(payload,out):
 
 def answer_packet(payload,aliases,call=None):
     reason=None;out=None
+    if payload["identity_state"]=="AMBIGUOUS_PARTIAL_NAME":
+        return normalize_display(payload,dict(answer="입력하신 이름과 일부 일치하는 인물이 여러 명입니다. 정확한 기록을 찾을 수 있도록 성을 포함한 이름이나 접수일 등 추가 정보를 알려주시겠어요?",
+            source_ids=[],used_document_ids=[],status="CLARIFY_PARTIAL_NAME",reason="AMBIGUOUS_PARTIAL_NAME",restore_authorized=False))
     if payload["documents"]:
-        local=A.local_owner_lookup(payload) or A.local_inventory(payload)
+        owner=A.local_owner_lookup(payload)
+        local=owner if owner is not None else A.local_inventory(payload)
         if local is not None and local["source_ids"]:
-            try:out=A.validate_answer(local,payload,aliases)
+            try:
+                out=A.validate_answer(local,payload,aliases)
+                if owner is not None:
+                    # Existing RE-linked occurrence validation is unchanged.
+                    out["answer"]=out["answer"].replace("입력하신 ","문서에서 확인한 ",1).replace(
+                        " 값과 일치하는 문서에서 연결된 인물은 다음과 같습니다.","와 연결된 인물은 다음과 같습니다.",1).replace(
+                        "문서에 기재된 관계를 기준으로 한 결과이며, 실제 현재 소유권이나 동일 인물을 확정하는 것은 아닙니다.",
+                        "문서에 기재된 정보 기준입니다.")
             except RuntimeError:reason="LOCAL_OUTPUT_VALIDATION"
         elif call is not None:
             try:
@@ -202,6 +227,12 @@ def answer_packet(payload,aliases,call=None):
     if out is None:
         out=extractive_response(payload,reason) if payload["documents"] else None
     if out is None:out=A.fallback(payload,reason or "MODEL_NO_OUTPUT")
+    if out.get("kind")=="DOCUMENT_LIST" and payload["identity_state"] in ("NAME_ONLY_HYPOTHESIS","OWNER_ANCHORED_HYPOTHESIS"):
+        # Do not repeat a generic identity warning for ordinary record lookup.
+        # This does not confirm a person ID or permit restoration.
+        out["answer"]=out["answer"].removesuffix("\n이름 일치만으로 동일 인물이라고 확정할 수는 없습니다.")
+    if not payload["documents"] and payload["identity_state"]!="DEFERRED":
+        out["answer"]="현재 조회 가능한 문서에서 질문하신 내용을 확인하지 못했습니다."
     return normalize_display(payload,out)
 
 def self_test():
@@ -214,6 +245,14 @@ def self_test():
     require(o["status"]=="EXTRACTIVE_EVIDENCE" and o["display_source_ids"]==["D1"] and not o["source_ids"] and not o["restore_authorized"],"DISPLAY_FALLBACK_TEST")
     e=answer_packet(dict(p,documents=[]),set())
     require(not e["display_source_ids"] and not e["restore_authorized"],"NO_EVIDENCE_TEST")
+    from types import SimpleNamespace
+    registry=SimpleNamespace(by_name={"가상민":{"G1"},"나상민":{"G2"}})
+    require(ambiguous_partial_name(registry,["상민"],[dict(label="person")],()),"PARTIAL_NAME_TEST")
+    require(not ambiguous_partial_name(registry,["가상민"],[dict(label="person")],()),"EXACT_NAME_TEST")
+    require(not ambiguous_partial_name(registry,["상민"],[dict(label="person"),dict(label="phone_number")],()),"ANCHORED_NAME_TEST")
+    require(not ambiguous_partial_name(SimpleNamespace(by_name={"가상민":{"G1"}}),["상민"],[],()),"UNIQUE_SUFFIX_TEST")
+    ambiguous=answer_packet(dict(p,identity_state="AMBIGUOUS_PARTIAL_NAME",documents=[]),set(),lambda _:None)
+    require(ambiguous["status"]=="CLARIFY_PARTIAL_NAME" and not ambiguous["display_source_ids"],"CLARIFY_RESPONSE_TEST")
     print("V7_FINAL_LIVE_SMOKE_SELF_TEST_PASS",flush=True)
 
 def main():
