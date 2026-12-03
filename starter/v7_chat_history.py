@@ -21,7 +21,7 @@ LIMIT=64
 TURNS=30
 MAX_BYTES=1_500_000
 FIELDS=("answer","docs","masked_query","query_tokens","restored","restored_documents",
-        "restore_status","v7_status","synthetic_preview","timing","error",
+        "document_restored","answer_restore_authorized","restore_status","v7_status","synthetic_preview","timing","error",
         "conversation_mode","answer_mode","answer_citations","excerpt_source_ids","display_source_ids",
         "restore_authorized","answer_authorized")
 
@@ -108,8 +108,8 @@ def remember(request,query,cid,run):
             discard(key);raise HTTPException(409,"조회 권한이 변경되었습니다. 다시 질문해 주세요.")
         stored={k:result[k] for k in FIELDS if k in result}
         # Never replay a restored value without the original server audit binding.
-        if stored.get("restored") and not audit:
-            stored["restored"]={};stored["restored_documents"]=[]
+        if (stored.get("restored") or stored.get("document_restored")) and not audit:
+            stored.update(restored={},document_restored={},restored_documents=[],restore_authorized=False,answer_restore_authorized=False,restore_status="RESTORE_NOT_RELEASED")
         h=old or {"policy":policy,"scope":set(),"docs":set(),"turns":[],"title":"대화"}
         h["scope"].update(allowed)
         if not h["turns"]:
@@ -161,7 +161,7 @@ def open_history(cid:str,request:Request):
                 discard(key);raise HTTPException(409,"권한이 변경되었습니다.")
             for t in h["turns"]:
                 a=t["audit"]
-                if a and t["response"].get("restored"):
+                if a and (t["response"].get("restored") or t["response"].get("document_restored")):
                     conn.execute("""INSERT INTO auth.restore_log
                        (user_id,team_id,position_code,doc_ids,tokens,levels)
                        VALUES (%s,%s,%s,%s,%s,%s)""",
