@@ -121,7 +121,9 @@ def query_packet(text,rt):
     qm=marked_view(text,record,names)
     if ambiguous_partial_name(registry,names,manifest,regs):
         # Do not disclose candidate names or assume one person's records.
-        return dict(question="[인물]",identity_state="AMBIGUOUS_PARTIAL_NAME",query_placeholders=[],documents=[]),set(),dict(route="CLARIFY_PARTIAL_NAME",candidate_count=0)
+        spans=[(e["start"],e["end"]) for e in manifest if e["label"]=="person"]
+        pending=(names[0],spans[0][0],spans[0][1]) if len(spans)==1 else None
+        return dict(question="[인물]",identity_state="AMBIGUOUS_PARTIAL_NAME",query_placeholders=[],documents=[]),set(),dict(route="CLARIFY_PARTIAL_NAME",candidate_count=0,partial_subject=pending)
     if not (qp_ or manifest or names or regs):
         return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0)
     v=rt["dense"].encode([qp_],"single_query")
