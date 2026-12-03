@@ -257,6 +257,10 @@ def main():
                 display_source_ids=out["display_source_ids"],retrieval_seconds=round(retrieval,3),
                 total_seconds=round(time.perf_counter()-t,3),restore_authorized=False)
             print(out["answer"],flush=True)
+            if out["candidates"]:
+                print("\n[검색 후보 — 정답 확정 아님]",flush=True)
+                for candidate in out["candidates"]:
+                    print(f"- {candidate['document_id']}: {candidate['title']}",flush=True)
         except Exception as e:
             code=str(e) if type(e) is RuntimeError and str(e).replace("_","").isalnum() else type(e).__name__
             emit("V7_FINAL_LIVE_STOP",reason=code)
