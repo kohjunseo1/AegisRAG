@@ -124,6 +124,13 @@ def ambiguous_partial_name(registry,names,manifest,regions):
     matches={n for n,gs in registry.by_name.items() if gs and suffix(n,name)}
     return len(matches)>1
 
+def needs_partial_name_refinement(registry,visible_names,names,manifest,regions):
+    """ACL limits retrieval, but cannot establish globally unique identity.
+    Ask for the full name without exposing other names or record counts.
+    A name with no visible match must not trigger a hidden-record disclosure."""
+    if not ambiguous_partial_name(registry,names,manifest,regions):return False
+    return any(suffix(n,names[0]) for n in visible_names)
+
 def query_packet(text,rt):
     rt["verify_current"]()
     corpus,key,registry=rt["corpus"],rt["key"],rt["registry"]
@@ -142,7 +149,7 @@ def query_packet(text,rt):
     mask=cap.meta["mask_intervals"];record={"mask_intervals":mask,"entities":cap.typed}
     qp_=" ".join("".join(" " if any(e["start"]<=j<e["end"] for e in mask) else ch for j,ch in enumerate(text)).split())
     qm=marked_view(text,record,names)
-    if ambiguous_partial_name(SimpleNamespace(by_name={n:gs for n,gs in registry.by_name.items() if n in corpus.names}),names,manifest,regs):
+    if needs_partial_name_refinement(registry,corpus.names,names,manifest,regs):
         # Do not disclose candidate names or assume one person's records.
         spans=[(e["start"],e["end"]) for e in manifest if e["label"]=="person"]
         pending=(names[0],spans[0][0],spans[0][1]) if len(spans)==1 else None
@@ -219,7 +226,7 @@ def normalize_display(payload,out):
 def answer_packet(payload,aliases,call=None):
     reason=None;out=None
     if payload["identity_state"]=="AMBIGUOUS_PARTIAL_NAME":
-        return normalize_display(payload,dict(answer="입력하신 이름과 일부 일치하는 인물이 여러 명입니다. 정확한 기록을 찾을 수 있도록 성을 포함한 이름이나 접수일 등 추가 정보를 알려주시겠어요?",
+        return normalize_display(payload,dict(answer="정확한 업무 기록을 확인할 수 있도록 성을 포함한 이름을 알려주시겠어요?",
             source_ids=[],used_document_ids=[],status="CLARIFY_PARTIAL_NAME",reason="AMBIGUOUS_PARTIAL_NAME",restore_authorized=False))
     if payload["documents"]:
         owner=A.local_owner_lookup(payload)
@@ -277,6 +284,10 @@ def self_test():
     require(not ambiguous_partial_name(registry,["가상민"],[dict(label="person")],()),"EXACT_NAME_TEST")
     require(not ambiguous_partial_name(registry,["상민"],[dict(label="person"),dict(label="phone_number")],()),"ANCHORED_NAME_TEST")
     require(not ambiguous_partial_name(SimpleNamespace(by_name={"가상민":{"G1"}}),["상민"],[],()),"UNIQUE_SUFFIX_TEST")
+    require(needs_partial_name_refinement(registry,{"가상민"},["상민"],[],()),"ACL_PARTIAL_GLOBAL_AMBIGUITY")
+    require(not needs_partial_name_refinement(registry,{"가상연"},["상민"],[],()),"ACL_NO_VISIBLE_MATCH")
+    require(not needs_partial_name_refinement(registry,{"가상민"},["가상민"],[],()),"ACL_EXACT_NAME")
+    require(not needs_partial_name_refinement(SimpleNamespace(by_name={"가상민":{"G1"}}),{"가상민"},["상민"],[],()),"ACL_UNIQUE_SUFFIX")
     ambiguous=answer_packet(dict(p,identity_state="AMBIGUOUS_PARTIAL_NAME",documents=[]),set(),lambda _:None)
     require(ambiguous["status"]=="CLARIFY_PARTIAL_NAME" and not ambiguous["display_source_ids"],"CLARIFY_RESPONSE_TEST")
     print("V7_FINAL_LIVE_SMOKE_SELF_TEST_PASS",flush=True)
