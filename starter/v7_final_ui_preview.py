@@ -96,25 +96,33 @@ def preload():
     old.MODELS=dict(detector=rt["detector"],dense=rt["dense"],source=old.source_hashes())
     old.LOCK=LOCK
     emit("V7_FINAL_UI_READY",documents=len(rt["ready"]),hcx=CALL is not None,
-        synthetic_admin_only=True,restore=False,multiturn=True,review_read_only=True,db_writes=False)
+        synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=True,db_writes=False)
 
-def access(request,rt,principal=None):
+def access(request,rt,principal=None,*,details=False):
     from fastapi import HTTPException
-    from .business_admin import chat_access
+    from .business_admin import chat_access,restore_of
+    from .v7_acl_runtime import ready_scope,eligible_scope
     from .db import rag_conn
     target_guard()
     if request.client is None or request.client.host not in ("127.0.0.1","::1"):
         raise HTTPException(403,"로컬 테스트 전용입니다.")
-    user,_=chat_access(request)
-    if not synthetic_admin_enabled(user) or (principal is not None and user["user_id"]!=principal):
-        raise HTTPException(403,"현재 최신 엔진 미리보기는 로컬 관리자 계정만 지원합니다.")
+    user,ids=chat_access(request)
+    admin=synthetic_admin_enabled(user)
+    if principal is not None and user["user_id"]!=principal:
+        raise HTTPException(403,"로그인 세션이 변경되었습니다.")
     with rag_conn() as conn,conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
         require(dict(cur.fetchall())==rt["ready"],"FINAL_UI_SCOPE_DRIFT")
-    return user["user_id"]
+        allowed=ready_scope(cur,user,set(rt["ready"]) if admin else set(ids),synthetic_admin=admin)
+    from .restore import PARTIAL_ONLY
+    from .v7_restore import KINDS
+    levels={k:"PARTIAL" if k in PARTIAL_ONLY else "FULL" for k in KINDS.values()} if admin else restore_of(user)
+    state=dict(user_id=user["user_id"],allowed=frozenset(allowed),admin=admin,
+        policy=(admin,eligible_scope(user),user.get("team_id"),user.get("position_code"),tuple(sorted(levels.items()))),levels=levels)
+    return state if details else user["user_id"]
 
-def render(payload,out,timing):
+def render(payload,out,timing,*,local_bindings=None):
     """Translate request-local aliases to the existing frontend display grammar.
     No raw values or restoration mapping are returned."""
     bindings={}
@@ -134,6 +142,8 @@ def render(payload,out,timing):
             require(label in LABELS,"FINAL_UI_ALIAS_LABEL")
             counters[kind]+=1
             bindings[a]=(did,f"[D{i}_{kind}{counters[kind]}]({LABELS[label]})")
+            if local_bindings is not None:
+                local_bindings[a]=(did,bindings[a][1].split("(",1)[0],label)
         def doc_alias(m):
             require(m.group() in bindings and bindings[m.group()][0]==did,"FINAL_UI_DOC_ALIAS")
             return bindings[m.group()][1]
@@ -158,11 +168,74 @@ def render(payload,out,timing):
         restored={},restored_documents=[],restore_authorized=False,answer_authorized=False,
         restore_status="PREVIEW_DISABLED",conversation_mode="INDEPENDENT",timing=timing)
 
+def restoration_plan(rt,payload,out,bindings,levels):
+    """Occurrence-preserving token-to-alias map; no group-based reconstruction.
+    Only selected or excerpted, nonprovisional documents are eligible.
+    All aliases of each eligible document use the same field policy."""
+    from .v7_restore import KINDS
+    from .restore import PARTIAL_ONLY,partial
+    released={};tokens=set();docs=set()
+    evidence=set(out["display_source_ids"])
+    for d in payload["documents"]:
+        did=d["document_id"]
+        require(did in rt["allowed"],"RESTORE_DOC_SCOPE")
+        if did not in evidence or d["partial_condition"]:continue
+        masked=rt["corpus"].text[did]
+        aa=ALIAS.findall(d["text"]);tt=TOKEN.findall(masked)
+        require(len(aa)==len(tt) and len(set(aa))==len(aa),"RESTORE_OCCURRENCE_COUNT")
+        source=dict(zip(aa,tt))
+        require(ALIAS.sub(lambda m:source[m.group()],d["text"])==masked,"RESTORE_OCCURRENCE_TEXT")
+        # Never restore ambiguous person/attribute assertions. The same UI
+        # mapping serves answer and document, so fail closed for these packets.
+        if payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT"):
+            continue
+        for alias,token in source.items():
+            doc,display,label=bindings[alias]
+            require(doc==did and token in rt["mapping"] and rt["mapping"][token][0]==label,"RESTORE_BINDING_DRIFT")
+            kind=KINDS[label];level=levels.get(kind,"NONE")
+            if kind in PARTIAL_ONLY and level=="FULL":level="PARTIAL"
+            if level not in ("FULL","PARTIAL"):continue
+            value=rt["mapping"][token][1]
+            shown=value if level=="FULL" else partial(kind,value,value)
+            if not shown:continue
+            released[display]=dict(kind=kind,level=level,value=shown)
+            tokens.add(token);docs.add(did)
+    return released,tokens,docs
+
+def restore_final(request,root,rt,state,payload,out,bindings,response):
+    if os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1":return
+    from .business_admin import connection,current,LOCK_ID
+    from psycopg.types.json import Jsonb
+    from fastapi import HTTPException
+    try:
+        with connection() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
+            now=access(request,root,state["user_id"],details=True)
+            if now!=state:raise HTTPException(409,"접근 권한이 변경되었습니다. 다시 질문해 주세요.")
+            root["verify_current"]()
+            released,tokens,docs=restoration_plan(rt,payload,out,bindings,now["levels"])
+            if not released:
+                response["restore_status"]="NOT_PERMITTED_OR_NO_ELIGIBLE_EVIDENCE";return
+            levels={v["kind"]:v["level"] for v in released.values()}
+            conn.execute("""INSERT INTO auth.restore_log
+                (user_id,team_id,position_code,doc_ids,tokens,levels)
+                VALUES (%s,%s,%s,%s,%s,%s)""",
+                (now["user_id"],now["policy"][2],now["policy"][3],sorted(docs),sorted(tokens),Jsonb(levels)))
+        response.update(restored=released,restored_documents=sorted(docs),restore_authorized=True,
+            restore_status="RESTORED",_history_restore_audit=dict(docs=sorted(docs),tokens=sorted(tokens),levels=levels))
+    except HTTPException:raise
+    except Exception as e:
+        emit("V7_FINAL_RESTORE_FAILED",error=type(e).__name__)
+        response.update(restored={},restored_documents=[],restore_authorized=False,restore_status="RESTORE_NOT_RELEASED")
+
 def chat(request,text,conversation_id=None):
     require(RUNTIME is not None,"FINAL_UI_NOT_READY")
-    rt=RUNTIME
+    root=RUNTIME
     with LOCK:
-        principal=access(request,rt)
+        state=access(request,root,details=True)
+        principal=state["user_id"]
+        if not state["allowed"]:return old.empty("NO_RETRIEVAL")
+        rt=live.scoped_runtime(root,state["allowed"])
         text=text.strip()
         if not text or len(text)>2000 or old.contains_config_secret(text):
             return old.empty("QUERY_NOT_READY")
@@ -173,7 +246,9 @@ def chat(request,text,conversation_id=None):
         key=(principal,hashlib.sha256(request.cookies.get(COOKIE,"").encode()).hexdigest(),conversation_id) if conversation_id else None
         rt["verify_current"]()
         prior=prior_turn(key)
-        mode,effective=resolve_turn(text,prior,tuple(rt["registry"].by_name))
+        if prior and prior.get("access_state")!=state:
+            TURNS.pop(key,None);prior=None
+        mode,effective=resolve_turn(text,prior,tuple(rt["corpus"].names))
         t=time.perf_counter()
         if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE"):
             msg={"PRIVATE_DETAIL":"현재 미리보기에서는 개인정보 복원을 지원하지 않습니다. 업무 내용은 확인할 수 있습니다.",
@@ -197,13 +272,17 @@ def chat(request,text,conversation_id=None):
         out=live.answer_packet(payload,aliases,CALL)
         answer_time=time.perf_counter()-t-retrieval
         rt["verify_current"]()
-        access(request,rt,principal)
-        response=render(payload,out,dict(retrieval_seconds=retrieval,answer_seconds=answer_time,total_seconds=time.perf_counter()-t))
+        from fastapi import HTTPException
+        if access(request,root,principal,details=True)!=state:
+            raise HTTPException(409,"접근 권한이 변경되었습니다. 다시 질문해 주세요.")
+        bindings={}
+        response=render(payload,out,dict(retrieval_seconds=retrieval,answer_seconds=answer_time,total_seconds=time.perf_counter()-t),local_bindings=bindings)
+        restore_final(request,root,rt,state,payload,out,bindings,response)
         response["conversation_mode"]=mode
         # Store only masked evidence for ordinary turns. Raw base exists in RAM
         # for a pending partial-name repair only; never sent or logged as-is.
         if out["status"]=="CLARIFY_PARTIAL_NAME" and diag.get("partial_subject"):
-            remember_turn(key,dict(pending=diag["partial_subject"],base=effective))
+            remember_turn(key,dict(pending=diag["partial_subject"],base=effective,access_state=state))
         elif out["display_source_ids"] and payload["identity_state"] not in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") and not any(d["partial_condition"] for d in payload["documents"] if d["document_id"] in out["display_source_ids"]):
             original=prior["payload"] if mode=="DETAIL" else payload
             # Keep the original topic's displayed evidence scope across DETAIL.
@@ -212,7 +291,7 @@ def chat(request,text,conversation_id=None):
             # candidate-only documents, and keep the current output sources separate.
             topic_sources=prior["sources"] if mode=="DETAIL" else frozenset(out["display_source_ids"])
             require(set(out["display_source_ids"])<=set(topic_sources),"TURN_SOURCE_WIDENED")
-            remember_turn(key,dict(payload=original,aliases=aliases,sources=topic_sources))
+            remember_turn(key,dict(payload=original,aliases=aliases,sources=topic_sources,access_state=state))
         elif key is not None:
             TURNS.pop(key,None)
         emit("V7_FINAL_UI_ANSWER",route=diag["route"],status=out["status"],
@@ -220,7 +299,7 @@ def chat(request,text,conversation_id=None):
             identity_state=payload["identity_state"],fallback_reason=out.get("reason"),conversation_mode=mode,
             answer_kind=out.get("kind"),ce_pairs=diag.get("ce_pairs",0),
             retrieval_seconds=round(retrieval,3),answer_seconds=round(answer_time,3),
-            total_seconds=round(response["timing"]["total_seconds"],3),restore=False)
+            total_seconds=round(response["timing"]["total_seconds"],3),restore=response["restore_authorized"],allowed_documents=len(state["allowed"]),restored_count=len(response["restored"]))
         return response
 
 def self_test():
@@ -246,6 +325,19 @@ def self_test():
     remember_turn(("a","s","c"),prior,now=0)
     require(prior_turn(("b","s","c"),now=1) is None,"TURN_SESSION_SCOPE")
     require(prior_turn(("a","s","c"),now=TTL+1) is None,"TURN_TTL")
+    from .s2_pseudonymizer import make_hmac_token
+    key=b"x"*32
+    pt,pn=make_hmac_token(key,"person","가상민")
+    at,an=make_hmac_token(key,"phone_number","010-1234-5678")
+    fixture=dict(allowed={"D"},mapping={pt:("person",pn),at:("phone_number",an)},corpus=SimpleNamespace(text={"D":pt+" 연락처 "+at}))
+    rp=dict(p,identity_state="NAME_ONLY_HYPOTHESIS",documents=[dict(p["documents"][0],partial_condition=False)])
+    bindings={};render(rp,o,{},local_bindings=bindings)
+    vals,_,docs=restoration_plan(fixture,rp,o,bindings,{"person":"FULL","phone":"NONE"})
+    require(vals=={"[D1_P1]":dict(kind="person",level="FULL",value=pn)} and docs=={"D"},"RESTORE_FULL_NAME")
+    require(not restoration_plan(fixture,rp,o,bindings,{})[0],"RESTORE_DENIED")
+    vals,_,_=restoration_plan(fixture,rp,o,bindings,{"phone":"PARTIAL"})
+    require(vals["[D1_V1]"]["level"]=="PARTIAL" and vals["[D1_V1]"]["value"]!=an,"RESTORE_PARTIAL")
+    require(not restoration_plan(fixture,dict(rp,identity_state="AMBIGUOUS_OR_PENDING_NAME"),o,bindings,{"person":"FULL"})[0],"RESTORE_AMBIGUITY")
     TURNS.clear()
     print("V7_FINAL_UI_SELF_TEST_PASS",flush=True)
 
