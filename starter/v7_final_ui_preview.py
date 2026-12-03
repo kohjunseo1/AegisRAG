@@ -165,13 +165,13 @@ def render(payload,out,timing,*,local_bindings=None):
         answer_citations=[dict(doc_id=d,source_type="CITED_UNVERIFIED") for d in out["source_ids"]],
         excerpt_source_ids=out["excerpt_source_ids"],display_source_ids=out["display_source_ids"],
         v7_status=out["status"],answer_mode=out.get("kind",out["status"]),synthetic_preview=True,
-        restored={},restored_documents=[],restore_authorized=False,answer_authorized=False,
+        restored={},document_restored={},restored_documents=[],restore_authorized=False,answer_restore_authorized=False,answer_authorized=False,
         restore_status="PREVIEW_DISABLED",conversation_mode="INDEPENDENT",timing=timing)
 
-def restoration_plan(rt,payload,out,bindings,levels):
-    """Occurrence-preserving token-to-alias map; no group-based reconstruction.
-    Only selected or excerpted, nonprovisional documents are eligible.
-    All aliases of each eligible document use the same field policy."""
+def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False):
+    """Document display follows ACL and per-field policy independently.
+    Answer aliases still require nonprovisional evidence and identity checks.
+    Both maps preserve the exact source occurrence; never infer a token from ER."""
     from .v7_restore import KINDS
     from .restore import PARTIAL_ONLY,partial
     released={};tokens=set();docs=set()
@@ -179,15 +179,15 @@ def restoration_plan(rt,payload,out,bindings,levels):
     for d in payload["documents"]:
         did=d["document_id"]
         require(did in rt["allowed"],"RESTORE_DOC_SCOPE")
-        if did not in evidence or d["partial_condition"]:continue
+        if not document_view and (did not in evidence or d["partial_condition"]):continue
         masked=rt["corpus"].text[did]
         aa=ALIAS.findall(d["text"]);tt=TOKEN.findall(masked)
         require(len(aa)==len(tt) and len(set(aa))==len(aa),"RESTORE_OCCURRENCE_COUNT")
         source=dict(zip(aa,tt))
         require(ALIAS.sub(lambda m:source[m.group()],d["text"])==masked,"RESTORE_OCCURRENCE_TEXT")
-        # Never restore ambiguous person/attribute assertions. The same UI
-        # mapping serves answer and document, so fail closed for these packets.
-        if payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT"):
+        # Document text is an independently authorized record, not a claim
+        # that every displayed record belongs to the requested person.
+        if not document_view and payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED"):
             continue
         for alias,token in source.items():
             doc,display,label=bindings[alias]
@@ -213,20 +213,23 @@ def restore_final(request,root,rt,state,payload,out,bindings,response):
             now=access(request,root,state["user_id"],details=True)
             if now!=state:raise HTTPException(409,"접근 권한이 변경되었습니다. 다시 질문해 주세요.")
             root["verify_current"]()
-            released,tokens,docs=restoration_plan(rt,payload,out,bindings,now["levels"])
-            if not released:
-                response["restore_status"]="NOT_PERMITTED_OR_NO_ELIGIBLE_EVIDENCE";return
-            levels={v["kind"]:v["level"] for v in released.values()}
+            released,answer_tokens,answer_docs=restoration_plan(rt,payload,out,bindings,now["levels"])
+            doc_released,doc_tokens,doc_docs=restoration_plan(rt,payload,out,bindings,now["levels"],document_view=True)
+            require(all(doc_released.get(k)==v for k,v in released.items()),"RESTORE_VIEW_BINDING_DRIFT")
+            tokens=answer_tokens|doc_tokens;docs=answer_docs|doc_docs
+            if not doc_released:
+                response["restore_status"]="NOT_PERMITTED_OR_NO_ELIGIBLE_DOCUMENT";return
+            levels={v["kind"]:v["level"] for v in doc_released.values()}
             conn.execute("""INSERT INTO auth.restore_log
                 (user_id,team_id,position_code,doc_ids,tokens,levels)
                 VALUES (%s,%s,%s,%s,%s,%s)""",
                 (now["user_id"],now["policy"][2],now["policy"][3],sorted(docs),sorted(tokens),Jsonb(levels)))
-        response.update(restored=released,restored_documents=sorted(docs),restore_authorized=True,
+        response.update(restored=released,document_restored=doc_released,restored_documents=sorted(doc_docs),restore_authorized=True,answer_restore_authorized=bool(released),
             restore_status="RESTORED",_history_restore_audit=dict(docs=sorted(docs),tokens=sorted(tokens),levels=levels))
     except HTTPException:raise
     except Exception as e:
         emit("V7_FINAL_RESTORE_FAILED",error=type(e).__name__)
-        response.update(restored={},restored_documents=[],restore_authorized=False,restore_status="RESTORE_NOT_RELEASED")
+        response.update(restored={},document_restored={},restored_documents=[],restore_authorized=False,answer_restore_authorized=False,restore_status="RESTORE_NOT_RELEASED")
 
 def chat(request,text,conversation_id=None):
     require(RUNTIME is not None,"FINAL_UI_NOT_READY")
@@ -342,6 +345,21 @@ def self_test():
     vals,_,_=restoration_plan(fixture,rp,o,bindings,{"phone":"PARTIAL"})
     require(vals["[D1_V1]"]["level"]=="PARTIAL" and vals["[D1_V1]"]["value"]!=an,"RESTORE_PARTIAL")
     require(not restoration_plan(fixture,dict(rp,identity_state="AMBIGUOUS_OR_PENDING_NAME"),o,bindings,{"person":"FULL"})[0],"RESTORE_AMBIGUITY")
+    ambiguous=dict(rp,identity_state="AMBIGUOUS_OR_PENDING_NAME")
+    partial_levels={"person":"PARTIAL","phone":"PARTIAL"}
+    vals,tokens,docs=restoration_plan(fixture,ambiguous,o,bindings,partial_levels,document_view=True)
+    require(vals["[D1_P1]"]["value"]=="가*민" and vals["[D1_V1]"]["value"]=="010-****-5678" and docs=={"D"} and tokens=={pt,at},"RESTORE_AMBIGUOUS_DOC_ONLY")
+    require(not restoration_plan(fixture,ambiguous,o,bindings,partial_levels)[0],"RESTORE_AMBIGUOUS_ANSWER_DENIED")
+    candidate=dict(o,display_source_ids=[])
+    require(not restoration_plan(fixture,rp,candidate,bindings,partial_levels)[0],"RESTORE_CANDIDATE_ANSWER_DENIED")
+    require(restoration_plan(fixture,rp,candidate,bindings,partial_levels,document_view=True)[0]==vals,"RESTORE_CANDIDATE_DOC_ALLOWED")
+    provisional=dict(rp,documents=[dict(rp["documents"][0],partial_condition=True)])
+    require(not restoration_plan(fixture,provisional,o,bindings,partial_levels)[0],"RESTORE_PROVISIONAL_ANSWER_DENIED")
+    require(restoration_plan(fixture,provisional,o,bindings,partial_levels,document_view=True)[0]==vals,"RESTORE_PROVISIONAL_DOC_ALLOWED")
+    require(not restoration_plan(fixture,rp,o,bindings,{},document_view=True)[0],"RESTORE_DOC_NO_POLICY")
+    try:restoration_plan(dict(fixture,allowed=set()),rp,o,bindings,partial_levels,document_view=True)
+    except RuntimeError:pass
+    else:raise RuntimeError("RESTORE_DOC_ACL_TEST")
     TURNS.clear()
     print("V7_FINAL_UI_SELF_TEST_PASS",flush=True)
 
