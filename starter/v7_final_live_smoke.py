@@ -14,6 +14,7 @@ from .v7_retrieval_final_v3 import (
     provisional_selection, clear_gap, rescue_top1, reserve_candidates, require, emit)
 from . import v7_answer_safe_final_lab as A
 from .v7_evidence_gate_lab import gate_query
+from .v7_ranking import suffix
 from .v7_grounded_response import extractive_response, protect_generated
 
 def load_runtime(a):
