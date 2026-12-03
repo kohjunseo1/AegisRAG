@@ -6,6 +6,7 @@ restore audit entries are re-issued before previously restored values are shown.
 """
 import hashlib
 import json
+import os
 import time
 from collections import OrderedDict
 from threading import RLock
@@ -20,14 +21,29 @@ LIMIT=64
 TURNS=30
 MAX_BYTES=1_500_000
 FIELDS=("answer","docs","masked_query","query_tokens","restored","restored_documents",
-        "restore_status","v7_status","synthetic_preview","timing","error")
+        "restore_status","v7_status","synthetic_preview","timing","error",
+        "conversation_mode","answer_mode","answer_citations","excerpt_source_ids","display_source_ids",
+        "restore_authorized","answer_authorized")
 
+
+def final_mode():
+    return os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1" and os.getenv("AEGIS_V7_FINAL_UI")=="1"
+
+def final_context(key):
+    from . import v7_final_ui_preview as final
+    with final.LOCK:
+        return final.prior_turn(key) is not None
 
 def session_state(request):
     from . import v7_ui_preview as ui
     from .business_admin import COOKIE,restore_of
     from .v7_acl_runtime import eligible_scope,ready_scope
     from .db import rag_conn
+    if final_mode():
+        from . import v7_final_ui_preview as final
+        if final.RUNTIME is None:raise HTTPException(503,"검색 엔진 준비 중입니다.")
+        final.access(request,final.RUNTIME)
+        final.RUNTIME["verify_current"]()
     user,ids,admin=ui.preview_access(request,ui.MODELS["source"])
     owner=(user["user_id"],hashlib.sha256(request.cookies.get(COOKIE,"").encode()).hexdigest())
     policy=(admin,eligible_scope(user),user.get("role_code"),user.get("team_id"),
@@ -42,6 +58,9 @@ def discard(key):
     from .v7_ui_preview import CONVERSATIONS
     HISTORY.pop(key,None)
     CONVERSATIONS.discard(key)
+    if final_mode():
+        from . import v7_final_ui_preview as final
+        with final.LOCK:final.TURNS.pop(key,None)
 
 
 def prune():
@@ -53,6 +72,10 @@ def prune():
 
 def valid(request,key,h,user,policy,admin):
     from . import v7_ui_preview as ui
+    if final_mode():
+        from . import v7_final_ui_preview as final
+        if final.RUNTIME is None or not admin:
+            discard(key);return False
     if h["policy"]!=policy or not ui.fresh_scope(request,user,h["scope"]|h["docs"],ui.MODELS["source"],synthetic_admin=admin):
         discard(key);return False
     return True
@@ -145,7 +168,7 @@ def open_history(cid:str,request:Request):
                        (now["user_id"],now["team_id"],now["position_code"],
                         a["docs"],a["tokens"],Jsonb(a["levels"])))
         return {"id":cid,"turns":[{"query":t["query"],"response":t["response"]} for t in h["turns"]],
-                "context_available":key in ui.CONVERSATIONS.entries}
+                "context_available":final_context(key) if final_mode() else key in ui.CONVERSATIONS.entries}
 
 
 @router.delete("/api/v7-history/{cid}")
@@ -162,6 +185,11 @@ def purge_session(request,user_id):
     with LOCK:
         for key in list(HISTORY):
             if key[:2]==owner:discard(key)
+        if final_mode():
+            from . import v7_final_ui_preview as final
+            with final.LOCK:
+                for key in list(final.TURNS):
+                    if key[:2]==owner:final.TURNS.pop(key,None)
 
 
 def smoke():
