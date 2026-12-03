@@ -6,6 +6,7 @@ Snapshot drift stops the process; approvals require a rebuilt registry.
 import argparse, hashlib, json, os, time
 from pathlib import Path
 from collections import defaultdict, Counter
+from types import SimpleNamespace
 from .v7_retrieval_final_v3 import (
     Registry, Corpus, review_audit, supplement_regions, Dense, Lexical, kiwi_terms,
     cached_vectors, passage_views, LocalCE, canonicalize, make_hmac_token,
@@ -87,8 +88,30 @@ def load_runtime(a):
             cur.execute('SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)',(ts,))
             require({t:(l,n) for t,l,n in cur.fetchall()}==mapping,"DB_MAPPING_DRIFT")
     return dict(detector=detector,Capture=Capture,registry=registry,corpus=corpus,key=key,
-        ready=ready,allowed=allowed,mapping=mapping,mentions=mentions,attrs=attrs,
+        ready=ready,allowed=allowed,mapping=mapping,mentions=mentions,attrs=attrs,rows=rows,
         dids=dids,kiwi=kiwi,lex=lex,dense=dense,dv=dv,pv=pv,passages=passages,indices=indices,ce=ce,verify_current=verify_current,env=env)
+
+def scoped_runtime(rt,allowed):
+    """Build the authorized corpus before retrieval, reuse resident vectors."""
+    allowed=set(allowed)
+    require(bool(allowed) and allowed<=rt["allowed"],"FINAL_ACL_SCOPE")
+    if allowed==rt["allowed"]:return rt
+    rows=[r for r in rt["rows"] if r[1] in allowed]
+    tokens={t for r in rows for t in r[4] if not t.startswith("region_v1_")}
+    mapping={t:rt["mapping"][t] for t in tokens}
+    corpus=Corpus(rows,mapping,[r for r in rt["registry"].group_rows if r[0] in allowed],rt["key"],allowed)
+    for region,docs in rt["corpus"].regions.items():
+        if docs & allowed:corpus.regions[region].update(docs & allowed)
+    dids=[d for d in rt["dids"] if d in allowed]
+    positions=[i for i,d in enumerate(rt["dids"]) if d in allowed]
+    passages=[];indices={};pids=[]
+    for d in dids:
+        old=rt["indices"][d]
+        indices[d]=list(range(len(passages),len(passages)+len(old)))
+        passages.extend(rt["passages"][i] for i in old);pids.extend(old)
+    return dict(rt,corpus=corpus,mapping=mapping,allowed=allowed,dids=dids,
+        dv=rt["dv"][positions],pv=rt["pv"][pids],passages=passages,indices=indices,
+        lex=Lexical({d:kiwi_terms(rt["kiwi"],corpus.plain[d]) for d in dids}))
 
 def ambiguous_partial_name(registry,names,manifest,regions):
     """A suffix is a retrieval hint, not evidence that a surname can be inferred.
@@ -119,7 +142,7 @@ def query_packet(text,rt):
     mask=cap.meta["mask_intervals"];record={"mask_intervals":mask,"entities":cap.typed}
     qp_=" ".join("".join(" " if any(e["start"]<=j<e["end"] for e in mask) else ch for j,ch in enumerate(text)).split())
     qm=marked_view(text,record,names)
-    if ambiguous_partial_name(registry,names,manifest,regs):
+    if ambiguous_partial_name(SimpleNamespace(by_name={n:gs for n,gs in registry.by_name.items() if n in corpus.names}),names,manifest,regs):
         # Do not disclose candidate names or assume one person's records.
         spans=[(e["start"],e["end"]) for e in manifest if e["label"]=="person"]
         pending=(names[0],spans[0][0],spans[0][1]) if len(spans)==1 else None
