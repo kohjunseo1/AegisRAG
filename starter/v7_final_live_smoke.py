@@ -125,11 +125,10 @@ def ambiguous_partial_name(registry,names,manifest,regions):
     return len(matches)>1
 
 def needs_partial_name_refinement(registry,visible_names,names,manifest,regions):
-    """ACL limits retrieval, but cannot establish globally unique identity.
-    Ask for the full name without exposing other names or record counts.
-    A name with no visible match must not trigger a hidden-record disclosure."""
-    if not ambiguous_partial_name(registry,names,manifest,regions):return False
-    return any(suffix(n,names[0]) for n in visible_names)
+    """Clarification is based on visible candidates only.
+    Global ambiguity still constrains synthesized claims, not document ACL."""
+    scoped=SimpleNamespace(by_name={n:gs for n,gs in registry.by_name.items() if n in visible_names})
+    return ambiguous_partial_name(scoped,names,manifest,regions)
 
 def query_packet(text,rt):
     rt["verify_current"]()
@@ -228,6 +227,12 @@ def answer_packet(payload,aliases,call=None):
     if payload["identity_state"]=="AMBIGUOUS_PARTIAL_NAME":
         return normalize_display(payload,dict(answer="정확한 업무 기록을 확인할 수 있도록 성을 포함한 이름을 알려주시겠어요?",
             source_ids=[],used_document_ids=[],status="CLARIFY_PARTIAL_NAME",reason="AMBIGUOUS_PARTIAL_NAME",restore_authorized=False))
+    if payload["documents"] and payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT"):
+        # Do not turn a visible record into an assertion about a globally
+        # ambiguous subject. Return document-local evidence without synthesis.
+        out=extractive_response(payload,"IDENTITY_ATTRIBUTION_UNCERTAIN")
+        if out is None:out=A.fallback(payload,"IDENTITY_ATTRIBUTION_UNCERTAIN")
+        return normalize_display(payload,out)
     if payload["documents"]:
         owner=A.local_owner_lookup(payload)
         local=owner if owner is not None else A.local_inventory(payload)
@@ -284,10 +289,14 @@ def self_test():
     require(not ambiguous_partial_name(registry,["가상민"],[dict(label="person")],()),"EXACT_NAME_TEST")
     require(not ambiguous_partial_name(registry,["상민"],[dict(label="person"),dict(label="phone_number")],()),"ANCHORED_NAME_TEST")
     require(not ambiguous_partial_name(SimpleNamespace(by_name={"가상민":{"G1"}}),["상민"],[],()),"UNIQUE_SUFFIX_TEST")
-    require(needs_partial_name_refinement(registry,{"가상민"},["상민"],[],()),"ACL_PARTIAL_GLOBAL_AMBIGUITY")
+    require(not needs_partial_name_refinement(registry,{"가상민"},["상민"],[],()),"ACL_PARTIAL_SINGLE_VISIBLE")
+    require(needs_partial_name_refinement(registry,{"가상민","나상민"},["상민"],[],()),"ACL_PARTIAL_MULTIPLE_VISIBLE")
     require(not needs_partial_name_refinement(registry,{"가상연"},["상민"],[],()),"ACL_NO_VISIBLE_MATCH")
     require(not needs_partial_name_refinement(registry,{"가상민"},["가상민"],[],()),"ACL_EXACT_NAME")
     require(not needs_partial_name_refinement(SimpleNamespace(by_name={"가상민":{"G1"}}),{"가상민"},["상민"],[],()),"ACL_UNIQUE_SUFFIX")
+    def unexpected_call(_):raise AssertionError("AMBIGUOUS_MODEL_CALL")
+    uncertain=answer_packet(dict(p,identity_state="AMBIGUOUS_OR_PENDING_NAME"),{"[[P1]]","[[Q1]]"},unexpected_call)
+    require(uncertain["status"]=="EXTRACTIVE_EVIDENCE" and not uncertain["source_ids"],"AMBIGUOUS_DOCUMENT_ONLY")
     ambiguous=answer_packet(dict(p,identity_state="AMBIGUOUS_PARTIAL_NAME",documents=[]),set(),lambda _:None)
     require(ambiguous["status"]=="CLARIFY_PARTIAL_NAME" and not ambiguous["display_source_ids"],"CLARIFY_RESPONSE_TEST")
     print("V7_FINAL_LIVE_SMOKE_SELF_TEST_PASS",flush=True)
