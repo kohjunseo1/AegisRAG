@@ -264,6 +264,8 @@ def review_inventory(c):
 
 @router.get("/api/v7-review")
 def list_review(request:Request):
+    from . import v7_rebuild_review_backend as rb
+    if rb.enabled():return JSONResponse(rb.inventory(request),headers={"Cache-Control":"no-store"})
     from .business_admin import connection
     with connection() as c:
         authorize(request,c)
@@ -273,6 +275,8 @@ def list_review(request:Request):
 
 @router.get("/api/v7-review/{doc}")
 def review_detail(doc:str,request:Request):
+    from . import v7_rebuild_review_backend as rb
+    if rb.enabled():return JSONResponse(rb.detail(request,doc),headers={"Cache-Control":"no-store"})
     from .business_admin import connection,log
     from . import v7_ui_preview as ui
     raw,source=source_rows()
@@ -303,6 +307,8 @@ def approve(body:Approve,request:Request):
     """Opt-in local synthetic UI: approval + indexing commit together.
     Reuse resident models, never accept raw document text or DB targets from UI.
     """
+    from . import v7_rebuild_review_backend as rb
+    if rb.enabled():return rb.approve(request,body)
     from .business_admin import connection,LOCK_ID
     from . import v7_ui_preview as ui
     from .v7_db_retrieval import plain

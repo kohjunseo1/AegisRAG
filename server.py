@@ -18,6 +18,9 @@ from starlette.concurrency import run_in_threadpool
 os.environ.setdefault("SEARCH_MODE", "v3")
 V7_SYNTHETIC_UI = os.getenv("AEGIS_V7_SYNTHETIC_UI") == "1"
 V7_FINAL_UI = os.getenv("AEGIS_V7_FINAL_UI") == "1"
+V7_REBUILD_REVIEW = os.getenv("AEGIS_V7_REBUILD_REVIEW") == "1"
+if V7_REBUILD_REVIEW and not V7_SYNTHETIC_UI:
+    raise RuntimeError("REBUILD_REVIEW_REQUIRES_SYNTHETIC_UI")
 if V7_FINAL_UI and not V7_SYNTHETIC_UI:
     raise RuntimeError("FINAL_PREVIEW_REQUIRES_SYNTHETIC_UI")
 
@@ -48,6 +51,11 @@ def _preload_v6():
 
 @asynccontextmanager
 async def lifespan(app):
+    if V7_REBUILD_REVIEW:
+        from starter.v7_rebuild_review_backend import preload
+        await run_in_threadpool(preload)
+        yield
+        return
     if V7_SYNTHETIC_UI:
         # Explicit isolated BUILDING-mode preview. Never migrate, activate, or
         # fall back to legacy V6 on this path.
@@ -123,6 +131,8 @@ def info():
 
 @app.post("/api/chat")
 def chat(req: Ask, request: Request):            # 일반 def → FastAPI가 스레드에서 실행 (탐지·API 호출이 블로킹이라)
+    if V7_REBUILD_REVIEW:
+        raise HTTPException(409,"5546 증분 리뷰 검증 모드입니다. 검색은 별도 5546 런타임에서 검증하세요.")
     if V7_SYNTHETIC_UI:
         try:
             if V7_FINAL_UI:
@@ -247,6 +257,8 @@ async def business_headers(request, call_next):
     import psycopg
     if V7_SYNTHETIC_UI and (request.client is None or request.client.host not in ('127.0.0.1','::1')):
         return JSONResponse({'detail':'로컬 합성 테스트 전용입니다.'},status_code=403)
+    if V7_REBUILD_REVIEW and request.method not in ('GET','HEAD') and request.url.path not in ('/api/login','/api/logout','/api/v7-review/approve','/api/chat'):
+        return JSONResponse({'detail':'5546 리뷰 검증 모드에서는 다른 관리 변경을 실행하지 않습니다.'},status_code=403)
     try:
         response = await call_next(request)
     except (psycopg.Error, FileNotFoundError):

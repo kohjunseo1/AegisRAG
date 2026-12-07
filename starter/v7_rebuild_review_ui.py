@@ -160,10 +160,80 @@ class Approval(BaseModel):
     confirmed:bool=False
 
 
+def build_approval_backend(a,env,key):
+    """Shared 5546 writer. No HTTP routes or authentication implementation."""
+    lock=RLock();raw=read_source(a.documents);models={}
+    def detector():
+        if "detector" not in models:models["detector"]=load_detector(a)
+        return models["detector"]
+
+    def approve(body,actor,revalidate=lambda:None):
+        if not body.confirmed:raise HTTPException(400,"원문 전체 검토 확인이 필요합니다.")
+        doc=body.doc_id
+        try:
+            with lock:
+                with connect(env) as c,c.cursor() as cur:
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    base,prior,meta,rows,ready,payload,f2hash,docs=state(cur,a,key)
+                    before=fingerprint(cur);old=old_storage(cur,ready)
+                    current=auth_row(cur,actor[0])
+                    require(permitted(current) and current[:2]==(actor[1],actor[2]),"APPEND_ADMIN_PERMISSION")
+                require(doc in raw and any(d==doc and s=="REVIEW_REQUIRED" and h==body.source_hash for d,s,h,_ in docs),"APPEND_NOT_PENDING")
+                row=raw[doc];text=row["text"];rev=hashlib.sha256(text.encode()).hexdigest()
+                require(rev==body.source_hash,"APPEND_SOURCE_DRIFT")
+                det=detector()
+                orig,masks,events=detector_protection(text,det)
+                typed,excluded=review_choices(text,orig,masks,events,body.choices)
+                _,initial,_,_=prepare_document(doc,row,typed,[],det,key,excluded=excluded)
+                with tempfile.TemporaryDirectory(prefix="v7-actual-review-") as td:
+                    J.install_imports(a.source,Path(td))
+                    import benchmark_a187_scope as S
+                    import benchmark_a187_finish as Z
+                    fit=load(a,key,S)
+                    # Initial scope fingerprint is immutable provenance; current
+                    # READY coverage and each score input are checked in rehearse.
+                    fp=payload["meta"]["state_fingerprint"]
+                    require(payload["meta"]==identity(a,S,base,fp),"APPEND_F2_META_DRIFT")
+                    snap,new_records=rehearse(a,key,S,Z,fit,prior,rows,ready,payload["records"],
+                        [(doc,text,typed)],single=True)
+                validate_transition(prior,snap,sorted(rows+[(doc,text,typed)]),key,doc)
+                chunks,mapping,mentions,_=storage_plan(doc,row,typed,initial,snap,key)
+                mp={t:(l,n) for t,(l,n,_) in mapping.items()}
+                masked="\n".join(c[4] for c in sorted(chunks,key=lambda c:c[2]))
+                inputs=[(doc,"document",0,plain(masked))]
+                inputs.extend((doc,"passage",i,t) for i,(t,_) in enumerate(passage_views(masked,mp)))
+                if "dense" not in models:models["dense"]=Dense(a.batch,a.threads)
+                dense=models["dense"]
+                require(vector_meta(dense)==meta,"APPEND_ENCODER_DRIFT")
+                vectors=encode_inputs(dense,inputs,chunks)
+                revalidate()
+                with connect(env) as c,c.cursor() as cur:
+                    guard(cur);cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
+                    require(fingerprint(cur)==before,"APPEND_TRANSACTION_CAS")
+                    require(read_scores(cur,key)==(payload,f2hash),"APPEND_F2_CAS")
+                    cur.execute("SELECT user_id,password_hash FROM auth.user_info WHERE user_id=%s FOR UPDATE",(actor[1],))
+                    require(cur.fetchall()==[(actor[1],actor[2])],"APPEND_AUTH_CHANGED")
+                    combined=write_candidate(cur,doc,rev,typed,body.choices,excluded,prior,snap,
+                        chunks,mapping,mentions,inputs,vectors,meta,payload,new_records,key,actor_id=actor[1])
+                    verify_candidate(cur,a,key,base,snap,ready,doc,dense,meta,old,payload,new_records,combined,persistent=True)
+                emit("V7_REBUILD_REVIEW_COMMITTED",doc_id=doc,ready=len(ready)+1,
+                     new_f2_rows=len(new_records),old_f2_inference=0,old_embedding_inference=0,
+                     gb_training=False,db=DB,port=PORT)
+                return dict(doc_id=doc,privacy_status="READY",approved=True,indexed=True)
+        except HTTPException:raise
+        except Exception as e:
+            import re
+            code=str(e) if type(e) is RuntimeError and re.fullmatch(r"[A-Z0-9_]{1,100}",str(e)) else "REVIEW_TRANSACTION_FAILED"
+            emit("V7_REBUILD_REVIEW_FAILED",code=code,error_type=type(e).__name__)
+            raise HTTPException(409,code) from None
+    return approve
+
+
 def make_app(a,env,key):
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     lock=RLock();basic=HTTPBasic(auto_error=False);failures=deque()
     raw=read_source(a.documents);models={}
+    backend_approve=build_approval_backend(a,env,key)
 
     @app.middleware("http")
     async def local_only(request,call_next):
@@ -227,63 +297,7 @@ def make_app(a,env,key):
 
     @app.post("/api/approve")
     def approve(body:Approval,actor=Depends(authenticate)):
-        if not body.confirmed:raise HTTPException(400,"원문 전체 검토 확인이 필요합니다.")
-        doc=body.doc_id
-        try:
-            with lock:
-                with connect(env) as c,c.cursor() as cur:
-                    cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                    base,prior,meta,rows,ready,payload,f2hash,docs=state(cur,a,key)
-                    before=fingerprint(cur);old=old_storage(cur,ready)
-                    current=auth_row(cur,actor[0])
-                    require(permitted(current) and current[:2]==(actor[1],actor[2]),"APPEND_ADMIN_PERMISSION")
-                require(doc in raw and any(d==doc and s=="REVIEW_REQUIRED" and h==body.source_hash for d,s,h,_ in docs),"APPEND_NOT_PENDING")
-                row=raw[doc];text=row["text"];rev=hashlib.sha256(text.encode()).hexdigest()
-                require(rev==body.source_hash,"APPEND_SOURCE_DRIFT")
-                det=detector()
-                orig,masks,events=detector_protection(text,det)
-                typed,excluded=review_choices(text,orig,masks,events,body.choices)
-                _,initial,_,_=prepare_document(doc,row,typed,[],det,key,excluded=excluded)
-                with tempfile.TemporaryDirectory(prefix="v7-actual-review-") as td:
-                    J.install_imports(a.source,Path(td))
-                    import benchmark_a187_scope as S
-                    import benchmark_a187_finish as Z
-                    fit=load(a,key,S)
-                    # Initial scope fingerprint is immutable provenance; current
-                    # READY coverage and each score input are checked in rehearse.
-                    fp=payload["meta"]["state_fingerprint"]
-                    require(payload["meta"]==identity(a,S,base,fp),"APPEND_F2_META_DRIFT")
-                    snap,new_records=rehearse(a,key,S,Z,fit,prior,rows,ready,payload["records"],
-                        [(doc,text,typed)],single=True)
-                validate_transition(prior,snap,sorted(rows+[(doc,text,typed)]),key,doc)
-                chunks,mapping,mentions,_=storage_plan(doc,row,typed,initial,snap,key)
-                mp={t:(l,n) for t,(l,n,_) in mapping.items()}
-                masked="\n".join(c[4] for c in sorted(chunks,key=lambda c:c[2]))
-                inputs=[(doc,"document",0,plain(masked))]
-                inputs.extend((doc,"passage",i,t) for i,(t,_) in enumerate(passage_views(masked,mp)))
-                if "dense" not in models:models["dense"]=Dense(a.batch,a.threads)
-                dense=models["dense"]
-                require(vector_meta(dense)==meta,"APPEND_ENCODER_DRIFT")
-                vectors=encode_inputs(dense,inputs,chunks)
-                with connect(env) as c,c.cursor() as cur:
-                    guard(cur);cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
-                    require(fingerprint(cur)==before,"APPEND_TRANSACTION_CAS")
-                    require(read_scores(cur,key)==(payload,f2hash),"APPEND_F2_CAS")
-                    cur.execute("SELECT user_id,password_hash FROM auth.user_info WHERE user_id=%s FOR UPDATE",(actor[1],))
-                    require(cur.fetchall()==[(actor[1],actor[2])],"APPEND_AUTH_CHANGED")
-                    combined=write_candidate(cur,doc,rev,typed,body.choices,excluded,prior,snap,
-                        chunks,mapping,mentions,inputs,vectors,meta,payload,new_records,key,actor_id=actor[1])
-                    verify_candidate(cur,a,key,base,snap,ready,doc,dense,meta,old,payload,new_records,combined,persistent=True)
-                emit("V7_REBUILD_REVIEW_COMMITTED",doc_id=doc,ready=len(ready)+1,
-                     new_f2_rows=len(new_records),old_f2_inference=0,old_embedding_inference=0,
-                     gb_training=False,db=DB,port=PORT)
-                return dict(doc_id=doc,privacy_status="READY",approved=True,indexed=True)
-        except HTTPException:raise
-        except Exception as e:
-            import re
-            code=str(e) if type(e) is RuntimeError and re.fullmatch(r"[A-Z0-9_]{1,100}",str(e)) else "REVIEW_TRANSACTION_FAILED"
-            emit("V7_REBUILD_REVIEW_FAILED",code=code,error_type=type(e).__name__)
-            raise HTTPException(409,code) from None
+        return backend_approve(body,actor)
     return app
 
 

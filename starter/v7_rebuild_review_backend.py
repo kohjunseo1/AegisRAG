@@ -1,0 +1,128 @@
+"""Existing team admin review API adapter for isolated 5546 validation.
+
+Uses the existing signed login session, CSRF and administrator UI on 5545.
+Only document review reads/writes target 5546. No new frontend or login UI.
+"""
+import hashlib
+import os
+from pathlib import Path
+from threading import RLock
+from types import SimpleNamespace
+from fastapi import HTTPException
+from psycopg.rows import dict_row
+from .v7_acl_runtime import target_guard
+from .v7_rebuild_store import connect,guard,DB,PORT
+from .v7_rebuild_review_ui import state,auth_row,permitted,build_approval_backend
+from .v7_gb_store import DEFAULT_ARTIFACT
+from .v7_raw_ingestion import read_source,load_detector
+from . import v7_reer_bridge as J
+from .v7_ranking import require,emit
+
+_CONTEXT=None
+_LOCK=RLock()
+
+
+def enabled():
+    return os.getenv("AEGIS_V7_REBUILD_REVIEW")=="1"
+
+
+def preload():
+    global _CONTEXT
+    require(enabled() and os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1"
+            and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1"
+            and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1","REBUILD_REVIEW_FLAGS")
+    require(os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1"
+            and os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1","REBUILD_REVIEW_EXTERNAL_GUARD")
+    a=SimpleNamespace(documents=J.HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl",
+        source=J.HOME/"Downloads/a187_finish",data=None,
+        checkpoint=J.AUDIT/"epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123",
+        cache=J.AUDIT/"epr17/epr18c3_cpu_scores",
+        root=J.AUDIT/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47",
+        gb_artifact=DEFAULT_ARTIFACT,model_dir=None,threads=int(os.getenv("AEGIS_V7_THREADS","4")),
+        batch=8,allow_download=False)
+    require(1<=a.threads<=8,"APPEND_ARGS")
+    os.umask(0o077)
+    os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",
+        TOKENIZERS_PARALLELISM="false",PII_SPANS_CACHE="",PII_SPANS_FALLBACK="0",
+        PII_SPANS_FILTER="0",PII_NUM_THREADS=str(a.threads))
+    env=target_guard();key=bytes.fromhex(env["HMAC_KEY"])
+    with connect(env) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        state(cur,a,key)
+        require(permitted(auth_row(cur,"businessadmin")),"REBUILD_ADMIN_REQUIRED_RUN_IMPORT_ADMINS")
+    _CONTEXT=dict(a=a,env=env,key=key,raw=read_source(a.documents),detector=None,
+                  approve=build_approval_backend(a,env,key))
+    emit("V7_REBUILD_EXISTING_REVIEW_READY",db=DB,port=PORT,existing_ui=True,existing_login=True,
+         review_only=True,db_writes=False)
+
+
+def context():
+    require(_CONTEXT is not None,"REBUILD_REVIEW_NOT_READY")
+    return _CONTEXT
+
+
+def actor(request,ctx):
+    from .business_admin import connection
+    from .v7_document_review import authorize
+    # Keep the original signed session, CSRF, loopback and synthetic-admin
+    # checks. Match to the already imported target reviewer by login and
+    # unchanged hash; never take a principal or credentials from the browser.
+    with connection() as c:
+        user=authorize(request,c)
+        if user["login_id"]!="businessadmin":raise HTTPException(403,"격리 검증 관리자 전용입니다.")
+        source=c.execute("SELECT password_hash FROM auth.user_info WHERE user_id=%s",
+                         (user["user_id"],)).fetchone()
+    with connect(ctx["env"]) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION READ ONLY");guard(cur)
+        r=auth_row(cur,user["login_id"])
+        require(permitted(r) and source is not None and r[1]==source["password_hash"],"APPEND_ADMIN_MAPPING")
+    return user["login_id"],r[0],r[1]
+
+
+def inventory(request):
+    from .v7_document_review import review_inventory
+    ctx=context()
+    with _LOCK:
+        actor(request,ctx)
+        with connect(ctx["env"]) as c:
+            c.row_factory=dict_row
+            c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            return {"items":review_inventory(c)}
+
+
+def detail(request,doc):
+    from .v7_document_review import detector_protection,review_items
+    ctx=context()
+    with _LOCK:
+        who=actor(request,ctx)
+        with connect(ctx["env"]) as c,c.cursor() as cur:
+            guard(cur)
+            cur.execute("SELECT source_hash,privacy_status FROM rag.document_info WHERE document_id=%s",(doc,))
+            r=cur.fetchone()
+        if not r or r[1]!="REVIEW_REQUIRED" or doc not in ctx["raw"]:
+            raise HTTPException(409,"APPEND_NOT_PENDING")
+        text=ctx["raw"][doc]["text"]
+        require(hashlib.sha256(text.encode()).hexdigest()==r[0],"REVIEW_SOURCE_DRIFT")
+        if ctx["detector"] is None:ctx["detector"]=load_detector(ctx["a"])
+        typed,masks,events=detector_protection(text,ctx["detector"])
+        items=review_items(text,typed,masks,events)
+        # Record the same existing view action on the target, without raw data.
+        from psycopg.types.json import Jsonb
+        with connect(ctx["env"]) as c,c.cursor() as cur:
+            guard(cur)
+            cur.execute("SELECT privacy_status,source_hash FROM rag.document_info WHERE document_id=%s FOR UPDATE",(doc,))
+            require(cur.fetchall()==[("REVIEW_REQUIRED",r[0])],"APPEND_NOT_PENDING")
+            require(permitted(auth_row(cur,who[0])),"APPEND_ADMIN_PERMISSION")
+            cur.execute("""INSERT INTO auth.permission_change_log(actor_user_id,target_role_code,action,reason,after_value)
+                VALUES (%s,'ADMIN','V7_DOCUMENT_REVIEW_VIEW','격리 합성 문서 검토',%s)""",
+                (who[1],Jsonb(dict(doc_id=doc,source_hash=r[0]))))
+        return dict(doc_id=doc,source_hash=r[0],text=text,items=items)
+
+
+def approve(request,body):
+    ctx=context()
+    with _LOCK:
+        who=actor(request,ctx)
+        def revalidate():
+            require(actor(request,ctx)==who,"APPEND_AUTH_CHANGED")
+        return ctx["approve"](body,who,revalidate=revalidate)
