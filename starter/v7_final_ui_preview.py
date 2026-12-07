@@ -20,6 +20,7 @@ from .v7_answer_safe_final_lab import ALIAS, TOKEN, hcx_call, require, emit
 
 LOCK=RLock()
 RUNTIME=None
+RUNTIME_ARGS=None
 CALL=None
 TURNS=OrderedDict()
 TTL=1800
@@ -65,8 +66,9 @@ LABELS={"person":"인물","phone_number":"전화번호","email":"이메일",
         "address":"주소","resident_registration_number":"주민등록번호",
         "account_number":"계좌번호","card_number":"카드번호"}
 def preload():
-    global RUNTIME,CALL
+    global RUNTIME,CALL,RUNTIME_ARGS
     target_guard()
+    from . import config
     require(os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1" and os.getenv("AEGIS_V7_FINAL_UI")=="1"
             and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1","FINAL_PREVIEW_FLAGS")
     a=SimpleNamespace(threads=int(os.getenv("AEGIS_V7_THREADS","4")),batch=4,model_dir=None,
@@ -75,7 +77,11 @@ def preload():
         embedding_cache=Path.home()/"aegis_private_audit/e2e_runtime/embedding_cache")
     require(1<=a.threads<=8,"FINAL_PREVIEW_THREADS")
     os.umask(0o077)
+    a.rebuild_db=config.V7_REBUILD_E2E
     rt=live.load_runtime(a)
+    rt["name_k_override"]=4 if os.getenv("AEGIS_V7_NAME_CE4")=="1" else None
+    rt["relevance_gate"]=os.getenv("AEGIS_V7_RELEVANCE_GATE")=="1"
+    RUNTIME_ARGS=a
     # Admin full scope is explicit synthetic preview only. Staff use live ACL.
     # No migration credentials are accepted from an HTTP request.
     if os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")=="1":
@@ -86,17 +92,51 @@ def preload():
         require(key and env.get("LLM_MODEL","HCX-007").upper()=="HCX-007","HCX_CONFIG")
         def call(payload):
             require(not old.contains_config_secret(str(payload)),"FINAL_SECRET_GUARD")
-            return hcx_call(session,key,payload)
+            obj,info=hcx_call(session,key,payload)
+            emit("V7_FINAL_HCX_RESULT",ok=obj is not None,seconds=info.get("seconds"),
+                 error=info.get("error"),provider_code=info.get("provider_code"))
+            return obj,info
         CALL=call
     else:CALL=None
     RUNTIME=rt
     TURNS.clear()
     # Reuse resident detector in existing team review detail route. Explicit
     # opt-in is required for transactional review append.
-    old.MODELS=dict(detector=rt["detector"],dense=rt["dense"],source=old.source_hashes())
+    old.MODELS=dict(detector=rt["detector"],dense=rt["dense"],source=dict(rt["ready"]) if a.rebuild_db else old.source_hashes())
     old.LOCK=LOCK
     emit("V7_FINAL_UI_READY",documents=len(rt["ready"]),hcx=CALL is not None,
         synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=not(os.getenv("AEGIS_V7_REVIEW_APPEND")=="1" and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),db_writes=False)
+
+def refresh_runtime():
+    """Reload only committed READY additions; keep resident neural models.
+    If validation fails, no stale runtime is served. Other drift fails closed.
+    """
+    global RUNTIME
+    from . import config
+    with LOCK:
+        require(RUNTIME is not None,"FINAL_UI_NOT_READY")
+        if not config.V7_REBUILD_E2E:return RUNTIME
+        root=RUNTIME
+        with root["connect"]() as c,c.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            root["guard"](cur)
+            cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+            ready=dict(cur.fetchall())
+        if ready==root["ready"]:return root
+        require(all(ready.get(d)==h for d,h in root["ready"].items()),"REBUILD_REFRESH_NON_APPEND_DRIFT")
+        t=time.perf_counter()
+        fresh=live.load_runtime(RUNTIME_ARGS,resident=root)
+        require(all(fresh["ready"].get(d)==h for d,h in root["ready"].items()),"REBUILD_REFRESH_SCOPE_DRIFT")
+        require([r for r in fresh["rows"] if r[1] in root["allowed"]]==root["rows"],"REBUILD_REFRESH_OLD_CHUNK_DRIFT")
+        require(all(fresh["mapping"].get(k)==v for k,v in root["mapping"].items()),"REBUILD_REFRESH_OLD_MAPPING_DRIFT")
+        fresh["name_k_override"]=root.get("name_k_override")
+        fresh["relevance_gate"]=root.get("relevance_gate",False)
+        fresh["verify_current"]()
+        RUNTIME=fresh;old.MODELS["source"]=dict(fresh["ready"]);TURNS.clear()
+        emit("V7_FINAL_RUNTIME_REFRESH",old_ready=len(root["ready"]),ready=len(fresh["ready"]),
+             model_reloads=0,corpus_embedding_inference=0,seconds=round(time.perf_counter()-t,4))
+        return fresh
+
 
 def access(request,rt,principal=None,*,details=False):
     from fastapi import HTTPException
@@ -234,7 +274,7 @@ def restore_final(request,root,rt,state,payload,out,bindings,response):
 def chat(request,text,conversation_id=None):
     with LOCK:
         require(RUNTIME is not None,"FINAL_UI_NOT_READY")
-        root=RUNTIME
+        root=refresh_runtime()
         state=access(request,root,details=True)
         principal=state["user_id"]
         if not state["allowed"]:return old.empty("NO_RETRIEVAL")

@@ -29,12 +29,14 @@ def enabled():
 
 
 def preload():
-    global _CONTEXT
+    global _CONTEXT,_LOCK
     require(enabled() and os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1"
             and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1"
             and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1","REBUILD_REVIEW_FLAGS")
-    require(os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1"
-            and os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1","REBUILD_REVIEW_EXTERNAL_GUARD")
+    from . import config
+    native=config.V7_REBUILD_E2E
+    require(native or (os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1"
+            and os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1"),"REBUILD_REVIEW_EXTERNAL_GUARD")
     a=SimpleNamespace(documents=J.HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl",
         source=J.HOME/"Downloads/a187_finish",data=None,
         checkpoint=J.AUDIT/"epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123",
@@ -53,7 +55,11 @@ def preload():
         state(cur,a,key)
         require(permitted(auth_row(cur,"businessadmin")),"REBUILD_ADMIN_REQUIRED_RUN_IMPORT_ADMINS")
     t=time.perf_counter()
-    det=load_detector(a)
+    if native:
+        from . import v7_final_ui_preview as final
+        require(final.RUNTIME is not None,"REBUILD_FINAL_RUNTIME_REQUIRED")
+        det=final.RUNTIME["detector"];_LOCK=final.LOCK
+    else:det=load_detector(a)
     from .v7_rebuild_sources import read_sources
     with connect(env) as c,c.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -86,7 +92,8 @@ def preload():
         while len(cache)>128:cache.popitem(last=False)
         emit("V7_REBUILD_REVIEW_DETECTION",doc_id=doc,cache_hit=hit,seconds=round(time.perf_counter()-t0,4))
         return cache[k]
-    approve,batch=build_approval_backend(a,env,key,shared_detector=det,detect_document=detect,with_batch=True)
+    approve,batch=build_approval_backend(a,env,key,shared_detector=det,detect_document=detect,with_batch=True,shared_raw=raw,
+        shared_dense=final.RUNTIME["dense"] if native else None)
     _CONTEXT=dict(a=a,env=env,key=key,raw=raw,detect=detect,approve=approve,batch=batch,cache=cache)
     emit("V7_REBUILD_REVIEW_PRELOAD",ner_seconds=round(time.perf_counter()-t,3),cache_capacity=128)
     emit("V7_REBUILD_EXISTING_REVIEW_READY",db=DB,port=PORT,existing_ui=True,existing_login=True,
@@ -96,6 +103,14 @@ def preload():
 def context():
     require(_CONTEXT is not None,"REBUILD_REVIEW_NOT_READY")
     return _CONTEXT
+
+
+def refresh_sources(ctx):
+    from .v7_rebuild_sources import read_sources
+    with connect(ctx["env"]) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");guard(cur)
+        fresh=read_sources(cur,ctx["a"].documents,ctx["key"])
+    ctx["raw"].clear();ctx["raw"].update(fresh)
 
 
 def actor(request,ctx):
@@ -120,7 +135,7 @@ def inventory(request):
     from .v7_document_review import review_inventory
     ctx=context()
     with _LOCK:
-        actor(request,ctx)
+        actor(request,ctx);refresh_sources(ctx)
         with connect(ctx["env"]) as c:
             c.row_factory=dict_row
             c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -131,7 +146,7 @@ def detail(request,doc):
     from .v7_document_review import detector_protection,review_items
     ctx=context();t0=time.perf_counter()
     with _LOCK:
-        who=actor(request,ctx)
+        who=actor(request,ctx);refresh_sources(ctx)
         with connect(ctx["env"]) as c,c.cursor() as cur:
             guard(cur)
             cur.execute("SELECT source_hash,privacy_status FROM rag.document_info WHERE document_id=%s",(doc,))
@@ -163,7 +178,7 @@ def detail(request,doc):
 def approve(request,body):
     ctx=context()
     with _LOCK:
-        who=actor(request,ctx)
+        who=actor(request,ctx);refresh_sources(ctx)
         def revalidate():
             require(actor(request,ctx)==who,"APPEND_AUTH_CHANGED")
         result=ctx["approve"](body,who,revalidate=revalidate)
@@ -174,7 +189,7 @@ def approve(request,body):
 def approve_batch(request,documents):
     ctx=context()
     with _LOCK:
-        who=actor(request,ctx)
+        who=actor(request,ctx);refresh_sources(ctx)
         def revalidate():require(actor(request,ctx)==who,"APPEND_AUTH_CHANGED")
         try:results=ctx["batch"](documents,who,revalidate=revalidate)
         except Exception as e:

@@ -60,6 +60,7 @@ def main():
     p.add_argument("--queries",type=Path,default=root/"holdout_retrieval_queries.jsonl")
     p.add_argument("--gold",type=Path,default=root/"holdout_retrieval_queries_gold.jsonl")
     p.add_argument("--reference",type=Path,help="Previous Final V3 JSON evaluation report (optional)")
+    p.add_argument("--ce4-live",action="store_true",help="Actual CE4 forward versus baseline plus measured replay parity")
     p.add_argument("--selection-ab",action="store_true",help="Reuse scores for selection and name rank ablations")
     p.add_argument("--name-ab",action="store_true",help="Compare name-route CE depth and original 185-document scope")
     p.add_argument("--snapshot",type=Path,default=Path.home()/"aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json")
@@ -71,8 +72,9 @@ def main():
     original=set(read_source(a.documents));require(len(original)==187 and original<=rt["allowed"],"DEV_SCOPE")
     rt=scoped_runtime(rt,original)
     require(not(a.name_ab and a.selection_ab),"CHOOSE_ONE_ABLATION")
-    rt["selection_ab"]=a.selection_ab
-    if a.selection_ab:
+    require(not a.ce4_live or not(a.name_ab or a.selection_ab),"CHOOSE_ONE_ABLATION")
+    rt["selection_ab"]=a.selection_ab or a.ce4_live
+    if a.selection_ab or a.ce4_live:
         from .v7_selection_ab import self_test
         self_test()
     qs=[]
@@ -81,7 +83,7 @@ def main():
         r=json.loads(line);v=[r[k] for k in ("query","question","text") if isinstance(r.get(k),str)]
         require(v and len(set(v))==1,"QUERY_FORMAT");qs.append((r["qid"],v[0]))
     require(len(qs)==len({q for q,_ in qs})==88,"QUERY_COUNT")
-    results={};neg={};variants={};scope185=None
+    results={};neg={};variants={};scope185=None;ce4_actual={};ce4_timing=[]
     if a.name_ab:
         from .v7_review_registry import source_index
         old_scope=set(source_index(json.loads(a.snapshot.read_text())))
@@ -90,6 +92,17 @@ def main():
         variants={"NAME_CE12":{},"NAME_SCOPE185":{}}
     for i,(q,text) in enumerate(qs,1):
         _,_,diag=query_packet(text,rt);results[q]=diag
+        if a.ce4_live:
+            if diag["route"]=="name" and "NAME_CE4_REPLAY" in diag.get("selection_ab",{}):
+                _,_,actual=query_packet(text,dict(rt,name_k_override=4,selection_ab=False))
+                replay=diag["selection_ab"]["NAME_CE4_REPLAY"]
+                equal=(actual.get("ranked_ids")==replay["ranked_ids"] and actual.get("selected_ids")==replay["selected_ids"])
+                ce4_timing.append(dict(qid=q,baseline_pairs=diag.get("ce_pairs",0),actual_pairs=actual.get("ce_pairs",0),
+                    baseline_seconds=diag.get("phase_seconds",{}).get("cross_encoder_subset",0.),
+                    actual_seconds=actual.get("phase_seconds",{}).get("cross_encoder_subset",0.),replay_equal=equal))
+                ce4_actual[q]=actual
+                if not equal:emit("V7_CE4_LIVE_REPLAY_DIFF",qid=q)
+            else:ce4_actual[q]=diag
         if a.name_ab:
             for mode,variant in variants.items():
                 if diag["route"]=="name":
@@ -146,7 +159,17 @@ def main():
                      previous_route=old[q].get("route"),previous_top5=prev[q][key][:5],
                      current_top5=results[q].get(key,[])[:5],gold_ids=sorted(gold[q]))
     else:emit("V7_RELEVANCE_REFERENCE_NOT_FOUND",optional=True)
-    if a.selection_ab:
+    if a.ce4_live:
+        import statistics
+        require(set(ce4_actual)==set(results) and bool(ce4_timing),"CE4_LIVE_COVERAGE")
+        emit("V7_CE4_LIVE_COMPLETE",rank=metrics(ce4_actual,gold,set(),"ranked_ids"),selected=metrics(ce4_actual,gold,set()),
+             name_queries=len(ce4_timing),replay_equal=sum(r["replay_equal"] for r in ce4_timing),
+             baseline_pairs=sum(r["baseline_pairs"] for r in ce4_timing),actual_pairs=sum(r["actual_pairs"] for r in ce4_timing),
+             baseline_ce_mean=statistics.mean(r["baseline_seconds"] for r in ce4_timing),
+             actual_ce_mean=statistics.mean(r["actual_seconds"] for r in ce4_timing),
+             baseline_ce_median=statistics.median(r["baseline_seconds"] for r in ce4_timing),
+             actual_ce_median=statistics.median(r["actual_seconds"] for r in ce4_timing),production_enabled=False)
+    if a.selection_ab or a.ce4_live:
         from .v7_selection_ab import report
         report(results,neg,gold,metrics)
         emit("V7_RELEVANCE_DEV_COMPLETE",db_writes=False,holdout2_accessed=False,

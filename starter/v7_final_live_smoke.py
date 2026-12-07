@@ -42,13 +42,16 @@ def registry_audit_stamp(cur,base,ready):
     return tuple(reasons),tuple(audits)
 
 
-def load_runtime(a):
+def load_runtime(a,*,resident=None):
     from dotenv import dotenv_values
     from . import config
     from .v7_model_store import read_manifest,verify,provision,DEFAULT_LOCAL
     from .v7_context_validated import ContextValidatedOnepass
     import psycopg
-    env=dotenv_values(Path.cwd()/'.env');require(Path.cwd().name=='privacy-rag-e2e' and config.DB_HOST==env.get('DB_HOST')=='127.0.0.1' and config.DB_PORT==5545 and env.get('DB_PORT')=='5545' and config.DB_NAME==env.get('POSTGRES_DB')=='aegisrag_v7_e2e' and config.DATA_VERSION=='v1' and config.EMBED_DIM==1024,'DB_TARGET_GUARD');key=bytes.fromhex(config.HMAC_KEY);require(len(key)==32 and config.HMAC_KEY==env.get('HMAC_KEY'),'KEY_GUARD')
+    from .v7_acl_runtime import target_guard
+    env=target_guard();key=bytes.fromhex(config.HMAC_KEY)
+    require(not config.V7_REBUILD_E2E or getattr(a,"rebuild_db",False),"REBUILD_NATIVE_MODE_GUARD")
+    require(resident is None or getattr(a,"rebuild_db",False),"RESIDENT_REFRESH_GUARD")
     from .v7_review_registry import committed_snapshot
     rebuild=getattr(a,"rebuild_db",False)
     if rebuild:
@@ -98,12 +101,12 @@ def load_runtime(a):
     else:
         from huggingface_hub import snapshot_download
         folder,_=provision(manifest,DEFAULT_LOCAL,fetch=lambda m:snapshot_download(m['repo_id'],revision=m['revision'],allow_patterns=sorted(m['sha256']),local_files_only=True,token=False))
-    t0=time.perf_counter();detector=ContextValidatedOnepass(folder);ner_init=time.perf_counter()-t0;prepared={};states=Counter();query_prep={}
+    t0=time.perf_counter();detector=resident["detector"] if resident else ContextValidatedOnepass(folder);ner_init=time.perf_counter()-t0;prepared={};states=Counter();query_prep={}
     class Capture:
         def detect(self,text):self.typed,self.meta=detector.detect(text);return self.typed,self.meta
     from kiwipiepy import Kiwi
-    t0=time.perf_counter();kiwi=Kiwi(num_workers=1);lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids});lex_init=time.perf_counter()-t0
-    t0=time.perf_counter();dense=Dense(a.batch,a.threads);dense_init=time.perf_counter()-t0
+    t0=time.perf_counter();kiwi=resident["kiwi"] if resident else Kiwi(num_workers=1);lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids});lex_init=time.perf_counter()-t0
+    t0=time.perf_counter();dense=resident["dense"] if resident else Dense(a.batch,a.threads);dense_init=time.perf_counter()-t0
     t0=time.perf_counter();passages=[];indices={}
     for d in dids:
         views=passage_views(corpus.text[d],mapping)
@@ -118,7 +121,7 @@ def load_runtime(a):
     else:
         dv,_=cached_vectors(dense,[corpus.plain[d] for d in dids],"document",a.embedding_cache)
         pv,_=cached_vectors(dense,[v[0] for v in passages],"passage",a.embedding_cache)
-    ce=LocalCE(a.batch,a.threads)
+    ce=resident["ce"] if resident else LocalCE(a.batch,a.threads)
     from .v7_evidence_gate_lab import occurrence_index
     ordered=[(d,raw,sorted(es,key=lambda e:(e["start"],e["end"]))) for d,raw,es in detected]
     mentions,attrs=occurrence_index(snap,ordered,key,ready)

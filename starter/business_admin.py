@@ -19,7 +19,7 @@ from server_admin.security import (state_dir, read_private, write_private,
 from . import config
 
 router = APIRouter()
-COOKIE = 'rag_business'
+COOKIE = 'rag_business_rebuild' if config.V7_REBUILD_E2E else 'rag_business'
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_ID = 74932106
 USER_COLS = 'u.user_id,u.login_id,u.employee_id,u.role_code,u.status,u.must_change_password,u.last_login_at,u.created_at,u.updated_at,u.can_review_persons'
@@ -65,6 +65,8 @@ def unpack(value):
 
 def current(request, conn, *, manager=False, changing=False):
     payload = unpack(request.cookies.get(COOKIE, ''))
+    if payload.get('db', 'aegisrag_v7_e2e' if config.V7_REBUILD_E2E else config.DB_NAME) != config.DB_NAME:
+        raise HTTPException(401, '현재 데이터베이스에서 다시 로그인해 주세요.')
     user = conn.execute(f'''SELECT {USER_COLS},COALESCE(p.search_scope,'NONE') AS search_scope,COALESCE(p.can_restore,false) AS can_restore,r.can_manage_users,
         p.restore_person,p.restore_phone,p.restore_email,p.restore_address,p.restore_rrn,p.restore_account,p.restore_card,
         e.team_id,e.position_code,e.verification_status,t.is_active AS team_active
@@ -89,7 +91,7 @@ def current(request, conn, *, manager=False, changing=False):
 
 def issue(response, user):
     response.set_cookie(COOKIE, pack({'uid': user['user_id'], 'version': str(user['updated_at']),
-        'csrf': secrets.token_urlsafe(32), 'exp': int(time.time()) + 1800}),
+        'csrf': secrets.token_urlsafe(32), 'exp': int(time.time()) + 1800, 'db': config.DB_NAME}),
         httponly=True, samesite='strict', max_age=1800, path='/',
         secure=os.getenv('BUSINESS_COOKIE_SECURE', '0') == '1')
     response.headers['Cache-Control'] = 'no-store'
@@ -633,6 +635,8 @@ def prepare():
         conn.execute('GRANT SELECT,UPDATE ON rag.document_info TO auth_user')
         conn.execute('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA auth TO auth_user')
         count = conn.execute('SELECT count(*) FROM auth.user_info').fetchone()[0]
+        if config.V7_REBUILD_E2E and not conn.execute("SELECT 1 FROM auth.user_info WHERE login_id='businessadmin' AND status='ACTIVE'").fetchone():
+            raise RuntimeError("REBUILD_EXISTING_ADMIN_REQUIRED")
         if count == 0:
             temporary = secrets.token_urlsafe(18)
             uid = conn.execute('''INSERT INTO auth.user_info(login_id,password_hash,role_code) VALUES (%s,%s,'ADMIN') RETURNING user_id''',

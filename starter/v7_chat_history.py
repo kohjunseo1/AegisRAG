@@ -41,9 +41,17 @@ def session_state(request):
     from .db import rag_conn
     if final_mode():
         from . import v7_final_ui_preview as final
-        if final.RUNTIME is None:raise HTTPException(503,"검색 엔진 준비 중입니다.")
-        final.access(request,final.RUNTIME)
-        final.RUNTIME["verify_current"]()
+        from .business_admin import chat_access
+        with final.LOCK:
+            if final.RUNTIME is None:raise HTTPException(503,"검색 엔진 준비 중입니다.")
+            root=final.refresh_runtime()
+            state=final.access(request,root,details=True)
+            root["verify_current"]()
+            user,_=chat_access(request)
+            if user["user_id"]!=state["user_id"]:raise HTTPException(409,"로그인 세션이 변경되었습니다.")
+            owner=(user["user_id"],hashlib.sha256(request.cookies.get(COOKIE,"").encode()).hexdigest())
+            policy=(state["policy"],user.get("role_code"),tuple(sorted(root["ready"].items())))
+            return owner,user,policy,state["admin"],set(state["allowed"])
     user,ids,admin=ui.preview_access(request,ui.MODELS["source"])
     owner=(user["user_id"],hashlib.sha256(request.cookies.get(COOKIE,"").encode()).hexdigest())
     policy=(admin,eligible_scope(user),user.get("role_code"),user.get("team_id"),
@@ -70,13 +78,24 @@ def prune():
     while len(HISTORY)>LIMIT:discard(next(iter(HISTORY)))
 
 
+def fresh_history_scope(request,user,allowed,source,*,synthetic_admin=False):
+    from . import v7_ui_preview as ui
+    if not final_mode():return ui.fresh_scope(request,user,allowed,source,synthetic_admin=synthetic_admin)
+    from . import v7_final_ui_preview as final
+    with final.LOCK:
+        root=final.refresh_runtime()
+        state=final.access(request,root,user["user_id"],details=True)
+        root["verify_current"]()
+        return state["admin"]==synthetic_admin and set(allowed)<=state["allowed"]
+
+
 def valid(request,key,h,user,policy,admin):
     from . import v7_ui_preview as ui
     if final_mode():
         from . import v7_final_ui_preview as final
         if final.RUNTIME is None:
             discard(key);return False
-    if h["policy"]!=policy or not ui.fresh_scope(request,user,h["scope"]|h["docs"],ui.MODELS["source"],synthetic_admin=admin):
+    if h["policy"]!=policy or not fresh_history_scope(request,user,h["scope"]|h["docs"],ui.MODELS["source"],synthetic_admin=admin):
         discard(key);return False
     return True
 
@@ -104,7 +123,7 @@ def remember(request,query,cid,run):
         if not query.strip() or len(query)>2000 or ui.contains_config_secret(query):return result
         after,now,policy_after,admin_after,allowed_after=session_state(request)
         docs={d["doc_id"] for d in result.get("docs",[])}
-        if after!=owner or policy_after!=policy or not allowed<=allowed_after or not ui.fresh_scope(request,now,docs,ui.MODELS["source"],synthetic_admin=admin_after):
+        if after!=owner or policy_after!=policy or not allowed<=allowed_after or not fresh_history_scope(request,now,docs,ui.MODELS["source"],synthetic_admin=admin_after):
             discard(key);raise HTTPException(409,"조회 권한이 변경되었습니다. 다시 질문해 주세요.")
         stored={k:result[k] for k in FIELDS if k in result}
         # Never replay a restored value without the original server audit binding.
@@ -157,7 +176,7 @@ def open_history(cid:str,request:Request):
             now,_=current(request,conn)
             if (now["user_id"]!=user["user_id"] or restore_of(now)!=restore_of(user)
                 or synthetic_admin_enabled(now)!=admin
-                or not ui.fresh_scope(request,user,h["scope"]|h["docs"],ui.MODELS["source"],synthetic_admin=admin)):
+                or not fresh_history_scope(request,user,h["scope"]|h["docs"],ui.MODELS["source"],synthetic_admin=admin)):
                 discard(key);raise HTTPException(409,"권한이 변경되었습니다.")
             for t in h["turns"]:
                 a=t["audit"]
