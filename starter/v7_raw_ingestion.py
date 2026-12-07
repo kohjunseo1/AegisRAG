@@ -291,7 +291,14 @@ def main():
             from .v7_gb_store import write_new
             need(len(predictions)==len(raw),"RAW_PREDICTION_COVERAGE")
             write_new(a.predictions,("".join(json.dumps(r,ensure_ascii=False)+"\n" for r in predictions)).encode())
-            emit("V7_RAW_TYPED_PREDICTIONS_SAVED",documents=len(predictions))
+            gate_path=a.predictions.with_name("gate_summary.json")
+            type_states=Counter((str(raw[r["id"]].get("doc_type")),r["gate_status"]) for r in predictions)
+            atomic_json(gate_path,dict(documents=len(predictions),states=states,
+                reasons=dict(Counter(r["gate_status"]+":"+r["gate_reason"] for r in predictions)),
+                by_type=[dict(doc_type=k[0],status=k[1],count=v) for k,v in sorted(type_states.items())],
+                review_event_types=dict(Counter(str(e.get("label"))+":"+str(e.get("source"))
+                    for r in predictions for e in r.get("review_events",[])))))
+            emit("V7_RAW_TYPED_PREDICTIONS_SAVED",documents=len(predictions),gate_summary=str(gate_path))
         need(rows,"RAW_NO_READY_DOCUMENTS")
         del detector
         registry=infer_registry(a,rows,key,fit=fit)

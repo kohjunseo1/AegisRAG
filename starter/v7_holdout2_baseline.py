@@ -50,7 +50,7 @@ def prepare(a,d):
     jsonout(d/"manifest.json",dict(code_commit=command("git","rev-parse","HEAD"),
         frozen_algorithm_parent=FROZEN,zip_sha256=digest(a.zip),
         public_sha256=digest(d/FILES[0]),documents=len(rows),blank_documents=sum(not r["text"].strip() for r in rows),
-        model_or_threshold_changes=False,db="aegisrag_v7_holdout2",port=5547,
+        model_or_threshold_changes=False,execution_fix="F2 512-token pair windows",db="aegisrag_v7_holdout2",port=5547,
         name_ce4=True,relevance_gate=True,email_boundary=True,external_llm=False))
     emit("H2_PREPARED",documents=len(rows),blank_documents=sum(not r["text"].strip() for r in rows),run=str(d))
 
@@ -187,12 +187,13 @@ def score(a,d):
         gate_reasons=dict(Counter(r.get("gate_status","UNKNOWN")+":"+r.get("gate_reason","unknown") for r in pred)),
         review_event_types=dict(Counter(str(e.get("label"))+":"+str(e.get("source")) for r in pred for e in r.get("review_events",[]))),
         execution_fix="F2 512-token pair windows; original failed run retained",
+        gate_by_type=json.loads((d/"gate_summary.json").read_text())["by_type"],
         official_ranked_retrieval=aggregate(run),
         selected_retrieval=aggregate([dict(qid=r["qid"],ranked_doc_ids=r["selected_doc_ids"]) for r in run]),
         evidence_retrieval=aggregate([dict(qid=r["qid"],ranked_doc_ids=r["evidence_doc_ids"]) for r in run]),
         query_errors=sum(bool(r["error"]) for r in run),query_routes=dict(Counter(str(r["route"]) for r in run)),
         mean_query_seconds=sum(r["seconds"] for r in run)/len(run),
-        query_count=len(run),first_run=True,model_or_threshold_changes=False,review_auto_approved=False,
+        query_count=len(run),first_run=False,first_complete_after_execution_fix=True,model_or_threshold_changes=False,review_auto_approved=False,
         hcx_answer_tested=False,live_acl_tested=False)
     jsonout(d/"baseline_summary.json",result)
     emit("H2_BASELINE_COMPLETE",summary=str(d/"baseline_summary.json"),

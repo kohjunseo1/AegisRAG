@@ -177,3 +177,31 @@ def score_checked(a,S,payload,docs):
          training_rows_tokenized_new=0,production_switch=False)
     require(exact,"F2_INFERENCE_PARITY_FAILED")
     return new
+
+
+def self_test():
+    class FakeTokenizer:
+        def __call__(self,texts,**kwargs):
+            return {"input_ids":[[1]+[10+i for i in range(len(t))]+[2] for t in texts],
+                    "offset_mapping":[[(0,0)]+[(i,i+1) for i in range(len(t))]+[(0,0)] for t in texts]}
+    saved=dict(feature_names=["x"],mean=[0.],scale=[1.],multiplier=.2)
+    def row(i,pairs):
+        return dict(index=i,gold=[False]*len(pairs),
+            pairs=[dict(p=p,v=v,f={"x":1.}) for p,v in pairs])
+    short=dict(text="abcdefgh",rows=[row(0,[([0,1],[5,6])])])
+    old,_=prepare_new([short],FakeTokenizer(),saved,12)
+    ld=dict(documents=0,windows=0,unscored_pairs=[])
+    same,_=prepare_new([short],FakeTokenizer(),saved,12,long_diagnostics=ld)
+    require(old[0]["ids"]==same[0]["ids"] and old[0]["p"]==same[0]["p"] and old[0]["v"]==same[0]["v"]
+            and np.array_equal(old[0]["structure"],same[0]["structure"]),"F2_SHORT_PARITY")
+    long=dict(text="a"*30,rows=[row(1,[([17,19],[23,25]),([0,1],[29,30])])])
+    ds,rows=prepare_new([short,long],FakeTokenizer(),saved,12,long_diagnostics=ld)
+    require(len(ds)==2 and len(rows)==2 and ld["documents"]==1 and ld["windows"]==1
+            and ld["unscored_pairs"]==[(1,1)],"F2_LONG_PAIR_COVERAGE")
+    w=ds[1]
+    require(len(w["ids"])==12 and w["ix"]==[(1,0)]
+            and w["ids"][w["p"][0][0]:w["p"][0][1]]==[27,28]
+            and w["ids"][w["v"][0][0]:w["v"][0][1]]==[33,34],"F2_WINDOW_OFFSETS")
+    emit("V7_F2_WINDOW_SELF_TEST_PASS")
+
+if __name__=="__main__":self_test()
