@@ -351,7 +351,7 @@ def query_packet(text,rt):
     relevance_preview=[dict(document_id=d,dense=round(ds[d],6),bm25=round(kl.get(d,0.),6),
         ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
     return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview,
-        selected_ids=list(chosen),relevance_signals=dict(max_dense=max(ds.values(),default=-1.),
+        ranked_ids=list(result),selected_ids=list(chosen),relevance_signals=dict(max_dense=max(ds.values(),default=-1.),
         max_bm25=max(kl.values(),default=0.),max_ce=max(logits.values()) if logits else None,
         condition_present=bool(req or ns or rs),ce_scored=len(logits)))
 

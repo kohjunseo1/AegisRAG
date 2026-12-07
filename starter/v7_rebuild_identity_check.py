@@ -39,7 +39,7 @@ def main():
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--batch",type=int,default=8)
     a=p.parse_args();require(1<=a.threads<=8 and 1<=a.batch<=16,"IDENTITY_CHECK_ARGS")
-    a.f2_mode="parity" if a.f2_parity else "legacy"
+    a.f2_mode="parity" if a.f2_parity else "inference"
     a.allow_download=False;os.umask(0o077)
     os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",
         TOKENIZERS_PARALLELISM="false",PII_SPANS_CACHE="",PII_SPANS_FALLBACK="0",

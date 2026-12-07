@@ -34,22 +34,22 @@ NEGATIVES=[
     "/ help",
 ]
 
-def reject(diag,dense,ce):
+def reject(diag,dense,ce,require_bm25_zero):
     s=diag.get("relevance_signals")
     return bool(diag.get("route")=="semantic" and s and not s["condition_present"]
-        and s["max_bm25"]<=0 and s["max_dense"]<dense
+        and (not require_bm25_zero or s["max_bm25"]<=0) and s["max_dense"]<dense
         and s["max_ce"] is not None and s["max_ce"]<ce)
 
 
-def metrics(rows,gold,discard):
-    hit1=hit5=rr=tp=total=den=0
+def metrics(rows,gold,discard,key="selected_ids"):
+    hit1=hit3=hit5=rr=tp=total=den=0
     for q,g in gold.items():
-        ids=[] if q in discard else rows[q].get("selected_ids",[])
-        hit1+=bool(ids and ids[0] in g);hit5+=bool(set(ids[:5])&g)
+        ids=[] if q in discard else rows[q].get(key,[])
+        hit1+=bool(ids and ids[0] in g);hit3+=bool(set(ids[:3])&g);hit5+=bool(set(ids[:5])&g)
         rr+=next((1/(i+1) for i,d in enumerate(ids) if d in g),0)
         tp+=len(set(ids)&g);total+=len(ids);den+=len(g)
     n=len(gold)
-    return dict(hit1=hit1/n,hit5=hit5/n,mrr=rr/n,selected_recall=tp/den if den else None,
+    return dict(hit1=hit1/n,hit3=hit3/n,hit5=hit5/n,mrr=rr/n,selected_recall=tp/den if den else None,
                 selected_precision=tp/total if total else None,mean_k=total/n)
 
 
@@ -59,6 +59,7 @@ def main():
     p.add_argument("--documents",type=Path,default=root/"holdout_labeled.jsonl")
     p.add_argument("--queries",type=Path,default=root/"holdout_retrieval_queries.jsonl")
     p.add_argument("--gold",type=Path,default=root/"holdout_retrieval_queries_gold.jsonl")
+    p.add_argument("--reference",type=Path,help="Previous Final V3 JSON evaluation report (optional)")
     p.add_argument("--model-dir",type=Path)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=4)
     a=p.parse_args();a.rebuild_db=True
@@ -89,16 +90,44 @@ def main():
     baseline=metrics(results,gold,set())
     emit("V7_RELEVANCE_DEV_BASELINE",**baseline,queries=len(qs),retrieval_documents=len(original),
          corpus_scope="original_187",registry_scope="current_augmented",holdout2_accessed=False)
-    for d in (.35,.4,.45,.5):
-        for c in (-10.,-8.,-6.):
-            discarded={q for q,x in results.items() if reject(x,d,c)}
-            rejected_neg={q for q,x in neg.items() if reject(x,d,c)}
-            base_neg={q for q,x in neg.items() if x["candidate_count"]==0}
-            emit("V7_RELEVANCE_DEV_RULE",dense_max=d,ce_max=c,bm25_zero=True,
-                rejected_positive_queries=len(discarded),positive_ids=sorted(discarded),
-                negative_rejected=len(rejected_neg|base_neg),negative_total=len(neg),
-                additional_negative_rejected=len(rejected_neg-base_neg),
-                metrics=metrics(results,gold,discarded),production_enabled=False)
+    rank=metrics(results,gold,set(),"ranked_ids")
+    emit("V7_RELEVANCE_RANK_BASELINE",hit1=rank["hit1"],hit3=rank["hit3"],
+         hit5=rank["hit5"],mrr=rank["mrr"],queries=len(qs),stage="pre_selection")
+    ref=a.reference
+    if ref is None:
+        hits=sorted((Path.home()/"aegis_private_audit").rglob("v7_retrieval_final_v3_1796239764.json"))
+        if len(hits)==1:ref=hits[0]
+    if ref is not None:
+        prior=json.loads(ref.read_text(encoding="utf-8"))
+        old=prior["query_trace"]
+        require(set(old)==set(gold) and all(set(old[q]["relevant_doc_ids"])==g for q,g in gold.items()),"REFERENCE_GOLD_SCOPE")
+        prev={q:dict(ranked_ids=x["rank"],selected_ids=x["selected"]) for q,x in old.items()}
+        for key in ("ranked_ids","selected_ids"):
+            pm=metrics(prev,gold,set(),key);cm=metrics(results,gold,set(),key)
+            lost=[];gained=[]
+            for q,g in gold.items():
+                pids=prev[q][key];ids=results[q].get(key,[])
+                before=bool(pids and pids[0] in g);after=bool(ids and ids[0] in g)
+                if before and not after:lost.append(q)
+                if after and not before:gained.append(q)
+            emit("V7_RELEVANCE_REFERENCE_COMPARISON",stage=key,previous=pm,current=cm,
+                lost_hit1=lost,gained_hit1=gained,identical_gold=True,identical_corpus_not_asserted=True)
+            for q in sorted(set(lost+gained)):
+                emit("V7_RELEVANCE_RANK_CHANGE",stage=key,qid=q,route=results[q]["route"],
+                     previous_route=old[q].get("route"),previous_top5=prev[q][key][:5],
+                     current_top5=results[q].get(key,[])[:5],gold_ids=sorted(gold[q]))
+    else:emit("V7_RELEVANCE_REFERENCE_NOT_FOUND",optional=True)
+    base_neg={q for q,x in neg.items() if x["candidate_count"]==0}
+    for bm in (True,False):
+        for d in (.35,.4,.45,.5):
+            for c in (-10.,-8.,-6.):
+                discarded={q for q,x in results.items() if reject(x,d,c,bm)}
+                rejected_neg={q for q,x in neg.items() if reject(x,d,c,bm)}
+                emit("V7_RELEVANCE_DEV_RULE",dense_max=d,ce_max=c,bm25_zero=bm,
+                    rejected_positive_queries=len(discarded),positive_ids=sorted(discarded),
+                    negative_rejected=len(rejected_neg|base_neg),negative_total=len(neg),
+                    additional_negative_rejected=len(rejected_neg-base_neg),
+                    metrics=metrics(results,gold,discarded),production_enabled=False)
     emit("V7_RELEVANCE_DEV_COMPLETE",db_writes=False,holdout2_accessed=False,
          baseline_negative_rejected=sum(x["candidate_count"]==0 for x in neg.values()),
          negatives=len(neg),seconds=round(time.perf_counter()-t,3))

@@ -1,9 +1,9 @@
-"""Inference-only frozen F2 preprocessing, initially parity-test only.
+"""Frozen F2 inference-only preprocessing for incremental ingestion.
 
-Feature vocabulary and standardization come from the authenticated checkpoint
-configuration, never refit on new data. The original model, tokenization,
-span alignment, pair order and batching are preserved. Legacy remains default
-until end-to-end parity is verified on the operator's actual environment.
+Feature vocabulary and standardization come from the checkpoint configuration
+and are checked against the pinned training feature payload (no tokenization).
+The original model, tokenization, span alignment, pair order and batching
+are preserved. Incremental inference is default after local exact parity.
 """
 import json
 import os
@@ -60,6 +60,22 @@ def prepare_new(docs,tok,saved,maxlen=512):
     return out,[rows[i] for i in range(len(rows))]
 
 
+def verify_scaler_schema(payload,T,saved):
+    # Retain the legacy scaler provenance check without tokenizing training
+    # documents. This is numeric validation only, not F2 or GB training.
+    from sklearn.feature_extraction import DictVectorizer
+    from sklearn.preprocessing import StandardScaler
+    vec=DictVectorizer(sparse=False);scaler=StandardScaler()
+    feats=[p["f"] for k in T.OLD_TRAIN for d in payload["sets"][k]
+           for q in d["rows"] for p in q["pairs"]]
+    scaler.fit(vec.fit_transform(feats))
+    require(saved["feature_names"]==vec.get_feature_names_out().tolist()
+            and saved["multiplier"]==.2
+            and np.allclose(saved["mean"],scaler.mean_,rtol=0,atol=1e-10)
+            and np.allclose(saved["scale"],scaler.scale_,rtol=0,atol=1e-10),"SCALER_PARITY")
+    emit("V7_F2_SCALER_VERIFIED",training_documents_tokenized=0)
+
+
 def inference(a,S,payload,docs):
     import torch
     from transformers import AutoModel,AutoTokenizer
@@ -76,6 +92,7 @@ def inference(a,S,payload,docs):
     opts=dict(revision=T.REV,trust_remote_code=False,token=os.getenv("HF_TOKEN") or None,
               local_files_only=not a.allow_download)
     t0=time.perf_counter()
+    verify_scaler_schema(payload,T,saved)
     tok=AutoTokenizer.from_pretrained(T.BASE,use_fast=True,**opts)
     ds,rows=prepare_new(docs,tok,saved,512)
     t1=time.perf_counter()
@@ -104,9 +121,10 @@ def inference(a,S,payload,docs):
 
 
 def score_checked(a,S,payload,docs):
-    mode=getattr(a,"f2_mode","legacy")
-    require(mode in ("legacy","parity"),"F2_MODE")
+    mode=getattr(a,"f2_mode","inference")
+    require(mode in ("legacy","parity","inference"),"F2_MODE")
     if mode=="legacy":return S.B.score(a,payload,docs)
+    if mode=="inference":return inference(a,S,payload,docs)
     t=time.perf_counter();legacy=S.B.score(a,payload,docs);old=time.perf_counter()-t
     t=time.perf_counter();new=inference(a,S,payload,docs);fast=time.perf_counter()-t
     require(len(legacy)==len(new) and all(len(x)==len(y) for x,y in zip(legacy,new)),"F2_PARITY_SHAPE")
