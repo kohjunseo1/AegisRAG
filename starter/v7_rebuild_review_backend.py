@@ -54,7 +54,11 @@ def preload():
         require(permitted(auth_row(cur,"businessadmin")),"REBUILD_ADMIN_REQUIRED_RUN_IMPORT_ADMINS")
     t=time.perf_counter()
     det=load_detector(a)
-    raw=read_source(a.documents);cache=OrderedDict()
+    from .v7_rebuild_sources import read_sources
+    with connect(env) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        raw=read_sources(cur,a.documents,key)
+    cache=OrderedDict()
     def detect(doc):
         from .v7_document_review import detector_protection
         text=raw[doc]["text"];rev=hashlib.sha256(text.encode()).hexdigest()

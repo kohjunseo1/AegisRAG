@@ -64,8 +64,10 @@ def old_storage(cur,ready):
 
 def storage_plan(doc,row,typed,initial_chunks,snap,key):
     """Rebuild only the new document's held rows from the validated append registry."""
-    require(len(initial_chunks)==1,"REVIEW_MULTI_CHUNK_UNSUPPORTED")
-    index,view=initial_chunks[0][4],initial_chunks[0][6]
+    ordered=sorted(initial_chunks,key=lambda c:c[2])
+    require(ordered and [c[2] for c in ordered]==list(range(len(ordered))) and
+            all(c[1]==doc for c in ordered),"REVIEW_CHUNK_SEQUENCE")
+    index,view="\n".join(c[4] for c in ordered),"\n".join(c[6] for c in ordered)
     rev=source_index(snap)[doc]
     refs={m["mention_ref"]:"<PERSON_"+scope(key,"mention",[m["document_id"],m["source_hash"],m["start"],m["end"]])+">"
           for m in snap["mentions"]}

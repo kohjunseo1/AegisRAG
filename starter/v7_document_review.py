@@ -230,7 +230,7 @@ def prepare_document(doc,row,typed,extra,detector,key,*,excluded=(),original_pro
         candidate_groups=[dict(candidate_group_id=gids[g],mention_tokens=ts,status="PROVISIONAL") for g,ts in groups.items()],
         excluded_documents=[],ownership_evidence=[])
     docs,chunks,mapping,mentions,_=build(snap,{doc:row},key,make_hmac_token)
-    need(len(chunks)==1,"REVIEW_MULTI_CHUNK_UNSUPPORTED")
+    need(chunks and [c[2] for c in chunks]==list(range(len(chunks))),"REVIEW_CHUNK_SEQUENCE")
     from .v7_retrieval_evidence import Evidence
     from .v7_answer_replay import inspect_scan, SECRET
     mp={t:(l,n) for t,(l,n,_) in mapping.items()}

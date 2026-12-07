@@ -31,7 +31,8 @@ def read_base(cur,documents,key,*,source_sha=None):
 
 def read_detected(cur,documents,key):
     """Recover actual stored typed offsets from READY rows; ignore source labels."""
-    raw={d:r["text"] for d,r in read_source(documents).items()}
+    from .v7_rebuild_sources import read_sources
+    raw={d:r["text"] for d,r in read_sources(cur,documents,key).items()}
     cur.execute("SELECT document_id,source_hash,privacy_status FROM rag.document_info")
     states=cur.fetchall()
     require(len(states)==len(raw) and set(raw)=={d for d,_,_ in states},"REBUILD_RUNTIME_DOC_SCOPE")

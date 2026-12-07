@@ -162,7 +162,11 @@ class Approval(BaseModel):
 
 def build_approval_backend(a,env,key,*,shared_detector=None,detect_document=None,with_batch=False):
     """Shared 5546 writer. No HTTP routes or authentication implementation."""
-    lock=RLock();raw=read_source(a.documents);models={}
+    from .v7_rebuild_sources import read_sources
+    with connect(env) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        raw=read_sources(cur,a.documents,key)
+    lock=RLock();models={}
     if shared_detector is not None:models["detector"]=shared_detector
     def detector():
         if "detector" not in models:models["detector"]=load_detector(a)

@@ -219,7 +219,21 @@ def needs_partial_name_refinement(registry,visible_names,names,manifest,regions)
     scoped=SimpleNamespace(by_name={n:gs for n,gs in registry.by_name.items() if n in visible_names})
     return ambiguous_partial_name(scoped,names,manifest,regions)
 
+def command_exit(text):
+    return bool(re.fullmatch(r"[\\/]+exit[\\/]*",text.strip(),re.IGNORECASE))
+
+
+def invalid_input(text):
+    # Restrict this first guard to empty/symbol-only and explicit command-like
+    # input. Do not reject short names, identifiers, or English business terms.
+    return not any(c.isalnum() for c in text) or bool(
+        re.fullmatch(r"[\\/]+[A-Za-z][A-Za-z0-9_-]*[\\/]*",text.strip()))
+
+
 def query_packet(text,rt):
+    if invalid_input(text):
+        return dict(question="[INVALID_QUERY]",identity_state="INVALID_QUERY",
+            query_placeholders=[],documents=[]),set(),dict(route="INVALID_QUERY",candidate_count=0,reserve_count=0,ce_pairs=0)
     rt["verify_current"]()
     corpus,key,registry=rt["corpus"],rt["key"],rt["registry"]
     allowed,ready,mapping,dids=rt["allowed"],rt["ready"],rt["mapping"],rt["dids"]
@@ -313,6 +327,9 @@ def normalize_display(payload,out):
 
 def answer_packet(payload,aliases,call=None):
     reason=None;out=None
+    if payload["identity_state"]=="INVALID_QUERY":
+        return normalize_display(payload,dict(answer="조회할 업무 내용을 질문해 주세요.",
+            source_ids=[],used_document_ids=[],status="INVALID_QUERY",reason="INVALID_QUERY",restore_authorized=False))
     if payload["identity_state"]=="AMBIGUOUS_PARTIAL_NAME":
         return normalize_display(payload,dict(answer="정확한 업무 기록을 확인할 수 있도록 성을 포함한 이름을 알려주시겠어요?",
             source_ids=[],used_document_ids=[],status="CLARIFY_PARTIAL_NAME",reason="AMBIGUOUS_PARTIAL_NAME",restore_authorized=False))
@@ -363,6 +380,12 @@ def answer_packet(payload,aliases,call=None):
     return normalize_display(payload,out)
 
 def self_test():
+    require(all(command_exit(x) for x in ("/exit",r"\exit","\\exit\\","/EXIT/")),"CLI_EXIT_TEST")
+    require(all(invalid_input(x) for x in ("","  ","?!","/help","\\exit\\")),"INVALID_INPUT_TEST")
+    require(not any(invalid_input(x) for x in ("김가나","2026","AI","카드 결제","010-0000-0000")),"VALID_SHORT_QUERY_TEST")
+    invalid,aliases,diag=query_packet("/help",{})
+    require(not aliases and diag["candidate_count"]==0 and
+        answer_packet(invalid,aliases)["status"]=="INVALID_QUERY","INVALID_NO_SEARCH_TEST")
     p=dict(question="[[Q1]] 처리 상태",identity_state="NAME_ONLY_HYPOTHESIS",
         query_placeholders=[dict(alias="[[Q1]]",label="person")],
         documents=[dict(document_id="D1",text="업무\n[[P1]] | 신청 | 진행 중",partial_condition=False,
@@ -427,7 +450,7 @@ def main():
     while True:
         try:text=input("질문> ").strip()
         except (EOFError,KeyboardInterrupt):break
-        if text=="/exit":break
+        if command_exit(text):break
         if not text or len(text)>2000:continue
         try:
             t=time.perf_counter()
