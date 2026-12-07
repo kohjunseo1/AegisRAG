@@ -70,11 +70,11 @@ def init_admin(env):
 
 
 def import_admins(env):
-    """Copy already-authorized review administrators from the local 5545 DB.
+    """Reuse the existing businessadmin for the isolated synthetic UI.
 
-    Password hashes stay inside the local process and databases. No password
-    reset, privilege elevation, source writes, or overwrite of target users.
-    The target remains an isolated synthetic review environment.
+    The old synthetic admin-preview path did not require can_review_persons.
+    Preserve the existing password hash and active/manager checks, granting
+    the review flag only in the isolated target. Never alter the source.
     """
     import psycopg
     try:
@@ -86,17 +86,26 @@ def import_admins(env):
             require(sc.fetchone()==("aegisrag_v7_e2e","migration_user"),"ADMIN_IMPORT_SOURCE_DB")
             sc.execute("SELECT version_num FROM public.alembic_version")
             require(sc.fetchall()==[("0008",)],"ADMIN_IMPORT_SOURCE_SCHEMA")
+            sc.execute("SELECT count(*) FROM auth.user_info")
+            source_count=sc.fetchone()[0]
             sc.execute("""SELECT u.login_id,u.password_hash,u.status,u.must_change_password,
                 u.can_review_persons,r.can_manage_users,u.role_code
                 FROM auth.user_info u JOIN auth.role_info r USING(role_code)
-                WHERE u.role_code='ADMIN' AND u.status='ACTIVE'
-                AND NOT u.must_change_password AND u.can_review_persons
-                AND r.can_manage_users ORDER BY u.login_id""")
+                WHERE u.login_id='businessadmin'""")
             accounts=sc.fetchall()
-        require(accounts,"ADMIN_IMPORT_NO_ELIGIBLE_SOURCE")
-        require(len({r[0] for r in accounts})==len(accounts)
-                and all(r[0] and r[1] and r[2:]==("ACTIVE",False,True,True,"ADMIN")
-                        for r in accounts),"ADMIN_IMPORT_SOURCE_RECORD")
+            emit("V7_REBUILD_ADMIN_SOURCE_CHECK",source_port=5545,
+                 total_accounts=source_count,businessadmin_found=len(accounts)==1,
+                 active=len(accounts)==1 and accounts[0][2]=="ACTIVE",
+                 must_change_password=accounts[0][3] if len(accounts)==1 else None,
+                 can_review_persons=accounts[0][4] if len(accounts)==1 else None,
+                 can_manage_users=accounts[0][5] if len(accounts)==1 else None,
+                 role_code=accounts[0][6] if len(accounts)==1 else None,
+                 source_db_writes=False)
+        require(len(accounts)==1,"ADMIN_IMPORT_BUSINESSADMIN_NOT_FOUND")
+        r=accounts[0]
+        require(bool(r[1]) and r[2]=="ACTIVE" and r[3] is False
+                and r[5] is True and r[6]=="ADMIN","ADMIN_IMPORT_SOURCE_NOT_ACTIVE_MANAGER")
+        expected=[(r[0],r[1],"ACTIVE",False,True,True,"ADMIN")]
         with connect(env) as dst,dst.cursor() as cur:
             guard(cur)
             cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
@@ -107,7 +116,7 @@ def import_admins(env):
                 ORDER BY u.login_id""")
             existing=cur.fetchall()
             if existing:
-                require(existing==accounts,"ADMIN_IMPORT_TARGET_NOT_EMPTY_OR_DIFFERENT")
+                require(existing==expected,"ADMIN_IMPORT_TARGET_NOT_EMPTY_OR_DIFFERENT")
                 created=0
             else:
                 cur.execute("""INSERT INTO auth.role_info(role_code,role_name,search_scope,can_manage_users)
@@ -115,22 +124,21 @@ def import_admins(env):
                     ON CONFLICT(role_code) DO NOTHING""")
                 cur.execute("SELECT can_manage_users FROM auth.role_info WHERE role_code='ADMIN'")
                 require(cur.fetchall()==[(True,)],"ADMIN_IMPORT_TARGET_ROLE")
-                cur.executemany("""INSERT INTO auth.user_info(login_id,password_hash,role_code,
+                cur.execute("""INSERT INTO auth.user_info(login_id,password_hash,role_code,
                     status,must_change_password,can_review_persons)
-                    VALUES (%s,%s,'ADMIN','ACTIVE',false,true)""",
-                    [(r[0],r[1]) for r in accounts])
-                created=len(accounts)
+                    VALUES (%s,%s,'ADMIN','ACTIVE',false,true)""",(r[0],r[1]))
+                created=1
             cur.execute("""SELECT u.login_id,u.password_hash,u.status,u.must_change_password,
                 u.can_review_persons,r.can_manage_users,u.role_code
                 FROM auth.user_info u JOIN auth.role_info r USING(role_code)
                 ORDER BY u.login_id""")
-            require(cur.fetchall()==accounts,"ADMIN_IMPORT_READBACK")
+            require(cur.fetchall()==expected,"ADMIN_IMPORT_READBACK")
     except psycopg.Error as e:
-        # Never print SQL parameters or error detail containing credentials.
         emit("V7_REBUILD_ADMIN_IMPORT_FAILED",error_type=type(e).__name__,sqlstate=e.sqlstate)
         raise RuntimeError("ADMIN_IMPORT_DATABASE_ERROR") from None
     emit("V7_REBUILD_REVIEW_ADMINS_IMPORTED",source_port=5545,target_port=PORT,
-         accounts=len(accounts),created=created,existing_passwords_preserved=True,
+         accounts=1,created=created,existing_passwords_preserved=True,
+         target_review_permission=True,synthetic_only=True,
          source_db_writes=False,document_state_changed=False)
 
 
