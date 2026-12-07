@@ -435,7 +435,12 @@ def chat(request,text,conversation_id=None):
         else:
             payload,aliases,diag=live.query_packet(effective,rt)
         retrieval=time.perf_counter()-t
-        out=live.answer_packet(payload,aliases,CALL)
+        provider_trace=[]
+        def measured_call(p):
+            obj,info=CALL(p)
+            provider_trace.append(dict(ok=obj is not None,seconds=info.get("seconds"),error=info.get("error"),finish_reason=info.get("finish_reason")))
+            return obj,info
+        out=live.answer_packet(payload,aliases,measured_call if CALL is not None else None)
         # Preserve the existing conservative identity/evidence policies. A
         # clarification never authorizes a factual claim or extra restoration.
         # Provider/network failures and out-of-domain requests are not treated
@@ -461,6 +466,10 @@ def chat(request,text,conversation_id=None):
         response=render(payload,out,dict(retrieval_seconds=retrieval,answer_seconds=answer_time,total_seconds=time.perf_counter()-t),local_bindings=bindings)
         restore_final(request,root,rt,state,payload,out,bindings,response)
         response["conversation_mode"]=mode
+        # Local synthetic evaluation metadata; never include raw provider text.
+        response["answer_diagnostics"]=dict(route=diag["route"],identity_state=payload["identity_state"],
+            reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),
+            retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False)
         # Store only masked evidence for ordinary turns. Raw base exists in RAM
         # for a pending partial-name repair only; never sent or logged as-is.
         if out["status"]=="CLARIFY_PARTIAL_NAME" and diag.get("partial_subject"):
