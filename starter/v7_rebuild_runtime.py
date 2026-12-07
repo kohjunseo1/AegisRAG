@@ -45,6 +45,10 @@ def read_detected(cur,documents,key):
     from .v7_rebuild_store import sha
     require(all(sha(raw[d].encode())==h for d,h,_,_ in states if d in raw),"REBUILD_RUNTIME_DOC_HASH")
     for table in ("rag.v7_embedding","vault.v7_f2_score"):
+        # Initial F2 bootstrap reads detected offsets before its table exists.
+        if table=="vault.v7_f2_score":
+            cur.execute("SELECT to_regclass(%s)",(table,))
+            if cur.fetchone()[0] is None:continue
         cur.execute("SELECT count(*) FROM "+table+" t JOIN rag.document_info d ON d.document_id=t.doc_id WHERE d.privacy_status<>'READY'")
         require(cur.fetchone()[0]==0,"REBUILD_RUNTIME_NONREADY_STORAGE")
     ready={d:h for d,h,status,_ in states if status=="READY"}
