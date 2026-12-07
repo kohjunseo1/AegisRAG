@@ -101,6 +101,8 @@ def main():
     p.add_argument("--acl-fixture",action="store_true")
     p.add_argument("--expect-restore",action="store_true")
     p.add_argument("--extended-turns",action="store_true",help="Test topic switches, recall, repeated detail, and private recall")
+    p.add_argument("--clarification",action="store_true",help="Test actual context-free detail and condition refinement")
+    p.add_argument("--clarification-only",action="store_true",help="Run only clarification HTTP regression")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E,"E2E_NATIVE_FLAG")
     results=[]
@@ -110,6 +112,24 @@ def main():
         unauth.trust_env=False
         test("unauthenticated_chat",unauth.post(BASE+"/api/chat",json=dict(query=Q_OWN),timeout=20).status_code in (401,403))
     admin,me=login("businessadmin",getpass.getpass("businessadmin 비밀번호: "))
+    def clarification_cases(admin):
+        cid=secrets.token_hex(16)
+        first,t=query(admin,"심사 결과는?",cid)
+        test("clarification_initial",first.get("conversation_mode")=="NO_CONTEXT" and not ids(first) and no_restore(first),seconds=t)
+        privacy,t=query(admin,"추가 조건: 전화번호",cid)
+        test("clarification_private_blocked",privacy.get("conversation_mode")=="PRIVATE_DETAIL" and not ids(privacy) and no_restore(privacy),seconds=t)
+        second,t=query(admin,"김서연 고객 한도 상향 심사",cid)
+        test("clarification_resolved",second.get("conversation_mode")=="REFINE_CONDITIONS" and OWN_DOC in displayed(second) and OWN_DOC in ids(second),status=second.get("v7_status"),seconds=t,doc_ids=sorted(ids(second)))
+        third,t=query(admin,"승인 여부는?",cid)
+        test("clarification_followup",third.get("conversation_mode")=="DETAIL" and bool(displayed(third)) and ids(third)<=displayed(second),seconds=t)
+        checked(admin.delete(BASE+"/api/v7-history/"+cid,timeout=30))
+    if a.clarification_only:
+        with admin:
+            clarification_cases(admin)
+            checked(admin.post(BASE+"/api/logout",timeout=20))
+        emit("V7_E2E_CLARIFICATION_COMPLETE",passed=sum(results),total=len(results),holdout2_accessed=False)
+        require(all(results),"E2E_CLARIFICATION_CHECK_FAILED")
+        return
     with admin:
         test("admin_auth",me.get("synthetic_admin_preview") and me.get("can_review_persons"))
         cid=secrets.token_hex(16)
@@ -146,6 +166,7 @@ def main():
             test("topic_unknown_no_docs",not ids(unknown) and no_restore(unknown),seconds=t)
             isolated,t=query(admin,"처음 질문의 처리 결과는?",secrets.token_hex(16))
             test("topic_cross_conversation_denied",isolated.get("conversation_mode")=="NO_CONTEXT" and not ids(isolated) and no_restore(isolated),seconds=t)
+        if a.clarification:clarification_cases(admin)
         review=checked(admin.get(BASE+"/api/v7-review",timeout=30))
         test("review_inventory",review.get("batch_supported") is True and all(x["privacy_status"] in ("READY","REVIEW_REQUIRED") for x in review["items"]),review_items=len(review["items"]))
         if a.acl_fixture:
@@ -172,7 +193,7 @@ def main():
         test("history_delete",admin.get(BASE+"/api/v7-history/"+cid,timeout=30).status_code==404)
         checked(admin.post(BASE+"/api/logout",timeout=20))
     emit("V7_E2E_SERVICE_COMPLETE",passed=sum(results),total=len(results),acl_fixture=a.acl_fixture,
-         restore_expected=a.expect_restore,extended_turns=a.extended_turns,review_mutations=0,holdout2_accessed=False,
+         restore_expected=a.expect_restore,extended_turns=a.extended_turns,clarification=a.clarification,review_mutations=0,holdout2_accessed=False,
          hcx_generation_quality_verified=False,incremental_refresh_tested=False)
     require(all(results),"E2E_SERVICE_CHECK_FAILED")
 

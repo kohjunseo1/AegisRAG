@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from . import v7_final_live_smoke as live
 from . import v7_ui_preview as old
 from .v7_acl_runtime import target_guard, synthetic_admin_enabled
-from .v7_conversation import ID, DETAIL, RETRY, PRIVATE_DETAIL, REFERENCE, known_subject_spans
+from .v7_conversation import ID, DETAIL, RETRY, PRIVATE_DETAIL, REFERENCE, STANDALONE, identity_sensitive, known_subject_spans
 from .v7_ranking import suffix
 from .v7_answer_safe_final_lab import ALIAS, TOKEN, hcx_call, require, emit
 
@@ -28,10 +28,48 @@ TTL=1800
 MAX_TURNS=64
 MAX_TOPICS=8
 MAX_TOPIC_BYTES=1_500_000
+MAX_REFINEMENTS=3
+REFINE_PREFIX=re.compile(r"^(?:추가\s*조건|검색\s*조건|조회\s*조건)\s*[:：]\s*")
+# Bare noun/date/name fragments are accepted only while clarification is pending.
+FRAGMENT=re.compile(r"[가-힣A-Za-z0-9][가-힣A-Za-z0-9 .,_()/~-]{0,79}\Z")
+FRAGMENT_QUESTION=re.compile(r"알려|보여|찾아|검색해|조회해|설명해|요약해|추천해|어떻게|왜|누구|뭐야|언제야|얼마야|해줘|해주세요|[?!]")
 # Closed follow-up grammar. No arbitrary new name or identifier can be
 # concatenated into the prior subject. The prior user/assistant prose is not
 # sent to the provider; only masked query and previously displayed sources.
 ROLE_DETAIL=re.compile(r"(?:그\s*(?:건|문서|신청|사건|고객)(?:의)?\s*)?(?:담당자|담당\s*직원|담당\s*부서|심사역|신청인|대리인|승인자|처리\s*담당자)(?:은|는|이|가|도)?\s*(?:누구(?:야|인가요|인지)?|어디(?:야|인가요)?|알려\s*(?:줘|주세요))?\s*[?.!]*\Z")
+def refine_condition(text,prior,known_names):
+    """Bounded local rewrite; never infer identity or carry raw chat history.
+    A complete new request starts a new topic unless explicitly marked as
+    an additional condition. Every combined query re-enters the full gate.
+    """
+    if not prior or not prior.get("clarification"):return None
+    marked=bool(REFINE_PREFIX.match(text))
+    value=REFINE_PREFIX.sub("",text,count=1).strip()
+    if not value or not FRAGMENT.fullmatch(value):
+        return ("CLARIFY_RESTATE",text) if marked else None
+    if identity_sensitive(value) or PRIVATE_DETAIL.fullmatch(value):
+        return "PRIVATE_DETAIL",value
+    if DETAIL.fullmatch(value) or ROLE_DETAIL.fullmatch(value) or RETRY.fullmatch(value):
+        return "CLARIFY_RESTATE",text
+    if FRAGMENT_QUESTION.search(value) or STANDALONE.search(value):
+        return ("CLARIFY_RESTATE",text) if marked else None
+    if REFERENCE.search(value):
+        return ("CLARIFY_RESTATE",text) if marked else None
+    base=prior["base"]
+    old={n for _,_,n in known_subject_spans(base,known_names)}
+    new={n for _,_,n in known_subject_spans(value,known_names)}
+    # A different named subject cannot silently replace or be merged with
+    # a previously named subject. The existing identity gate remains final.
+    if len(new)>1 or (old and new-old):
+        return ("CLARIFY_RESTATE",text) if marked else None
+    if prior.get("depth",0)>=MAX_REFINEMENTS:
+        return "CLARIFY_RESTATE",text
+    if value in base:return "CLARIFY_RESTATE",text
+    combined=base+"\n추가 조건: "+value
+    if len(combined)>2000:return "CLARIFY_RESTATE",text
+    return "REFINE_CONDITIONS",combined
+
+
 def resolve_turn(text,prior,known_names):
     if re.match(r"^새\s*질문\s*[:：]",text):
         return "NEW_TOPIC",re.sub(r"^새\s*질문\s*[:：]\s*","",text)
@@ -45,6 +83,8 @@ def resolve_turn(text,prior,known_names):
             if not text[:start].strip() and re.fullmatch(r"(?:님|씨)?\s*(?:고객|직원)?\s*(?:이야|이에요|입니다|이요|요|말이야)?\s*[?.!]*",tail) and suffix(name,partial) and len(name)>len(partial) and base[a:b]==partial:
                 return "REFINE_NAME",base[:a]+name+base[b:]
     if PRIVATE_DETAIL.fullmatch(text):return "PRIVATE_DETAIL",text
+    refinement=refine_condition(text,prior,known_names)
+    if refinement is not None:return refinement
     if DETAIL.fullmatch(text) or ROLE_DETAIL.fullmatch(text) or RETRY.fullmatch(text):
         if not prior or not prior.get("payload") or not prior.get("sources"):return "NO_CONTEXT",text
         return "DETAIL",text
@@ -368,16 +408,21 @@ def chat(request,text,conversation_id=None):
             TURNS.pop(key,None);memory=None
         mode,effective,prior,topic_number=resolve_topic(text,memory,tuple(rt["corpus"].names))
         t=time.perf_counter()
-        if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE"):
+        if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE","CLARIFY_RESTATE"):
             from .v7_conversation import private_detail_kind
             kind=private_detail_kind(effective)
             permitted=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" and state["levels"].get(kind,"NONE") in ("PARTIAL","FULL")
             privacy_msg=("후속 질문만으로 개인정보의 소유 관계를 확정하기 어렵습니다. 앞서 조회한 문서에서 확인해 주세요." if permitted else "현재 계정 또는 조회 모드에서는 요청하신 개인정보를 제공할 수 없습니다.")
             msg={"PRIVATE_DETAIL":privacy_msg,
                  "NO_CONTEXT":"어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요.",
-                 "UNSUPPORTED_REFERENCE":"어떤 기록을 말씀하시는지 확인할 수 있도록 대상과 궁금한 내용을 조금 더 구체적으로 알려주세요."}[mode]
+                 "UNSUPPORTED_REFERENCE":"어떤 기록을 말씀하시는지 확인할 수 있도록 대상과 궁금한 내용을 조금 더 구체적으로 알려주세요.",
+                 "CLARIFY_RESTATE":"조회할 대상과 업무 또는 문서 유형을 포함해 질문을 조금 더 구체적으로 다시 알려주세요."}[mode]
             response=old.empty("CLARIFY_CONTEXT")
             response.update(answer=msg,conversation_mode=mode,restore_status="PREVIEW_DISABLED")
+            # Only an initial context-free detail request is eligible for
+            # target clarification; never attach missing historical topics.
+            if mode=="NO_CONTEXT" and not TOPIC_REF.fullmatch(text) and (DETAIL.fullmatch(text) or ROLE_DETAIL.fullmatch(text)):
+                remember_turn(key,dict(clarification=True,base=text,depth=0,access_state=state),new_topic=True,access_state=state)
             return response
         if mode=="DETAIL":
             payload=dict(prior["payload"])
@@ -391,6 +436,22 @@ def chat(request,text,conversation_id=None):
             payload,aliases,diag=live.query_packet(effective,rt)
         retrieval=time.perf_counter()-t
         out=live.answer_packet(payload,aliases,CALL)
+        # Preserve the existing conservative identity/evidence policies. A
+        # clarification never authorizes a factual claim or extra restoration.
+        # Provider/network failures and out-of-domain requests are not treated
+        # as clarification. Model-supplied prose is not stored as a query.
+        clarify=(mode!="DETAIL" and payload["identity_state"]!="AMBIGUOUS_PARTIAL_NAME"
+                 and (out.get("reason") in ("MODEL_CLARIFICATION","IDENTITY_ATTRIBUTION_UNCERTAIN")
+                      or (payload["documents"] and all(d["partial_condition"] for d in payload["documents"])
+                          and out.get("status")!="CITED_TEXT_UNVERIFIED")))
+        if clarify:
+            from .v7_answer_safe_final_lab import guidance
+            message=guidance(payload,"MODEL_CLARIFICATION")
+            # Do not expose candidate documents or grant restoration when
+            # the requested conditions cannot yet be established.
+            payload=dict(payload,documents=[])
+            out=live.normalize_display(payload,dict(answer=message,source_ids=[],used_document_ids=[],
+                status="CLARIFY_CONDITIONS",reason="CONDITIONS_UNRESOLVED",restore_authorized=False))
         answer_time=time.perf_counter()-t-retrieval
         rt["verify_current"]()
         from fastapi import HTTPException
@@ -404,6 +465,10 @@ def chat(request,text,conversation_id=None):
         # for a pending partial-name repair only; never sent or logged as-is.
         if out["status"]=="CLARIFY_PARTIAL_NAME" and diag.get("partial_subject"):
             remember_turn(key,dict(pending=diag["partial_subject"],base=effective,access_state=state),new_topic=mode=="NEW_TOPIC",access_state=state)
+        elif clarify:
+            depth=(prior.get("depth",0)+1) if mode=="REFINE_CONDITIONS" and prior else 0
+            remember_turn(key,dict(clarification=True,base=effective,depth=depth,access_state=state),
+                new_topic=mode=="NEW_TOPIC",access_state=state)
         elif out["display_source_ids"] and payload["identity_state"] not in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") and not any(d["partial_condition"] for d in payload["documents"] if d["document_id"] in out["display_source_ids"]):
             original=prior["payload"] if mode=="DETAIL" else payload
             # Keep the original topic's displayed evidence scope across DETAIL.
@@ -444,6 +509,16 @@ def self_test():
     require(resolve_turn("담당자는?",prior,names)[0]=="DETAIL","TURN_ROLE")
     require(resolve_turn("그 사람 전화번호도 알려줘",prior,names)[0]=="PRIVATE_DETAIL","TURN_PRIVACY")
     require(resolve_turn("적용일은 언제야?",None,names)[0]=="NO_CONTEXT","TURN_NO_CONTEXT")
+    cp=dict(clarification=True,base="처리 결과는?",depth=0)
+    mode,combined=resolve_turn("가상민 고객",cp,names)
+    require(mode=="REFINE_CONDITIONS" and combined=="처리 결과는?\n추가 조건: 가상민 고객","TURN_CONDITION_REFINE")
+    cp=dict(cp,base=combined,depth=1)
+    require(resolve_turn("카드 이용한도 심사",cp,names)==("REFINE_CONDITIONS",combined+"\n추가 조건: 카드 이용한도 심사"),"TURN_CONDITION_ACCUMULATE")
+    require(resolve_turn("추가 조건: 가상연 고객",cp,names)[0]=="CLARIFY_RESTATE","TURN_CONDITION_SUBJECT_CHANGE")
+    require(resolve_turn("추가 조건: 전화번호",cp,names)[0]=="PRIVATE_DETAIL","TURN_CONDITION_PRIVATE")
+    require(resolve_turn("출장 결과 보고 내용 알려줘",cp,names)[0]=="NEW_TOPIC","TURN_CONDITION_NEW_TOPIC")
+    require(resolve_turn("새 질문: 카드 심사",cp,names)==("NEW_TOPIC","카드 심사"),"TURN_CONDITION_EXPLICIT_RESET")
+    require(resolve_turn("카드 심사",dict(cp,depth=MAX_REFINEMENTS),names)[0]=="CLARIFY_RESTATE","TURN_CONDITION_LIMIT")
     remember_turn(("a","s","c"),prior,now=0)
     require(prior_turn(("b","s","c"),now=1) is None,"TURN_SESSION_SCOPE")
     require(prior_turn(("a","s","c"),now=TTL+1) is None,"TURN_TTL")
