@@ -115,22 +115,33 @@ def pending(cur,doc,rev):
 
 
 def write_candidate(cur,doc,rev,typed,choices,excluded,base,snap,chunks,mapping,mentions,
-                    inputs,vectors,meta,old_payload,new_records,key):
+                    inputs,vectors,meta,old_payload,new_records,key,*,actor_id=None):
     from psycopg.types.json import Jsonb
     pending(cur,doc,rev)
-    # This ID can never log in; all auth/audit rows are transaction-local,
-    # and overriding identity avoids advancing either sequence on rollback.
-    cur.execute("""INSERT INTO auth.role_info(role_code,role_name,search_scope,can_manage_users)
-        VALUES ('ADMIN','rollback test','NONE',true) ON CONFLICT(role_code) DO NOTHING""")
-    cur.execute("""INSERT INTO auth.user_info(user_id,login_id,password_hash,role_code,status,
-        must_change_password,can_review_persons) OVERRIDING SYSTEM VALUE
-        VALUES (%s,'__v7_rollback_test__','DISABLED_TEST_ONLY','ADMIN','LOCKED',true,false)""",(TEST_ACTOR,))
     audit=dict(doc_id=doc,source_hash=rev,typed=typed,choices=choices,excluded=excluded,
-        confirmed=True,rollback_rehearsal_only=True,extra_masks=[],
+        confirmed=True,rollback_rehearsal_only=actor_id is None,extra_masks=[],
         **{FIELD:dict(previous_revision=base["snapshot_revision"],snapshot=snap)})
-    cur.execute("""INSERT INTO auth.permission_change_log(log_id,actor_user_id,target_role_code,
-        action,reason,after_value) OVERRIDING SYSTEM VALUE VALUES (%s,%s,'ADMIN',%s,%s,%s)""",
-        (TEST_LOG,TEST_ACTOR,APPROVAL,"ROLLBACK_REHEARSAL_NOT_REAL_APPROVAL",Jsonb(audit)))
+    if actor_id is None:
+        # Only the rollback rehearsal can use this locked, transaction-local actor.
+        cur.execute("""INSERT INTO auth.role_info(role_code,role_name,search_scope,can_manage_users)
+            VALUES ('ADMIN','rollback test','NONE',true) ON CONFLICT(role_code) DO NOTHING""")
+        cur.execute("""INSERT INTO auth.user_info(user_id,login_id,password_hash,role_code,status,
+            must_change_password,can_review_persons) OVERRIDING SYSTEM VALUE
+            VALUES (%s,'__v7_rollback_test__','DISABLED_TEST_ONLY','ADMIN','LOCKED',true,false)""",(TEST_ACTOR,))
+        cur.execute("""INSERT INTO auth.permission_change_log(log_id,actor_user_id,target_role_code,
+            action,reason,after_value) OVERRIDING SYSTEM VALUE VALUES (%s,%s,'ADMIN',%s,%s,%s)""",
+            (TEST_LOG,TEST_ACTOR,APPROVAL,"ROLLBACK_REHEARSAL_NOT_REAL_APPROVAL",Jsonb(audit)))
+        log_id=TEST_LOG
+    else:
+        cur.execute("""SELECT u.user_id FROM auth.user_info u JOIN auth.role_info r USING(role_code)
+            WHERE u.user_id=%s AND u.role_code='ADMIN' AND u.status='ACTIVE'
+            AND NOT u.must_change_password AND u.can_review_persons AND r.can_manage_users
+            FOR UPDATE OF u,r""",(actor_id,))
+        require(cur.fetchall()==[(actor_id,)],"APPEND_ADMIN_PERMISSION")
+        cur.execute("""INSERT INTO auth.permission_change_log(actor_user_id,target_role_code,
+            action,reason,after_value) VALUES (%s,'ADMIN',%s,%s,%s) RETURNING log_id""",
+            (actor_id,APPROVAL,"관리자 원문 및 보호 범위 검토 완료",Jsonb(audit)))
+        log_id=cur.fetchone()[0]
     for t,(l,n,o) in mapping.items():
         cur.execute("SELECT label,normalized,originals FROM vault.token_map WHERE token=%s FOR UPDATE",(t,))
         old=cur.fetchone()
@@ -159,12 +170,12 @@ def write_candidate(cur,doc,rev,typed,choices,excluded,base,snap,chunks,mapping,
     require(cur.rowcount==1,"APPEND_F2_META_UPDATE")
     cur.execute("UPDATE rag.document_info SET privacy_status='READY',privacy_reason=%s,pipeline_version=%s "
                 "WHERE document_id=%s AND privacy_status='REVIEW_REQUIRED' AND source_hash=%s",
-                (REASON_PREFIX+str(TEST_LOG),POLICY,doc,rev))
+                (REASON_PREFIX+str(log_id),POLICY,doc,rev))
     require(cur.rowcount==1,"APPEND_STATE_UPDATE")
     return combined,sha(data)
 
 
-def verify_candidate(cur,a,key,base,snap,old_ready,doc,dense,meta,old,payload,new_records,combined):
+def verify_candidate(cur,a,key,base,snap,old_ready,doc,dense,meta,old,payload,new_records,combined,*,persistent=False):
     detected,ready=read_detected(cur,a.documents,key)
     require(set(ready)-set(old_ready)=={doc},"APPEND_READY_DELTA")
     require(committed_snapshot(cur,base,detected,key,ready)==snap,"APPEND_CHAIN_READBACK")
@@ -203,7 +214,7 @@ def verify_candidate(cur,a,key,base,snap,old_ready,doc,dense,meta,old,payload,ne
     emit("V7_REBUILD_WRITER_INSIDE_TRANSACTION",doc_id=doc,ready=len(ready),
         groups=len(snap["groups"]),mentions=len(snap["mentions"]),document_vectors=len(dv),
         passage_vectors=len(pv),new_f2_rows=len(new_records),old_storage_unchanged=True,
-        duplicate_rejected=True,registry_chain_validated=True,persistent_approval=False)
+        duplicate_rejected=True,registry_chain_validated=True,persistent_approval=persistent)
 
 
 def main():
