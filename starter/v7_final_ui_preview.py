@@ -4,6 +4,7 @@ field restoration. No review writes or production serving. No legacy fallback.
 """
 import argparse
 import hashlib
+import json
 from collections import OrderedDict
 import os
 import re
@@ -25,6 +26,8 @@ CALL=None
 TURNS=OrderedDict()
 TTL=1800
 MAX_TURNS=64
+MAX_TOPICS=8
+MAX_TOPIC_BYTES=1_500_000
 # Closed follow-up grammar. No arbitrary new name or identifier can be
 # concatenated into the prior subject. The prior user/assistant prose is not
 # sent to the provider; only masked query and previously displayed sources.
@@ -49,18 +52,79 @@ def resolve_turn(text,prior,known_names):
         return "UNSUPPORTED_REFERENCE",text
     return "NEW_TOPIC",text
 
-def remember_turn(key,entry,now=None):
-    if key is None:return
-    now=time.monotonic() if now is None else now
-    TURNS.pop(key,None)
-    TURNS[key]=dict(entry,ts=now)
-    while len(TURNS)>MAX_TURNS:TURNS.popitem(last=False)
+# Explicit topic references only. No model inference from an unrestricted
+# transcript, fuzzy identity match, or concatenation of different subjects.
+TOPIC_REF=re.compile(r"^(?:아까\s+|앞서\s+)?(?P<num>처음|첫\s*번째|두\s*번째|세\s*번째|네\s*번째|다섯\s*번째|여섯\s*번째|일곱\s*번째|여덟\s*번째|[1-9][0-9]{0,2}\s*번째)\s*(?:질문|조회|주제)(?:했던|한)?(?:의|에서|에\s*대해|관련(?:해서|하여)?|으로)?\s*[,：:]?\s*(?P<tail>.*)$")
+ORDINALS={"처음":1,"첫번째":1,"두번째":2,"세번째":3,"네번째":4,"다섯번째":5,"여섯번째":6,"일곱번째":7,"여덟번째":8}
 
-def prior_turn(key,now=None):
+def conversation_state(key,now=None):
     now=time.monotonic() if now is None else now
     for k,v in list(TURNS.items()):
         if now-v["ts"]>TTL:TURNS.pop(k,None)
     return TURNS.get(key)
+
+def prior_turn(key,now=None):
+    s=conversation_state(key,now)
+    return s["active"] if s else None
+
+def context_available(key):
+    s=conversation_state(key)
+    return bool(s and (s["active"] or s["topics"]))
+
+def remember_turn(key,entry,now=None,*,new_topic=False,topic_number=None,access_state=None):
+    if key is None:return
+    now=time.monotonic() if now is None else now
+    s=conversation_state(key,now)
+    if s is None or s["access_state"]!=access_state:
+        s=dict(ts=now,access_state=access_state,count=0,number=None,active=None,topics={})
+    else:s=dict(s,topics=dict(s["topics"]))
+    if new_topic or s["number"] is None:
+        s["count"]+=1;s["number"]=s["count"]
+    elif topic_number is not None:
+        require(topic_number in s["topics"],"TURN_ARCHIVE_SCOPE")
+        s["number"]=topic_number
+    s["active"]=entry
+    # Only masked, previously displayed, non-provisional topic evidence.
+    # Pending name-repair text is never copied to the archive.
+    if entry and entry.get("payload") and entry.get("sources"):
+        p=entry["payload"]
+        scoped=dict(p,documents=[d for d in p["documents"] if d["document_id"] in entry["sources"]])
+        require({d["document_id"] for d in scoped["documents"]}==set(entry["sources"]),"TURN_ARCHIVE_DOC_SCOPE")
+        safe=dict(entry,payload=scoped,aliases=set(ALIAS.findall(scoped["question"]))|set(ALIAS.findall(" ".join(d["text"] for d in scoped["documents"]))))
+        s["active"]=safe;s["topics"][s["number"]]=safe
+    elif s["number"] in s["topics"]:
+        # Failed detail must not retain a stale active reference.
+        # Archive still contains the previously successful evidence.
+        pass
+    def size():
+        return sum(len(json.dumps(t["payload"],ensure_ascii=False).encode("utf-8")) for t in s["topics"].values())
+    while s["topics"] and (len(s["topics"])>MAX_TOPICS or size()>MAX_TOPIC_BYTES):
+        oldest=next(iter(s["topics"]))
+        if oldest==s["number"]:
+            # Never serve a context that exceeded the retention bound.
+            s["active"]=None
+        s["topics"].pop(oldest)
+    s["ts"]=now
+    TURNS.pop(key,None);TURNS[key]=s
+    while len(TURNS)>MAX_TURNS:TURNS.popitem(last=False)
+
+def resolve_topic(text,s,known_names):
+    prior=s["active"] if s else None
+    m=TOPIC_REF.fullmatch(text)
+    if m:
+        n=re.sub(r"\s+","",m["num"])
+        number=ORDINALS.get(n)
+        if number is None:number=int(n.removesuffix("번째"))
+        effective=m["tail"].strip()
+        # Do not pass free-form historical references to the provider.
+        if PRIVATE_DETAIL.fullmatch(effective):return "PRIVATE_DETAIL",effective,None,None
+        previous=s["topics"].get(number) if s else None
+        if previous is None:return "NO_CONTEXT",effective,None,None
+        if DETAIL.fullmatch(effective) or ROLE_DETAIL.fullmatch(effective) or RETRY.fullmatch(effective):
+            return "DETAIL",effective,previous,number
+        return "UNSUPPORTED_REFERENCE",effective,None,None
+    mode,effective=resolve_turn(text,prior,known_names)
+    return mode,effective,prior,None
 
 LABELS={"person":"인물","phone_number":"전화번호","email":"이메일",
         "address":"주소","resident_registration_number":"주민등록번호",
@@ -299,14 +363,14 @@ def chat(request,text,conversation_id=None):
             raise HTTPException(400,"대화 식별자를 확인해 주세요.")
         key=(principal,hashlib.sha256(request.cookies.get(COOKIE,"").encode()).hexdigest(),conversation_id) if conversation_id else None
         rt["verify_current"]()
-        prior=prior_turn(key)
-        if prior and prior.get("access_state")!=state:
-            TURNS.pop(key,None);prior=None
-        mode,effective=resolve_turn(text,prior,tuple(rt["corpus"].names))
+        memory=conversation_state(key)
+        if memory and memory["access_state"]!=state:
+            TURNS.pop(key,None);memory=None
+        mode,effective,prior,topic_number=resolve_topic(text,memory,tuple(rt["corpus"].names))
         t=time.perf_counter()
         if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE"):
             from .v7_conversation import private_detail_kind
-            kind=private_detail_kind(text)
+            kind=private_detail_kind(effective)
             permitted=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" and state["levels"].get(kind,"NONE") in ("PARTIAL","FULL")
             privacy_msg=("후속 질문만으로 개인정보의 소유 관계를 확정하기 어렵습니다. 앞서 조회한 문서에서 확인해 주세요." if permitted else "현재 계정 또는 조회 모드에서는 요청하신 개인정보를 제공할 수 없습니다.")
             msg={"PRIVATE_DETAIL":privacy_msg,
@@ -324,7 +388,6 @@ def chat(request,text,conversation_id=None):
             aliases=prior["aliases"]
             diag=dict(route="PRIOR_DISPLAYED_EVIDENCE",ce_pairs=0)
         else:
-            if key is not None:TURNS.pop(key,None)
             payload,aliases,diag=live.query_packet(effective,rt)
         retrieval=time.perf_counter()-t
         out=live.answer_packet(payload,aliases,CALL)
@@ -340,7 +403,7 @@ def chat(request,text,conversation_id=None):
         # Store only masked evidence for ordinary turns. Raw base exists in RAM
         # for a pending partial-name repair only; never sent or logged as-is.
         if out["status"]=="CLARIFY_PARTIAL_NAME" and diag.get("partial_subject"):
-            remember_turn(key,dict(pending=diag["partial_subject"],base=effective,access_state=state))
+            remember_turn(key,dict(pending=diag["partial_subject"],base=effective,access_state=state),new_topic=mode=="NEW_TOPIC",access_state=state)
         elif out["display_source_ids"] and payload["identity_state"] not in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") and not any(d["partial_condition"] for d in payload["documents"] if d["document_id"] in out["display_source_ids"]):
             original=prior["payload"] if mode=="DETAIL" else payload
             # Keep the original topic's displayed evidence scope across DETAIL.
@@ -349,13 +412,14 @@ def chat(request,text,conversation_id=None):
             # candidate-only documents, and keep the current output sources separate.
             topic_sources=prior["sources"] if mode=="DETAIL" else frozenset(out["display_source_ids"])
             require(set(out["display_source_ids"])<=set(topic_sources),"TURN_SOURCE_WIDENED")
-            remember_turn(key,dict(payload=original,aliases=aliases,sources=topic_sources,access_state=state))
-        elif key is not None:
-            TURNS.pop(key,None)
+            remember_turn(key,dict(payload=original,aliases=aliases,sources=topic_sources,access_state=state),
+                new_topic=mode=="NEW_TOPIC",topic_number=topic_number,access_state=state)
+        else:
+            remember_turn(key,None,new_topic=mode=="NEW_TOPIC",topic_number=topic_number,access_state=state)
         emit("V7_FINAL_UI_ANSWER",route=diag["route"],status=out["status"],
             candidates=len(response["docs"]),display_sources=response["display_source_ids"],
             identity_state=payload["identity_state"],fallback_reason=out.get("reason"),conversation_mode=mode,
-            answer_kind=out.get("kind"),ce_pairs=diag.get("ce_pairs",0),
+            answer_kind=out.get("kind"),ce_pairs=diag.get("ce_pairs",0),topic_recalled=topic_number is not None,topic_number=topic_number,
             retrieval_seconds=round(retrieval,3),answer_seconds=round(answer_time,3),
             total_seconds=round(response["timing"]["total_seconds"],3),restore=response["restore_authorized"],allowed_documents=len(state["allowed"]),restored_count=len(response["restored"]))
         return response
@@ -383,6 +447,21 @@ def self_test():
     remember_turn(("a","s","c"),prior,now=0)
     require(prior_turn(("b","s","c"),now=1) is None,"TURN_SESSION_SCOPE")
     require(prior_turn(("a","s","c"),now=TTL+1) is None,"TURN_TTL")
+    k=("a","s","c");pa=dict(prior,payload=p,sources={"D"})
+    pb=dict(prior,payload=dict(p,documents=[dict(p["documents"][0],document_id="E")]),sources={"E"})
+    remember_turn(k,pa,now=0,new_topic=True,access_state="test")
+    remember_turn(k,pb,now=1,new_topic=True,access_state="test")
+    s=conversation_state(k,now=2)
+    mode,focus,old,number=resolve_topic("처음 질문의 처리 결과는?",s,names)
+    require(mode=="DETAIL" and focus=="처리 결과는?" and old["sources"]=={"D"} and number==1,"TURN_TOPIC_RETURN")
+    remember_turn(k,old,now=2,topic_number=number,access_state="test")
+    require(prior_turn(k,now=3)["sources"]=={"D"},"TURN_ACTIVE_RECALLED")
+    require(resolve_topic("두 번째 질문의 승인 여부는?",conversation_state(k,now=3),names)[2]["sources"]=={"E"},"TURN_TOPIC_SECOND")
+    require(resolve_topic("처음 질문의 전화번호도 알려줘",s,names)[0]=="PRIVATE_DETAIL","TURN_TOPIC_PRIVACY")
+    require(resolve_topic("세 번째 질문의 처리 결과는?",s,names)[0]=="NO_CONTEXT","TURN_TOPIC_UNKNOWN")
+    require(resolve_topic("처음 질문 관련 다른 사람 찾아줘",s,names)[0]=="UNSUPPORTED_REFERENCE","TURN_TOPIC_UNSUPPORTED")
+    require(resolve_topic("처음 질문의 처리 결과는?",conversation_state(("b","s","c"),now=3),names)[0]=="NO_CONTEXT","TURN_TOPIC_SESSION")
+    require(conversation_state(k,now=TTL+3) is None,"TURN_ARCHIVE_TTL")
     from .s2_pseudonymizer import make_hmac_token
     key=b"x"*32
     pt,pn=make_hmac_token(key,"person","가상민")

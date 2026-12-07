@@ -32,7 +32,7 @@ def final_mode():
 def final_context(key):
     from . import v7_final_ui_preview as final
     with final.LOCK:
-        return final.prior_turn(key) is not None
+        return final.context_available(key)
 
 def session_state(request):
     from . import v7_ui_preview as ui

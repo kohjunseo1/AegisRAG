@@ -62,7 +62,7 @@ def fixture():
                         WHERE document_id=ANY(%s) FOR UPDATE""",(sorted(assignments),)).fetchall()
         require(len(rows)==2 and all(r["metadata_status"]=="PENDING" and r["owner_employee_id"] is None and r["team_id"] is None
                     and r["privacy_status"]=="READY" for r in rows),"FIXTURE_DOCS_NOT_UNASSIGNED")
-        c.execute("INSERT INTO auth.team_info(team_id,team_name) VALUES (%s,'격리 E2E 시험팀')",(team,))
+        c.execute("INSERT INTO auth.team_info(team_id,team_name) VALUES (%s,%s)",(team,"격리 E2E 시험팀 "+suffix))
         for e in (emp,peer):
             c.execute("""INSERT INTO auth.employee_info(employee_id,team_id,position_code,verification_status)
                         VALUES (%s,%s,'사원','CONFIRMED')""",(e,team))
@@ -100,6 +100,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--acl-fixture",action="store_true")
     p.add_argument("--expect-restore",action="store_true")
+    p.add_argument("--extended-turns",action="store_true",help="Test topic switches, recall, repeated detail, and private recall")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E,"E2E_NATIVE_FLAG")
     results=[]
@@ -127,6 +128,24 @@ def main():
         test("irrelevant_query",negative.get("v7_status")=="NO_RELEVANT_EVIDENCE" and not ids(negative) and no_restore(negative),seconds=t)
         opened=checked(admin.get(BASE+"/api/v7-history/"+cid,timeout=30))
         test("history_reopen",len(opened["turns"])==3 and opened["turns"][0]["response"].get("answer")==first.get("answer"))
+        if a.extended_turns:
+            # Same conversation, two different topics, explicit return to A.
+            b,t=query(admin,"출장 결과 보고 내용 알려줘",cid)
+            bs=displayed(b)
+            test("topic_switch",b.get("conversation_mode")=="NEW_TOPIC" and bool(bs) and not bs&displayed(first),seconds=t,doc_ids=sorted(bs))
+            a1,t=query(admin,"처음 질문의 처리 결과는?",cid)
+            test("topic_return_first",a1.get("conversation_mode")=="DETAIL" and bool(displayed(a1)) and ids(a1)<=displayed(first),seconds=t,doc_ids=sorted(ids(a1)))
+            a2,t=query(admin,"승인 여부는?",cid)
+            test("topic_return_continued",a2.get("conversation_mode")=="DETAIL" and bool(displayed(a2)) and ids(a2)<=displayed(first),seconds=t,doc_ids=sorted(ids(a2)))
+            priv,t=query(admin,"첫 번째 질문의 전화번호도 알려줘",cid)
+            test("topic_recall_private_blocked",priv.get("conversation_mode")=="PRIVATE_DETAIL" and not ids(priv) and no_restore(priv),seconds=t)
+            b2,t=query(admin,"두 번째 질문의 처리 결과는?",cid)
+            test("topic_return_second",b2.get("conversation_mode")=="DETAIL" and bool(displayed(b2)) and ids(b2)<=bs,seconds=t,doc_ids=sorted(ids(b2)))
+            unknown,t=query(admin,"9번째 질문의 처리 결과는?",cid)
+            # Unrecognized ordinal must not attach to another topic.
+            test("topic_unknown_no_docs",not ids(unknown) and no_restore(unknown),seconds=t)
+            isolated,t=query(admin,"처음 질문의 처리 결과는?",secrets.token_hex(16))
+            test("topic_cross_conversation_denied",isolated.get("conversation_mode")=="NO_CONTEXT" and not ids(isolated) and no_restore(isolated),seconds=t)
         review=checked(admin.get(BASE+"/api/v7-review",timeout=30))
         test("review_inventory",review.get("batch_supported") is True and all(x["privacy_status"] in ("READY","REVIEW_REQUIRED") for x in review["items"]),review_items=len(review["items"]))
         if a.acl_fixture:
@@ -153,7 +172,7 @@ def main():
         test("history_delete",admin.get(BASE+"/api/v7-history/"+cid,timeout=30).status_code==404)
         checked(admin.post(BASE+"/api/logout",timeout=20))
     emit("V7_E2E_SERVICE_COMPLETE",passed=sum(results),total=len(results),acl_fixture=a.acl_fixture,
-         restore_expected=a.expect_restore,review_mutations=0,holdout2_accessed=False,
+         restore_expected=a.expect_restore,extended_turns=a.extended_turns,review_mutations=0,holdout2_accessed=False,
          hcx_generation_quality_verified=False,incremental_refresh_tested=False)
     require(all(results),"E2E_SERVICE_CHECK_FAILED")
 
