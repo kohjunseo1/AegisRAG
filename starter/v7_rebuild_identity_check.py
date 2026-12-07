@@ -26,6 +26,7 @@ from .v7_ranking import require,emit
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--inspect-f2",action="store_true",help="Print local inference function source only, no data or database access")
     p.add_argument("--documents",type=Path,default=J.HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
     p.add_argument("--source",type=Path,default=J.HOME/"Downloads/a187_finish")
     p.add_argument("--data",type=Path)
@@ -41,6 +42,15 @@ def main():
     os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",
         TOKENIZERS_PARALLELISM="false",PII_SPANS_CACHE="",PII_SPANS_FALLBACK="0",
         PII_SPANS_FILTER="0",PII_NUM_THREADS=str(a.threads))
+    if a.inspect_f2:
+        import inspect
+        with tempfile.TemporaryDirectory(prefix="v7-f2-inspect-") as td:
+            J.install_imports(a.source,Path(td))
+            import benchmark_a187_scope as S
+            print("V7_F2_SCORE_SOURCE_BEGIN",flush=True)
+            print(inspect.getsource(S.B.score),flush=True)
+            print("V7_F2_SCORE_SOURCE_END",flush=True)
+        return
     t0=time.perf_counter()
     env=target_guard();key=bytes.fromhex(env["HMAC_KEY"])
     with connect(env) as c,c.cursor() as cur:

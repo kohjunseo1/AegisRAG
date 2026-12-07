@@ -195,17 +195,19 @@ def build_approval_backend(a,env,key,*,shared_detector=None,detect_document=None
         require(vector_meta(dense)==meta,"APPEND_ENCODER_DRIFT")
         return dense
 
-    def approve(body,actor,revalidate=lambda:None,*,prepared=None,precomputed=None,batch_vectors=None):
+    def approve(body,actor,revalidate=lambda:None,*,prepared=None,precomputed=None,batch_vectors=None,batch_fit=None):
         if not body.confirmed:raise HTTPException(400,"원문 전체 검토 확인이 필요합니다.")
         doc=body.doc_id
         try:
             with lock:
+                t0=time.perf_counter()
                 with connect(env) as c,c.cursor() as cur:
                     cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
                     base,prior,meta,rows,ready,payload,f2hash,docs=state(cur,a,key)
                     before=fingerprint(cur);old=old_storage(cur,ready)
                     current=auth_row(cur,actor[0])
                     require(permitted(current) and current[:2]==(actor[1],actor[2]),"APPEND_ADMIN_PERMISSION")
+                read_seconds=time.perf_counter()-t0;t1=time.perf_counter()
                 require(doc in raw and any(d==doc and s=="REVIEW_REQUIRED" and h==body.source_hash for d,s,h,_ in docs),"APPEND_NOT_PENDING")
                 row,text,rev,typed,excluded,initial,_=prepared if prepared is not None else prepare(body)
                 require(rev==body.source_hash,"APPEND_SOURCE_DRIFT")
@@ -213,13 +215,14 @@ def build_approval_backend(a,env,key,*,shared_detector=None,detect_document=None
                     J.install_imports(a.source,Path(td))
                     import benchmark_a187_scope as S
                     import benchmark_a187_finish as Z
-                    fit=load(a,key,S)
+                    fit=load(a,key,S) if batch_fit is None else batch_fit
                     # Initial scope fingerprint is immutable provenance; current
                     # READY coverage and each score input are checked in rehearse.
                     fp=payload["meta"]["state_fingerprint"]
                     require(payload["meta"]==identity(a,S,base,fp),"APPEND_F2_META_DRIFT")
                     snap,new_records=rehearse(a,key,S,Z,fit,prior,rows,ready,payload["records"],
                         [(doc,text,typed)],single=True,precomputed=precomputed)
+                relation_seconds=time.perf_counter()-t1;t2=time.perf_counter()
                 validate_transition(prior,snap,sorted(rows+[(doc,text,typed)]),key,doc)
                 chunks,mapping,mentions,_=storage_plan(doc,row,typed,initial,snap,key)
                 inputs=vector_inputs(doc,chunks,mapping)
@@ -229,6 +232,7 @@ def build_approval_backend(a,env,key,*,shared_detector=None,detect_document=None
                     require(all(t in batch_vectors for _,_,_,t in inputs)
                             and all(plain(c[4]) in batch_vectors for c in chunks),"APPEND_BATCH_VECTOR_INPUT_DRIFT")
                     vectors=batch_vectors
+                plan_seconds=time.perf_counter()-t2;t3=time.perf_counter()
                 revalidate()
                 with connect(env) as c,c.cursor() as cur:
                     guard(cur);cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
@@ -239,6 +243,9 @@ def build_approval_backend(a,env,key,*,shared_detector=None,detect_document=None
                     combined=write_candidate(cur,doc,rev,typed,body.choices,excluded,prior,snap,
                         chunks,mapping,mentions,inputs,vectors,meta,payload,new_records,key,actor_id=actor[1])
                     verify_candidate(cur,a,key,base,snap,ready,doc,dense,meta,old,payload,new_records,combined,persistent=True)
+                emit("V7_REBUILD_REVIEW_TIMING",doc_id=doc,db_read_seconds=round(read_seconds,4),
+                    prepare_and_relation_seconds=round(relation_seconds,4),storage_plan_seconds=round(plan_seconds,4),
+                    commit_and_verify_seconds=round(time.perf_counter()-t3,4),gb_fit_reused=batch_fit is not None)
                 emit("V7_REBUILD_REVIEW_COMMITTED",doc_id=doc,ready=len(ready)+1,
                      new_f2_rows=len(new_records),old_f2_inference=0,old_embedding_inference=0,
                      gb_training=False,db=DB,port=PORT)
@@ -296,7 +303,7 @@ def build_approval_backend(a,env,key,*,shared_detector=None,detect_document=None
                     try:
                         doc_records=[r for r in records if r["occurrence"][0]==b.doc_id]
                         results[b.doc_id]=approve(b,actor,revalidate=revalidate,prepared=prepared[b.doc_id],
-                            precomputed=doc_records,batch_vectors=vectors)
+                            precomputed=doc_records,batch_vectors=vectors,batch_fit=fit)
                     except Exception as e:results[b.doc_id]=failure(b.doc_id,e)
             emit("V7_REBUILD_REVIEW_BATCH_COMPLETE",documents=len(bodies),
                  committed=sum(bool(r.get("indexed")) for r in results.values()),seconds=round(time.perf_counter()-start,3),

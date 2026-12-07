@@ -234,13 +234,18 @@ def query_packet(text,rt):
     if invalid_input(text):
         return dict(question="[INVALID_QUERY]",identity_state="INVALID_QUERY",
             query_placeholders=[],documents=[]),set(),dict(route="INVALID_QUERY",candidate_count=0,reserve_count=0,ce_pairs=0)
-    rt["verify_current"]()
+    timings={};tick=time.perf_counter()
+    def phase(name):
+        nonlocal tick
+        now=time.perf_counter();timings[name]=round(now-tick,4);tick=now
+    rt["verify_current"]();phase("db_precheck")
     corpus,key,registry=rt["corpus"],rt["key"],rt["registry"]
     allowed,ready,mapping,dids=rt["allowed"],rt["ready"],rt["mapping"],rt["dids"]
     kiwi,lex,ce=rt["kiwi"],rt["lex"],rt["ce"]
     passages,indices=rt["passages"],rt["indices"]
     cap=rt["Capture"]()
     dec=from_detector(text,cap,key=key,lookup=corpus.index.__contains__,region_lookup=corpus.regions.__contains__)
+    phase("query_detection_gate")
     if dec.output is None or dec.status not in ("SEARCH_READY","RECOVERED_LOCAL"):
         return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0)
     require(dec.external_transfer_approved is False,"QUERY_EGRESS")
@@ -258,7 +263,9 @@ def query_packet(text,rt):
         return dict(question="[인물]",identity_state="AMBIGUOUS_PARTIAL_NAME",query_placeholders=[],documents=[]),set(),dict(route="CLARIFY_PARTIAL_NAME",candidate_count=0,partial_subject=pending)
     if not (qp_ or manifest or names or regs):
         return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0)
+    phase("query_projection")
     v=rt["dense"].encode([qp_],"single_query")
+    phase("dense_query_encoding")
     dense_scores=(v@rt["dv"].T)[0];passage_scores=(v@rt["pv"].T)[0]
     ds=dict(zip(dids,map(float,dense_scores)));kl=lex.score(kiwi_terms(kiwi,qp_));dr=ranked(dids,ds,{});kr=ranked([d for d,v in kl.items() if v>0],kl,{})
     req,ns,exact,rs,route=corpus.conditions(manifest,names,regs);sem=fusion([(dr,2),(kr,1)],20);base,_=condition_ranks(sem,ns,req,rs,exact)
@@ -266,7 +273,8 @@ def query_packet(text,rt):
     state,person_docs=registry.select(names,manifest,allowed)
     k=adaptive_k(base,cond,route,state);can_ce=route in ("name","semantic","mixed") and bool(qp_)
     use_passage=route in ("name","mixed") and can_ce
-    n=ce.pairs;logits={}
+    n=ce.pairs;logits={};ce_seconds=0.0
+    phase("candidate_generation")
     if use_passage:
         ps,views=best_passages(passage_scores,passages,indices,names)
         pr=ranked(dids,ps,{})
@@ -275,11 +283,13 @@ def query_packet(text,rt):
         combined=sorted(set(pbase)|set(base)|person_docs,key=lambda d:(tuple(-v for v in cond(d)),-sem2.get(d,0),-cov(d,exact),d))
         prior=registry_ranks(combined,sem2,person_docs,req,ns,rs,exact)[0]
         prefix=focused_prefix(prior,cond,k)
-        if len(prefix)>=2:logits=dict(zip(prefix,ce.score([(qp_,views[d]) for d in prefix])))
+        if len(prefix)>=2:
+            ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,views[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
         result=rank_with_ce(prior,prefix,logits,cond)
     else:
         prefix=base[:k] if can_ce else []
-        if len(prefix)>=2:logits=dict(zip(prefix,ce.score([(qp_,corpus.plain[d]) for d in prefix])))
+        if len(prefix)>=2:
+            ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,corpus.plain[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
         result=rank_with_ce(base,prefix,logits,cond)
         result,_=registry_ranks(result,sem,person_docs,req,ns,rs,exact)
     chosen,prov=provisional_selection(result,ds,cond,expected,route)
@@ -294,6 +304,8 @@ def query_packet(text,rt):
     row=dict(expected_condition=expected,selected=[dict(document_id=d,source_hash=ready[d],
         condition=cond(d),status="PROVISIONAL_ONLY" if prov or d==rescue else "RETRIEVED_UNVERIFIED") for d in chosen],
         reserve=[dict(document_id=d,source_hash=ready[d],condition=cond(d),status="RESERVE_UNVERIFIED") for d in reserve])
+    phase("rerank_and_selection")
+    timings["cross_encoder_subset"]=round(ce_seconds,4)
     mentions,attrs=rt["mentions"],rt["attrs"]
     decision=gate_query(row,req,ns,rs,names,manifest,registry,mentions,attrs,allowed)
     # Preserve provisional status in the serving adapter even for top1 rescue.
@@ -307,7 +319,8 @@ def query_packet(text,rt):
     payload,aliases=A.build_payload(qtext,decision,corpus.text,mentions,attrs,mapping,chosen,[],names,regs,corpus)
     payload["query_placeholders"]=[dict(alias=v,label=l) for v,l in qmeta.values()]
     payload=A.graph_payload(payload,mentions,attrs,registry,decision,qmeta)
-    return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n)
+    phase("evidence_and_payload")
+    return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings)
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified
@@ -456,8 +469,12 @@ def main():
             t=time.perf_counter()
             payload,aliases,diag=query_packet(text,rt)
             retrieval=time.perf_counter()-t
-            out=answer_packet(payload,aliases,call)
-            rt["verify_current"]()
+            t_answer=time.perf_counter();out=answer_packet(payload,aliases,call)
+            t_verify=time.perf_counter();rt["verify_current"]()
+            emit("V7_FINAL_QUERY_TIMING",route=diag["route"],ce_pairs=diag.get("ce_pairs",0),
+                phase_seconds=diag.get("phase_seconds",{}),answer_seconds=round(t_verify-t_answer,4),
+                db_postcheck_seconds=round(time.perf_counter()-t_verify,4),
+                cross_encoder_subset_of="rerank_and_selection")
             emit("V7_FINAL_LIVE_ANSWER",route=diag["route"],status=out["status"],candidate_count=diag["candidate_count"],
                 display_source_ids=out["display_source_ids"],retrieval_seconds=round(retrieval,3),
                 total_seconds=round(time.perf_counter()-t,3),restore_authorized=False)
