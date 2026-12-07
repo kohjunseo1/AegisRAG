@@ -3,7 +3,7 @@ Single local operator, synthetic data only. No live ACL, restoration, review wri
 conversation memory, HTTP server, gold, or fixed evaluation query allowlist.
 Snapshot drift stops the process; approvals require a rebuilt registry.
 """
-import argparse, hashlib, json, os, time
+import argparse, hashlib, json, os, re, time
 from pathlib import Path
 from collections import defaultdict, Counter
 from types import SimpleNamespace

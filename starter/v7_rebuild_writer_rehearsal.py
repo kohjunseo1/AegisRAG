@@ -104,8 +104,13 @@ def storage_plan(doc,row,typed,initial_chunks,snap,key):
         documents=[dict(doc_id=doc,index_text=index,mention_text=view,records=records,
                         external_transfer_approved=False)],
         candidate_groups=groups,excluded_documents=[],ownership_evidence=evidence)
-    _,chunks,mapping,mentions,counts=build(plan,{doc:row},key,make_hmac_token)
-    return chunks,mapping,mentions,counts
+    _,rebuilt,mapping,mentions,counts=build(plan,{doc:row},key,make_hmac_token)
+    # Preserve the original prepared chunk boundaries and embedding inputs.
+    # Group refinement changes metadata, not the index/mention rendering.
+    require("\n".join(c[4] for c in rebuilt)==index and "\n".join(c[6] for c in rebuilt)==view,"APPEND_CHUNK_RENDER_DRIFT")
+    require(all(c[0]==f"{doc}#{i}" and c[5]==sorted(set(TOKEN.findall(c[4]))) for i,c in enumerate(ordered)),"APPEND_CHUNK_TOKEN_DRIFT")
+    counts["chunks"]=len(ordered)
+    return ordered,mapping,mentions,counts
 
 
 def pending(cur,doc,rev):
