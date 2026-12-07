@@ -126,6 +126,7 @@ def main():
     p.add_argument("--expect-v3",action="store_true")
     p.add_argument("--expect-v4",action="store_true")
     p.add_argument("--expect-balanced",action="store_true")
+    p.add_argument("--expect-verified",action="store_true",help="Require opt-in second pass in balanced service diagnostics")
     p.add_argument("--quick",action="store_true",help="Nine independent regression probes plus five connected turns")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E and 0<=a.interval<=30,"QUALITY_FLAGS")
@@ -209,6 +210,12 @@ def main():
         policies={x["diagnostics"].get("policy") for x in results if x["diagnostics"].get("policy")}
         require(policies=={expected},"QUALITY_POLICY_MISMATCH")
     summary["answer_policy"]=expected or "unspecified"
+    if a.expect_verified:
+        require(any(x["diagnostics"].get("verification_enabled") is True for x in results) and not any(x["diagnostics"].get("verification_enabled") is False for x in results),"QUALITY_VERIFICATION_MISMATCH")
+    summary["verification_expected"]=a.expect_verified
+    summary["review_attempted"]=sum(bool(x["diagnostics"].get("model_shape",{}).get("review_attempted")) for x in results)
+    summary["review_completed"]=sum(bool(x["diagnostics"].get("model_shape",{}).get("review_completed")) for x in results)
+    summary["review_errors"]=dict(Counter(x["diagnostics"]["model_shape"]["review_error"] for x in results if x["diagnostics"].get("model_shape",{}).get("review_error")))
     summary["quick"]=a.quick
     summary["rejection_reasons"]=dict(Counter(x["diagnostics"].get("reason") for x in results if x["status"]=="ANSWER_UNAVAILABLE"))
     summary["retrieval_source_metrics"]=dict(gold_pairs=sum(len(gold[x["case"]]) for x in pos), retrieved_gold_pairs=sum(len(set(x["diagnostics"].get("retrieval_ids",[]))&gold[x["case"]]) for x in pos),retrieval_ids_available=sum("retrieval_ids" in x["diagnostics"] for x in pos))

@@ -204,14 +204,18 @@ def preload():
         env=rt["env"]
         key=next((env.get(k) for k in ("LLM_API_KEY","CLOVA_STUDIO_API_KEY","CLOVA_API_KEY","HCX_API_KEY") if env.get(k)),None)
         require(key and env.get("LLM_MODEL","HCX-007").upper()=="HCX-007","HCX_CONFIG")
-        def call(payload):
+        def call(payload,*,review_draft=None):
             require(not old.contains_config_secret(str(payload)),"FINAL_SECRET_GUARD")
             if balanced or v4_enabled or v3_enabled:
                 if balanced:from . import v7_answer_balanced as v3
                 elif v4_enabled:from . import v7_answer_v4 as v3
                 else:from . import v7_answer_v3 as v3
                 from .v7_answer_safe_final_lab import call_with_backoff
-                obj,info=call_with_backoff(lambda:hcx_call(session,key,payload,prompt=v3.PROMPT,schema=v3.SCHEMA,packet=v3.packet(payload),max_tokens=2048),
+                if review_draft is not None:
+                    require(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1","ANSWER_REVIEW_FLAGS")
+                    prompt=v3.REVIEW_PROMPT;wire=v3.review_packet(payload,review_draft)
+                else:prompt=v3.PROMPT;wire=v3.packet(payload)
+                obj,info=call_with_backoff(lambda:hcx_call(session,key,payload,prompt=prompt,schema=v3.SCHEMA,packet=wire,max_tokens=2048),
                     retries=1,base=8,max_wait=45,notify=lambda n,w,i:emit("V7_HCX_BACKOFF",attempt=n,wait_seconds=w))
             elif os.getenv("AEGIS_V7_ANSWER_V2")=="1":
                 from . import v7_answer_v2 as v2
@@ -471,13 +475,14 @@ def chat(request,text,conversation_id=None):
             payload,aliases,diag=live.query_packet(effective,rt)
         retrieval=time.perf_counter()-t
         provider_trace=[]
-        def measured_call(p):
-            obj,info=CALL(p)
+        def measured_call(p,*,review_draft=None):
+            obj,info=CALL(p,review_draft=review_draft)
             for attempt in info.get("http_attempt_details",[info]):
-                provider_trace.append(dict(ok=not bool(attempt.get("error")),seconds=attempt.get("seconds"),error=attempt.get("error"),finish_reason=attempt.get("finish_reason"),rate_headers=attempt.get("rate_headers",{}),retry_after_seconds=attempt.get("retry_after_seconds"),provider_code=attempt.get("provider_code")))
+                provider_trace.append(dict(stage="review" if review_draft is not None else "generation",ok=not bool(attempt.get("error")),seconds=attempt.get("seconds"),error=attempt.get("error"),finish_reason=attempt.get("finish_reason"),rate_headers=attempt.get("rate_headers",{}),retry_after_seconds=attempt.get("retry_after_seconds"),provider_code=attempt.get("provider_code")))
             return obj,info
         if balanced:
-            out=v2.run(payload,aliases,measured_call if CALL is not None else None,rt["detector"])
+            reviewer=(lambda p,d:measured_call(p,review_draft=d)) if CALL is not None and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1" else None
+            out=v2.run(payload,aliases,measured_call if CALL is not None else None,rt["detector"],review=reviewer)
         elif v2_enabled:
             from .v7_answer_replay import inspect_scan
             def output_scan(text):
@@ -517,7 +522,7 @@ def chat(request,text,conversation_id=None):
         restore_final(request,root,rt,state,payload,out,bindings,response)
         response["conversation_mode"]=mode
         # Local synthetic evaluation metadata; never include raw provider text.
-        response["answer_diagnostics"]=dict(policy=v2.POLICY if v2_enabled else "baseline",evidence_lines=out.get("evidence_lines",[]),model_shape=out.get("model_shape",{}),output_redacted=out.get("output_redacted",False),output_scan_reports=out.get("output_scan_reports",[]),retrieval_ids=retrieval_ids,route=diag["route"],identity_state=payload["identity_state"],
+        response["answer_diagnostics"]=dict(policy=v2.POLICY if v2_enabled else "baseline",verification_enabled=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1"),evidence_lines=out.get("evidence_lines",[]),model_shape=out.get("model_shape",{}),output_redacted=out.get("output_redacted",False),output_scan_reports=out.get("output_scan_reports",[]),retrieval_ids=retrieval_ids,route=diag["route"],identity_state=payload["identity_state"],
             reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),
             retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False)
         # Store only masked evidence for ordinary turns. Raw base exists in RAM
