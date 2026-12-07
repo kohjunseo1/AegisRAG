@@ -247,14 +247,14 @@ def needs_partial_name_refinement(registry,visible_names,names,manifest,regions)
     return ambiguous_partial_name(scoped,names,manifest,regions)
 
 def command_exit(text):
-    return bool(re.fullmatch(r"[\\/]+exit[\\/]*",text.strip(),re.IGNORECASE))
+    return bool(re.fullmatch(r"[\\/]+\s*exit\s*[\\/]*",text.strip(),re.IGNORECASE))
 
 
 def invalid_input(text):
     # Restrict this first guard to empty/symbol-only and explicit command-like
     # input. Do not reject short names, identifiers, or English business terms.
     return not any(c.isalnum() for c in text) or bool(
-        re.fullmatch(r"[\\/]+[A-Za-z][A-Za-z0-9_-]*[\\/]*",text.strip()))
+        re.fullmatch(r"[\\/]+\s*[A-Za-z][A-Za-z0-9_-]*\s*[\\/]*",text.strip()))
 
 
 def query_packet(text,rt):
@@ -350,7 +350,10 @@ def query_packet(text,rt):
     # Shadow diagnostics only: do not affect selection or disclosure decisions.
     relevance_preview=[dict(document_id=d,dense=round(ds[d],6),bm25=round(kl.get(d,0.),6),
         ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
-    return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview)
+    return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview,
+        selected_ids=list(chosen),relevance_signals=dict(max_dense=max(ds.values(),default=-1.),
+        max_bm25=max(kl.values(),default=0.),max_ce=max(logits.values()) if logits else None,
+        condition_present=bool(req or ns or rs),ce_scored=len(logits)))
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified
@@ -423,7 +426,7 @@ def answer_packet(payload,aliases,call=None):
     return normalize_display(payload,out)
 
 def self_test():
-    require(all(command_exit(x) for x in ("/exit",r"\exit","\\exit\\","/EXIT/")),"CLI_EXIT_TEST")
+    require(all(command_exit(x) for x in ("/exit",r"\exit","\\exit\\","/EXIT/","/ exit",r"\ exit \ ", "/   EXIT /")),"CLI_EXIT_TEST")
     require(all(invalid_input(x) for x in ("","  ","?!","/help","\\exit\\")),"INVALID_INPUT_TEST")
     require(not any(invalid_input(x) for x in ("김가나","2026","AI","카드 결제","010-0000-0000")),"VALID_SHORT_QUERY_TEST")
     invalid,aliases,diag=query_packet("/help",{})

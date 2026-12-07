@@ -159,7 +159,8 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
         emit("V7_REBUILD_APPEND_F2_START",new_documents=len(extra),
              new_relation_rows=len(emp),reused_relation_rows=len(records))
         if precomputed is None:
-            probs=B.score(a,payload,edocs) if edocs else []
+            from .v7_f2_inference import score_checked
+            probs=score_checked(a,S,payload,edocs) if edocs else []
             new_records=record_rows(key,edocs,emp,probs)
         else:
             new_records=precomputed

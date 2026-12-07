@@ -1,0 +1,119 @@
+"""Inference-only frozen F2 preprocessing, initially parity-test only.
+
+Feature vocabulary and standardization come from the authenticated checkpoint
+configuration, never refit on new data. The original model, tokenization,
+span alignment, pair order and batching are preserved. Legacy remains default
+until end-to-end parity is verified on the operator's actual environment.
+"""
+import json
+import os
+import time
+import numpy as np
+from .v7_ranking import require,emit
+
+
+def prepare_new(docs,tok,saved,maxlen=512):
+    from sklearn.feature_extraction import DictVectorizer
+    from sklearn.preprocessing import StandardScaler
+    names=saved["feature_names"]
+    require(isinstance(names,list) and names and len(set(names))==len(names)
+            and all(isinstance(x,str) for x in names)
+            and saved["multiplier"]==.2,"F2_FEATURE_SCHEMA")
+    mean=np.asarray(saved["mean"],dtype=np.float64)
+    scale=np.asarray(saved["scale"],dtype=np.float64)
+    require(mean.shape==scale.shape==(len(names),) and np.isfinite(mean).all()
+            and np.isfinite(scale).all() and (scale>0).all(),"F2_SCALER_SCHEMA")
+    vec=DictVectorizer(sparse=False)
+    vec.feature_names_=list(names)
+    vec.vocabulary_={name:i for i,name in enumerate(names)}
+    scaler=StandardScaler()
+    scaler.mean_=mean;scaler.scale_=scale;scaler.n_features_in_=len(names)
+    rows={};out=[]
+    for d in docs:
+        for q in d["rows"]:
+            require(q["index"] not in rows,"F2_ROW_INDEX")
+            rows[q["index"]]=q
+    require(sorted(rows)==list(range(len(rows))),"F2_ROW_INDEX")
+    for start in range(0,len(docs),256):
+        chunk=docs[start:start+256]
+        enc=tok([d["text"] for d in chunk],truncation=True,max_length=maxlen,
+                return_offsets_mapping=True,return_token_type_ids=False)
+        for d,ids,offs in zip(chunk,enc["input_ids"],enc["offset_mapping"]):
+            off=np.asarray(offs);valid=off[:,1]>off[:,0]
+            require(valid.any() and off[valid,1].max()>=len(d["text"].rstrip()),"F2_TRUNCATED_DOCUMENT")
+            def span(ab):
+                ix=np.flatnonzero(valid&(off[:,0]<ab[1])&(off[:,1]>ab[0]))
+                require(len(ix) and off[ix,0].min()<=ab[0] and off[ix,1].max()>=ab[1]
+                        and len(ix)==ix[-1]-ix[0]+1,"F2_SPAN_COVERAGE")
+                return [int(ix[0]),int(ix[-1]+1)]
+            pp=[];vv=[];ys=[];ix=[];fs=[]
+            for q in d["rows"]:
+                require(len(q["pairs"])==len(q["gold"]),"F2_PAIR_SHAPE")
+                for j,(p,y) in enumerate(zip(q["pairs"],q["gold"])):
+                    pp.append(span(p["p"]));vv.append(span(p["v"]))
+                    ys.append(float(y));ix.append((q["index"],j));fs.append(p["f"])
+            require(bool(fs),"F2_EMPTY_DOCUMENT_PAIRS")
+            structure=(scaler.transform(vec.transform(fs))*saved["multiplier"]).astype(np.float32)
+            require(np.isfinite(structure).all(),"F2_FEATURE_NONFINITE")
+            out.append(dict(ids=ids,valid=valid.tolist(),p=pp,v=vv,y=ys,ix=ix,structure=structure))
+    emit("V7_F2_INFERENCE_TOKENIZED",documents=len(out),relation_rows=len(rows),training_rows_tokenized=0)
+    return out,[rows[i] for i in range(len(rows))]
+
+
+def inference(a,S,payload,docs):
+    import torch
+    from transformers import AutoModel,AutoTokenizer
+    from safetensors.torch import load_file
+    import train_epr16f as T
+    C=S.B.C;ck=a.checkpoint
+    require(C.sha(ck/"best.safetensors")==C.CK,"CHECKPOINT_HASH")
+    cfg=json.loads((ck/"config.json").read_text());done=json.loads((ck/"complete.json").read_text())
+    require(cfg["data_sha256"]==C.SHA and cfg["mode"]=="L3" and cfg["rank"]==32
+            and cfg["head_precision"]=="fp32" and cfg["max_length"]==512 and done["base_frozen"]
+            and cfg["revision"]==T.REV==payload["base_revision"] and cfg["base"]==T.BASE,"CHECKPOINT_CONFIG")
+    saved=cfg["feature_schema"]
+    torch.set_num_threads(a.threads);torch.set_float32_matmul_precision("highest")
+    opts=dict(revision=T.REV,trust_remote_code=False,token=os.getenv("HF_TOKEN") or None,
+              local_files_only=not a.allow_download)
+    t0=time.perf_counter()
+    tok=AutoTokenizer.from_pretrained(T.BASE,use_fast=True,**opts)
+    ds,rows=prepare_new(docs,tok,saved,512)
+    t1=time.perf_counter()
+    model,info=AutoModel.from_pretrained(T.BASE,output_loading_info=True,attn_implementation="sdpa",**opts)
+    require(not info.get("missing_keys") and not info.get("mismatched_keys"),"BASE_WEIGHTS")
+    model.requires_grad_(False)
+    require(T.inject(model,cfg["mode"],cfg["rank"])==done["adapter_targets"],"LORA_TARGETS")
+    head=T.Head(5*model.config.hidden_size+len(saved["feature_names"]))
+    T.restore(model,head,load_file(str(ck/"best.safetensors")))
+    model.float().eval().requires_grad_(False);head.float().eval().requires_grad_(False)
+    t2=time.perf_counter()
+    probs=[[None]*len(q["pairs"]) for q in rows]
+    batches=T.batches(ds,a.batch,a.batch*512)
+    with torch.inference_mode():
+        for i,ix in enumerate(batches,1):
+            b=T.collate(ds,ix,tok.pad_token_id,"cpu")
+            z=head(T.features(model(input_ids=b[0],attention_mask=b[1]).last_hidden_state,b)).float().sigmoid().tolist()
+            for (r,j),v in zip(b[-1],z):
+                require(probs[r][j] is None,"DUP_SCORE");probs[r][j]=v
+            emit("V7_F2_INFERENCE_PROGRESS",batch=i,total_batches=len(batches))
+    require(all(all(v is not None and np.isfinite(v) and 0<=v<=1 for v in z) for z in probs),"SCORE_COVERAGE")
+    emit("V7_F2_INFERENCE_TIMING",preprocess_seconds=round(t1-t0,4),
+         model_load_seconds=round(t2-t1,4),forward_seconds=round(time.perf_counter()-t2,4),
+         training_rows_tokenized=0,training_executed=False)
+    return probs
+
+
+def score_checked(a,S,payload,docs):
+    mode=getattr(a,"f2_mode","legacy")
+    require(mode in ("legacy","parity"),"F2_MODE")
+    if mode=="legacy":return S.B.score(a,payload,docs)
+    t=time.perf_counter();legacy=S.B.score(a,payload,docs);old=time.perf_counter()-t
+    t=time.perf_counter();new=inference(a,S,payload,docs);fast=time.perf_counter()-t
+    require(len(legacy)==len(new) and all(len(x)==len(y) for x,y in zip(legacy,new)),"F2_PARITY_SHAPE")
+    delta=[abs(float(x)-float(y)) for a,b in zip(legacy,new) for x,y in zip(a,b)]
+    exact=all(x==0 for x in delta)
+    emit("V7_F2_INFERENCE_PARITY",rows=len(new),scores=len(delta),max_abs_difference=max(delta,default=0.),
+         exact=exact,legacy_seconds=round(old,4),inference_only_seconds=round(fast,4),
+         training_rows_tokenized_new=0,production_switch=False)
+    require(exact,"F2_INFERENCE_PARITY_FAILED")
+    return new

@@ -1,0 +1,107 @@
+"""Read-only development query rejection calibration. No production gate change.
+
+Use the 88 existing A187 development queries (not Holdout2) and a small
+synthetic out-of-domain challenge set. Gold is read only after scoring.
+The original 187-document source scope is selected from the immutable file;
+supplemental documents are excluded from retrieval, not removed from the DB.
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+from collections import Counter
+from .v7_final_live_smoke import load_runtime,scoped_runtime,query_packet
+from .v7_raw_ingestion import read_source
+from .v7_ranking import require,emit
+
+NEGATIVES=[
+    "화성에 있는 호텔 추천해줘",
+    "목성의 위성 유로파에 얼음이 있는 이유는?",
+    "토마토 파스타 레시피 알려줘",
+    "삼각형 넓이 공식이 뭐야?",
+    "피아노 왼손 운지법 알려줘",
+    "고양이 털 관리하는 방법은?",
+    "조선시대 도자기 제작 기법 알려줘",
+    "축구 오프사이드 규칙 설명해줘",
+    "감자 심는 적절한 계절은 언제야?",
+    "프랑스어로 좋은 아침이라고 말해줘",
+    "해양 심층수의 염분은 왜 다른가?",
+    "별자리 관측에 좋은 망원경은?",
+    "안녕하세요",
+    "고마워",
+    "asdfqwerty",
+    "?!",
+    "/ help",
+]
+
+def reject(diag,dense,ce):
+    s=diag.get("relevance_signals")
+    return bool(diag.get("route")=="semantic" and s and not s["condition_present"]
+        and s["max_bm25"]<=0 and s["max_dense"]<dense
+        and s["max_ce"] is not None and s["max_ce"]<ce)
+
+
+def metrics(rows,gold,discard):
+    hit1=hit5=rr=tp=total=den=0
+    for q,g in gold.items():
+        ids=[] if q in discard else rows[q].get("selected_ids",[])
+        hit1+=bool(ids and ids[0] in g);hit5+=bool(set(ids[:5])&g)
+        rr+=next((1/(i+1) for i,d in enumerate(ids) if d in g),0)
+        tp+=len(set(ids)&g);total+=len(ids);den+=len(g)
+    n=len(gold)
+    return dict(hit1=hit1/n,hit5=hit5/n,mrr=rr/n,selected_recall=tp/den if den else None,
+                selected_precision=tp/total if total else None,mean_k=total/n)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    root=Path.home()/"AegisRAG/step2_privacy_rag/local_eval"
+    p.add_argument("--documents",type=Path,default=root/"holdout_labeled.jsonl")
+    p.add_argument("--queries",type=Path,default=root/"holdout_retrieval_queries.jsonl")
+    p.add_argument("--gold",type=Path,default=root/"holdout_retrieval_queries_gold.jsonl")
+    p.add_argument("--model-dir",type=Path)
+    p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=4)
+    a=p.parse_args();a.rebuild_db=True
+    require(1<=a.threads<=8 and 1<=a.batch<=16,"LAB_ARGS")
+    t=time.perf_counter();rt=load_runtime(a)
+    original=set(read_source(a.documents));require(len(original)==187 and original<=rt["allowed"],"DEV_SCOPE")
+    rt=scoped_runtime(rt,original)
+    qs=[]
+    for line in a.queries.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():continue
+        r=json.loads(line);v=[r[k] for k in ("query","question","text") if isinstance(r.get(k),str)]
+        require(v and len(set(v))==1,"QUERY_FORMAT");qs.append((r["qid"],v[0]))
+    require(len(qs)==len({q for q,_ in qs})==88,"QUERY_COUNT")
+    results={};neg={}
+    for i,(q,text) in enumerate(qs,1):
+        _,_,diag=query_packet(text,rt);results[q]=diag
+        if i%10==0 or i==len(qs):emit("V7_RELEVANCE_DEV_PROGRESS",done=i,total=len(qs))
+    for i,text in enumerate(NEGATIVES,1):
+        _,_,diag=query_packet(text,rt);neg[str(i)]=diag
+        emit("V7_RELEVANCE_NEGATIVE_CASE",case=i,route=diag["route"],signals=diag.get("relevance_signals"),
+             baseline_candidates=diag["candidate_count"])
+    rt["verify_current"]()
+    gold={}
+    for line in a.gold.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():continue
+        r=json.loads(line);require(r["qid"] not in gold,"DUP_GOLD");gold[r["qid"]]=set(r["relevant_doc_ids"])
+    require(set(gold)==set(results) and all(g<=original for g in gold.values()),"GOLD_SCOPE")
+    baseline=metrics(results,gold,set())
+    emit("V7_RELEVANCE_DEV_BASELINE",**baseline,queries=len(qs),retrieval_documents=len(original),
+         corpus_scope="original_187",registry_scope="current_augmented",holdout2_accessed=False)
+    for d in (.35,.4,.45,.5):
+        for c in (-10.,-8.,-6.):
+            discarded={q for q,x in results.items() if reject(x,d,c)}
+            rejected_neg={q for q,x in neg.items() if reject(x,d,c)}
+            base_neg={q for q,x in neg.items() if x["candidate_count"]==0}
+            emit("V7_RELEVANCE_DEV_RULE",dense_max=d,ce_max=c,bm25_zero=True,
+                rejected_positive_queries=len(discarded),positive_ids=sorted(discarded),
+                negative_rejected=len(rejected_neg|base_neg),negative_total=len(neg),
+                additional_negative_rejected=len(rejected_neg-base_neg),
+                metrics=metrics(results,gold,discarded),production_enabled=False)
+    emit("V7_RELEVANCE_DEV_COMPLETE",db_writes=False,holdout2_accessed=False,
+         baseline_negative_rejected=sum(x["candidate_count"]==0 for x in neg.values()),
+         negatives=len(neg),seconds=round(time.perf_counter()-t,3))
+
+
+if __name__=="__main__":main()
