@@ -60,4 +60,63 @@ def self_test():
         assert repair(text,got,m)[0]==got
     print("V7_EMAIL_BOUNDARY_SELF_TEST_PASS",flush=True)
 
-if __name__=="__main__":self_test()
+def audit(a):
+    import json,os,time
+    from collections import Counter
+    from .v7_raw_ingestion import read_source,load_detector
+    from .v7_protection_policy import effective_masks
+    from .v7_preservation_eval import entities,score,metrics
+    from .s2_pseudonymizer import prepare_from_detection
+    from .v7_ranking import emit
+    os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",
+        HF_HUB_DISABLE_TELEMETRY="1",TOKENIZERS_PARALLELISM="false",
+        PII_NUM_THREADS=str(a.threads))
+    import torch
+    torch.set_num_threads(a.threads)
+    raw=read_source(a.documents);detector=load_detector(a);out={}
+    gate_transitions=Counter();changes=0;t=time.perf_counter()
+    # All model and policy decisions precede reading evaluation annotations.
+    for i,(d,row) in enumerate(sorted(raw.items()),1):
+        text=row["text"];before,meta=detector.detect(text)
+        after,newmeta=repair(text,before,meta)
+        oldmask=cover(effective_masks(text,before,meta),len(text))
+        newmask=cover(effective_masks(text,after,newmeta),len(text))
+        require(all(not x or y for x,y in zip(oldmask,newmask)),"EMAIL_EFFECTIVE_PROTECTION_REGRESSION")
+        require([e for e in before if e["label"]!="email"]==[e for e in after if e["label"]!="email"],"EMAIL_OTHER_LABEL_DRIFT")
+        oldgate=prepare_from_detection(text,before,meta,hmac_key=b"synthetic-audit-only-key-32-bytes")
+        newgate=prepare_from_detection(text,after,newmeta,hmac_key=b"synthetic-audit-only-key-32-bytes")
+        gate_transitions[oldgate.decision+"->"+newgate.decision]+=1
+        if before!=after:
+            changes+=1
+            emit("V7_EMAIL_AUDIT_CHANGE",doc_id=d,old=[(e["start"],e["end"]) for e in before if e["label"]=="email"],
+                 new=[(e["start"],e["end"]) for e in after if e["label"]=="email"],
+                 gate_before=oldgate.decision,gate_after=newgate.decision,raw_values_logged=False)
+        out[d]=(before,after,oldmask,newmask)
+        if i%25==0:emit("V7_EMAIL_AUDIT_PROGRESS",done=i,total=len(raw))
+    oldstats=Counter();newstats=Counter();seen=set()
+    for line in a.documents.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip():continue
+        row=json.loads(line);d=str(row["id"]);text=row["text"]
+        require(d not in seen and d in out and raw[d]["text"]==text,"EMAIL_GOLD_SCOPE");seen.add(d)
+        gold=entities(row);before,after,oldmask,newmask=out[d]
+        score(oldstats,gold,before,oldmask,text);score(newstats,gold,after,newmask,text)
+    require(seen==set(out),"EMAIL_GOLD_SCOPE")
+    emit("V7_EMAIL_AUDIT_COMPLETE",changed_docs=changes,gate_transitions=dict(gate_transitions),
+         baseline=metrics(oldstats),candidate=metrics(newstats),
+         seconds=round(time.perf_counter()-t,3),db_writes=False,production_enabled=False)
+
+
+def main():
+    import argparse
+    from pathlib import Path
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--audit",action="store_true")
+    p.add_argument("--documents",type=Path,default=Path.home()/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
+    p.add_argument("--model-dir",type=Path)
+    p.add_argument("--threads",type=int,default=4)
+    a=p.parse_args();require(1<=a.threads<=8,"EMAIL_AUDIT_ARGS")
+    self_test()
+    if a.audit:audit(a)
+
+
+if __name__=="__main__":main()
