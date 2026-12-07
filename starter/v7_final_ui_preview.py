@@ -213,9 +213,12 @@ def preload():
                 from .v7_answer_safe_final_lab import call_with_backoff
                 if review_draft is not None:
                     require(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1","ANSWER_REVIEW_FLAGS")
-                    prompt=v3.REVIEW_PROMPT;wire=v3.review_packet(payload,review_draft)
-                else:prompt=v3.PROMPT;wire=v3.packet(payload)
-                obj,info=call_with_backoff(lambda:hcx_call(session,key,payload,prompt=prompt,schema=v3.SCHEMA,packet=wire,max_tokens=2048),
+                    prompt=v3.prompt_for(payload,review=True);wire=v3.review_packet(payload,review_draft)
+                else:
+                    prompt=v3.prompt_for(payload) if balanced else v3.PROMPT
+                    wire=v3.packet(payload)
+                schema=v3.schema_for(payload) if balanced else v3.SCHEMA
+                obj,info=call_with_backoff(lambda:hcx_call(session,key,payload,prompt=prompt,schema=schema,packet=wire,max_tokens=2048),
                     retries=1,base=8,max_wait=45,notify=lambda n,w,i:emit("V7_HCX_BACKOFF",attempt=n,wait_seconds=w))
             elif os.getenv("AEGIS_V7_ANSWER_V2")=="1":
                 from . import v7_answer_v2 as v2

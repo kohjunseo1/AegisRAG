@@ -32,6 +32,29 @@ REVIEW_PROMPT="""You are the independent second-pass reviewer of a Korean intern
 2. Check all offered documents, not only the draft's citations. For lookup return all and only matching documents. For facts and summaries answer each requested item directly, including the explicit decision/status, dates or amounts. If the question requests content, a document list alone is insufficient. Use PARTIAL_ANSWER when only some requested items are recorded; explicitly identify missing items. Do not claim an action occurred if the evidence only records a request or plan. Do not introduce unsupported facts, identifiers, calculations or claims of global identity.
 3. If no offered evidence supports the requested record or fact, return NO_EVIDENCE and no source IDs, even if related documents exist. CLARIFY is only for genuine ambiguity; OUT_OF_SCOPE only for unrelated or fabrication-only requests. Preserve the original answer when already correct and complete.
 4. Use only target-scoped masked records; never combine distinct people, reveal hidden values or reproduce unnecessary personal information. For shared document context do not attribute document-wide actions to a particular person. Use role-neutral Korean prose and cite all supporting source IDs. No line numbers or extra fields. Return only JSON."""
+# An explicit content request is a delivery preference, not a relevance or
+# identity decision. Use generic Korean request forms, never domain keywords
+# or evaluation IDs. Unclear forms retain the normal model routing.
+SYNTHESIS_RE=re.compile(r"(?:요약|종합|비교|정리)\s*(?:해|하(?:여|고)|해서|부탁|좀\s*해)")
+CONTENT_RE=re.compile(r"(?:내용|세부\s*사항|상세\s*정보)\s*(?:을|를)?\s*(?:좀\s*)?(?:알려|설명|말해|보여)")
+LIST_ONLY_RE=re.compile(r"(?:문서|자료|파일|기록)?\s*(?:목록|리스트)\s*(?:을|를|만)?\s*(?:요약|종합|비교|정리|알려|보여)")
+def content_requested(payload):
+    question=payload["question"].rsplit("\n현재 질문: ",1)[-1]
+    if CONTENT_RE.search(question):return True
+    return bool(SYNTHESIS_RE.search(question) and not LIST_ONLY_RE.search(question))
+
+CONTENT_INSTRUCTION="""
+For this explicit content request, a title list or document count alone does not answer the question. Select evidence matching the requested conditions, then give the actual requested content. Start with the answer, organize common findings together and separate meaningful document-specific differences. For a per-document request, distinguish the records using existing titles or dates. Use concise Korean sentences or bullets. Report requests/plans as such, not completed actions. Do not calculate unrequested totals, repeat aliases, contact details or names. Cite only the documents actually used. If evidence is absent or identity/conditions genuinely cannot be resolved, use the existing no-evidence or clarification option."""
+def schema_for(payload):
+    if not content_requested(payload):return SCHEMA
+    # Same structure and all safety/abstention choices, without a list-only
+    # positive answer for explicitly requested content.
+    return dict(SCHEMA,properties=dict(SCHEMA["properties"],
+        kind=dict(SCHEMA["properties"]["kind"],enum=[k for k in KINDS if k!="DOCUMENT_LIST"])))
+
+def prompt_for(payload,*,review=False):
+    return (REVIEW_PROMPT if review else PROMPT)+(CONTENT_INSTRUCTION if content_requested(payload) else "")
+
 # Explicit, code-shaped reference conditions only. No topic vocabulary, known
 # document IDs or evaluation-specific constants. Numeric/date-only strings,
 # ordinary model names and unlabelled terms are left to semantic retrieval.
@@ -139,6 +162,7 @@ def numeric_atoms(text):
 def validate(obj,payload,detector):
     require(type(obj) is dict and set(obj)=={"kind","answer","source_ids"},"BALANCED_FIELDS")
     kind=obj["kind"];ids=obj["source_ids"]
+    require(kind!="DOCUMENT_LIST" or not content_requested(payload),"BALANCED_CONTENT_REQUIRED")
     require(kind in KINDS and type(obj["answer"]) is str and type(ids) is list and all(type(x) is str for x in ids),"BALANCED_TYPES")
     docs={d["document_id"]:d for d in payload["documents"]}
     require(set(ids)<=set(docs),"BALANCED_SOURCE_SCOPE")
@@ -224,6 +248,7 @@ def run(payload,aliases,call,detector,*,review=None,repair_only=False):
         if local is not None and local["source_ids"]:
             return live.answer_packet(payload,aliases,None)
     scoped,meta=project_documents(payload)
+    meta["content_requested"]=content_requested(scoped)
     if not scoped["documents"]:
         return finish(dict(empty("CLARIFY_CONDITIONS","조회 조건을 모두 만족하는 기록을 확인하기 어렵습니다. 업무 범위나 대상을 조금 더 구체적으로 알려주세요.","MODEL_CLARIFICATION","CLARIFY"),model_shape=meta))
     # Literal reference matching does not depend on a second model call.
@@ -305,6 +330,17 @@ def self_test():
     require(not reference_scope(dict(refs,question="AB-123 소개"))[1],"BALANCED_REFERENCE_UNLABELLED")
     require(not reference_scope(dict(refs,question="업무 번호 XY-456"))[0]["documents"],"BALANCED_REFERENCE_ABSENT")
     require(needs_review({},dict(p,documents=[d,d]),dict(kind="DOCUMENT_LIST")) and not needs_review({},p,dict(kind="DOCUMENT_LIST")),"BALANCED_REVIEW_ROUTE")
+    for q in ("이 기록의 주요 내용을 알려줘","관련 사건들을 정리해 주세요","두 자료를 비교해줘","보고서 내용을 요약해줘"):
+        request=dict(p,question=q)
+        require(content_requested(request) and "DOCUMENT_LIST" not in schema_for(request)["properties"]["kind"]["enum"],"BALANCED_CONTENT_ROUTE")
+        require("PARTIAL_ANSWER" in schema_for(request)["properties"]["kind"]["enum"] and "CLARIFY" in schema_for(request)["properties"]["kind"]["enum"],"BALANCED_CONTENT_ABSTENTION")
+    for q in ("관련 문서 찾아줘","정리된 보고서를 찾아줘","문서 목록을 정리해줘","요약하지 말고 파일 찾아줘"):
+        require(not content_requested(dict(p,question=q)) and schema_for(dict(p,question=q)) is SCHEMA,"BALANCED_LIST_ROUTE")
+    require(not content_requested(dict(p,question="이전 조회 조건: 내용 요약해줘\n현재 질문: 적용일은 언제야?\n현재 질문에만 답하세요.")),"BALANCED_CURRENT_TURN_ROUTE")
+    require("DOCUMENT_LIST" in SCHEMA["properties"]["kind"]["enum"],"BALANCED_SCHEMA_IMMUTABLE")
+    try:validate(dict(kind="DOCUMENT_LIST",answer="",source_ids=["D1"]),dict(p,question="내용 알려줘"),None)
+    except RuntimeError as e:require(str(e)=="BALANCED_CONTENT_REQUIRED","BALANCED_CONTENT_ERROR")
+    else:raise RuntimeError("BALANCED_CONTENT_LIST_ACCEPTED")
     print("V7_BALANCED_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()

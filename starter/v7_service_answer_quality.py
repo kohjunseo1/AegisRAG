@@ -130,6 +130,7 @@ def main():
     p.add_argument("--expect-repair-only",action="store_true")
     p.add_argument("--fresh-positives",action="store_true",help="Exclude the 12 repeated answer-development queries; sample from the other 76 retrieval queries")
     p.add_argument("--quick",action="store_true",help="Nine independent regression probes plus five connected turns")
+    p.add_argument("--summary-check",action="store_true",help="Five independent content and lookup controls plus five connected turns")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E and 0<=a.interval<=30,"QUALITY_FLAGS")
     allq=[]
@@ -147,6 +148,12 @@ def main():
     neg=list(enumerate(NEGATIVES,1)) if a.full_negatives else [(i,NEGATIVES[i-1]) for i in (1,3,8,12,13,14,15,16)]
     plan=[(q,t,"positive") for q,t in sample]+[(f"N{i:02d}",t,"social" if i in (13,14) else "negative") for i,t in neg]+[(f"H{i:02d}",t,"hard_review") for i,t in enumerate(HARD,1)]
     if a.fact_probes or a.quick:plan.extend((q,t,"fact_probe") for q,t,_ in FACT_PROBES)
+    if a.summary_check:
+        require(not a.quick and not a.fresh_positives,"SUMMARY_CHECK_FLAGS")
+        # Regression fixtures only: no influence on the serving policy.
+        plan=[(q,t,"positive") for q,t in allq if q in {"Q002","Q017","Q063"}]
+        plan.extend((q,t,"fact_probe") for q,t,_ in FACT_PROBES if q in {"F04","F06"})
+        require({q for q,_,_ in plan}=={"Q002","Q017","Q063","F04","F06"},"SUMMARY_CHECK_SCOPE")
     if a.quick:
         want={"Q001","Q024","Q072","Q088","F01","F04","F05","H02","H06"}
         plan=[x for x in plan if x[0] in want]
@@ -230,6 +237,9 @@ def main():
     summary["review_completed"]=sum(bool(x["diagnostics"].get("model_shape",{}).get("review_completed")) for x in results)
     summary["review_errors"]=dict(Counter(x["diagnostics"]["model_shape"]["review_error"] for x in results if x["diagnostics"].get("model_shape",{}).get("review_error")))
     summary["quick"]=a.quick
+    summary["summary_check"]=a.summary_check
+    summary["content_requested_cases"]=[x["case"] for x in results if x["diagnostics"].get("model_shape",{}).get("content_requested")]
+    summary["content_answer_cases"]=[x["case"] for x in results if x["diagnostics"].get("model_shape",{}).get("content_requested") and x["answer_mode"] in ("ANSWER","PARTIAL_ANSWER") and x["status"]=="CITED_TEXT_UNVERIFIED"]
     summary["rejection_reasons"]=dict(Counter(x["diagnostics"].get("reason") for x in results if x["status"]=="ANSWER_UNAVAILABLE"))
     summary["retrieval_source_metrics"]=dict(gold_pairs=sum(len(gold[x["case"]]) for x in pos), retrieved_gold_pairs=sum(len(set(x["diagnostics"].get("retrieval_ids",[]))&gold[x["case"]]) for x in pos),retrieval_ids_available=sum("retrieval_ids" in x["diagnostics"] for x in pos))
     refs=reference_docs(set().union(*(gold[x["case"]] for x in pos)))
