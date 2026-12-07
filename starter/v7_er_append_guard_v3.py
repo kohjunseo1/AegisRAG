@@ -543,6 +543,34 @@ def run(a):
     payload=json.loads(J.locate_payload(a.data).read_text())
     need(payload["base_revision"]==J.REV and payload["source_revision"]==E.REV,"PINNED_PAYLOAD")
     rows,key,ready=J.read_detected(a.documents)
+    approved=None
+    if a.approved_plan:
+        from .v7_review_registry import committed_snapshot,source_index,prior_tuple
+        from .v7_document_review import safe_spans
+        from .v7_acl_runtime import target_guard
+        import psycopg
+        plan=json.loads(a.approved_plan.read_text())
+        doc=plan["doc_id"];states_before=pending_scope()
+        states={d:(r,st) for d,r,st in states_before}
+        need(states.get(doc)==(plan["source_hash"],"REVIEW_REQUIRED"),"APPROVED_PLAN_SOURCE")
+        base_snap=json.loads(a.prior.read_text());base_ready=source_index(base_snap)
+        env=target_guard()
+        with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",user="migration_user",
+                             password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+            need(dict(cur.fetchall())==ready,"APPROVED_READY_DRIFT")
+            prior_snap=committed_snapshot(cur,base_snap,rows,key,ready)
+        need(prior_snap["snapshot_revision"]==plan["previous_revision"],"APPROVED_PRIOR_DRIFT")
+        source=[json.loads(line) for line in a.documents.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        texts=[x["text"] for x in source if str(x["id"])==doc]
+        need(len(texts)==1 and hashlib.sha256(texts[0].encode()).hexdigest()==plan["source_hash"],"APPROVED_TEXT_DRIFT")
+        typed=safe_spans(plan["typed"],len(texts[0]),typed=True)
+        need(typed==plan["typed"],"APPROVED_SPAN_DRIFT")
+        new=(doc,texts[0],[dict(label=e["label"],start=e["start"],end=e["end"]) for e in typed])
+        approved=(plan,base_snap,prior_snap,list(rows),new,states_before)
+        rows=[r for r in rows if r[0] in base_ready]
+        ready=base_ready
     if a.bundle is None:a.bundle=locate_review_bundle(ready)
     bundle=json.loads(a.bundle.read_text())
     need(bundle["schema"]=="v7_a187_comparison_v1" and bundle["document_hashes"]==ready and
@@ -553,7 +581,11 @@ def run(a):
     def token(_,lab,val):return make_hmac_token(key,lab,val)
     own=team_source(False);t4=E.team4_source(J.AUDIT/"source_cache/team4"/E.REV,False)
     from .v7_homonym_audit import audit
-    if a.review_preflight:
+    if approved is not None:
+        _,_,_,current_rows,new,_=approved
+        extra=[r for r in current_rows if r[0] not in ready]+[new]
+        expected={}
+    elif a.review_preflight:
         states_before=pending_scope()
         extra=real_review_rows(a,ready,states_before)
         expected={}
@@ -625,6 +657,18 @@ def run(a):
             emit("V7_APPEND_SCOPE_COMPLETE",scope=label,documents=len(scope),groups=len(gg),
                  pending=len(snap["pending"]),f2_recomputed=False,graph_recomputed=True)
             return gg,ll,dd["attrs"],names,profiles,snap
+        if approved is not None:
+            plan,base_snap,prior_snap,current_rows,new,states_before=approved
+            base=infer(rows,"baseline")
+            need(base_snap==base[-1],"PRIOR_SNAPSHOT_DRIFT")
+            prev=prior_tuple(prior_snap,current_rows,key)
+            nxt=infer(fullrows,"approved_append",prev)
+            checks=validate_append_candidate(key,fullrows,prev,nxt)
+            need(pending_scope()==states_before,"REVIEW_DB_STATE_CHANGED")
+            atomic_json(a.out,dict(plan=plan,snapshot=nxt[-1],checks=checks,
+                                   db_writes=False,target_gold_read=False))
+            emit("V7_APPROVED_APPEND_RESULT",**checks)
+            return
         if a.review_preflight:
             base=infer(rows,"baseline")
             prior=json.loads(a.prior.read_text())
@@ -782,6 +826,7 @@ def main():
     p.add_argument("--score-cache",type=Path,default=audit/"e2e_runtime/incremental_f2_scores_v1.json")
     p.add_argument("--out",type=Path)
     p.add_argument("--review-preflight",action="store_true")
+    p.add_argument("--approved-plan",type=Path)
     p.add_argument("--model-dir",type=Path)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=8)
     p.add_argument("--reference",type=Path)
@@ -789,8 +834,10 @@ def main():
     p.add_argument("--shadow-db",action="store_true")
     a=p.parse_args();self_test();guard_self_test();partial_self_test()
     if a.self_test:return
+    need(not(a.review_preflight and a.approved_plan),"REVIEW_MODE_CONFLICT")
+    if a.approved_plan:need(a.out is not None and a.approved_plan.resolve().is_relative_to(audit.resolve()) and a.out.resolve()!=a.approved_plan.resolve(),"APPROVED_PLAN_PATH")
     if a.out is None:a.out=audit/"e2e_runtime"/("v7_real_review_append_preflight.json" if a.review_preflight else "v7_er_append_guard_v3.json")
-    need((a.bundle is not None or a.review_preflight) and all(x.resolve().is_relative_to(audit.resolve()) for x in (a.bundle,a.out,a.score_cache,a.prior) if x is not None)
+    need((a.bundle is not None or a.review_preflight or a.approved_plan is not None) and all(x.resolve().is_relative_to(audit.resolve()) for x in (a.bundle,a.out,a.score_cache,a.prior) if x is not None)
          and a.out.resolve() not in {x.resolve() for x in (a.bundle,a.score_cache,a.prior) if x is not None}
          and 1<=a.threads<=8 and a.batch>0,"ARGS")
     os.umask(0o077);a.allow_download=False

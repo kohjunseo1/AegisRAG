@@ -91,12 +91,12 @@ def preload():
     else:CALL=None
     RUNTIME=rt
     TURNS.clear()
-    # Reuse resident detector in existing team review detail route. Approval
-    # stays disabled until append registry and runtime refresh are integrated.
+    # Reuse resident detector in existing team review detail route. Explicit
+    # opt-in is required for transactional review append.
     old.MODELS=dict(detector=rt["detector"],dense=rt["dense"],source=old.source_hashes())
     old.LOCK=LOCK
     emit("V7_FINAL_UI_READY",documents=len(rt["ready"]),hcx=CALL is not None,
-        synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=True,db_writes=False)
+        synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=not(os.getenv("AEGIS_V7_REVIEW_APPEND")=="1" and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),db_writes=False)
 
 def access(request,rt,principal=None,*,details=False):
     from fastapi import HTTPException
@@ -232,9 +232,9 @@ def restore_final(request,root,rt,state,payload,out,bindings,response):
         response.update(restored={},document_restored={},restored_documents=[],restore_authorized=False,answer_restore_authorized=False,restore_status="RESTORE_NOT_RELEASED")
 
 def chat(request,text,conversation_id=None):
-    require(RUNTIME is not None,"FINAL_UI_NOT_READY")
-    root=RUNTIME
     with LOCK:
+        require(RUNTIME is not None,"FINAL_UI_NOT_READY")
+        root=RUNTIME
         state=access(request,root,details=True)
         principal=state["user_id"]
         if not state["allowed"]:return old.empty("NO_RETRIEVAL")

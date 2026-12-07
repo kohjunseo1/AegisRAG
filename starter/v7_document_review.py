@@ -313,8 +313,9 @@ def approve(body:Approve,request:Request):
     raw,source=source_rows()
     with connection() as c:
         authorize(request,c);pending_row(c,body.doc_id,source)
-    if os.getenv("AEGIS_V7_FINAL_UI")=="1":
-        raise HTTPException(409,"현재 최신 엔진 검증 중입니다. 인물사전 증분 갱신을 연결하기 전까지 승인 적재는 비활성화됩니다.")
+    final_mode=os.getenv("AEGIS_V7_FINAL_UI")=="1"
+    if final_mode and os.getenv("AEGIS_V7_REVIEW_APPEND")!="1":
+        raise HTTPException(409,"최신 엔진의 증분 승인 설정이 비활성화되어 있습니다.")
     if os.getenv("AEGIS_V7_AUTO_REVIEW","0")!="1":
         raise HTTPException(503,"합성 자동 적재 설정이 비활성화되어 있습니다.")
     if not body.confirmed or body.source_hash!=source.get(body.doc_id):
@@ -324,13 +325,26 @@ def approve(body:Approve,request:Request):
         text=raw[doc]["text"]
         extra=[]
         # No database writes occur during validation or embedding.
-        with ui.LOCK:
+        from contextlib import nullcontext
+        from . import v7_final_ui_preview as final,v7_chat_history as history
+        # Match history -> final lock order. No query can see a partially
+        # published runtime while the approval transaction is in flight.
+        with (history.LOCK if final_mode else nullcontext()),ui.LOCK:
             need(ui.MODELS is not None,"REVIEW_MODELS_NOT_READY")
+            root=final.RUNTIME if final_mode else None
+            if final_mode:
+                need(root is not None,"REVIEW_FINAL_NOT_READY")
+                root["verify_current"]()
             original,masks,events=detector_protection(text,ui.MODELS["detector"])
             typed,excluded=review_choices(text,original,masks,events,body.choices)
             _,chunks,mapping,mentions=prepare_document(doc,raw[doc],typed,extra,ui.MODELS["detector"],key,excluded=excluded)
             chunk=chunks[0]
             vector=ui.MODELS["dense"].encode([plain(chunk[4])],"review_document")[0]
+            append_record={}
+            if final_mode:
+                from .v7_review_registry import candidate_for_approval,committed_snapshot,FIELD
+                snap,detected=candidate_for_approval(root,doc,text,typed)
+                append_record[FIELD]=dict(previous_revision=root["snapshot"]["snapshot_revision"],snapshot=snap)
             # Deliberately isolated maintenance connection, never a generic
             # SQL endpoint; production needs a separate scoped writer role.
             with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
@@ -343,17 +357,31 @@ def approve(body:Approve,request:Request):
                 need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
                 cur.execute("SELECT status,key_fingerprint FROM auth.data_version WHERE version='v1'")
                 need(cur.fetchall()==[("BUILDING",fingerprint(config.HMAC_KEY))],"VERSION_GUARD")
-                audit_storage(cur,raw,source)
+                before=audit_storage(cur,raw,source)
+                if final_mode:
+                    need(before["ready"]==len(root["ready"]),"REVIEW_READY_COUNT_DRIFT")
+                    cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+                    need(dict(cur.fetchall())==root["ready"],"REVIEW_READY_SCOPE_DRIFT")
+                    need(committed_snapshot(cur,root["base_snapshot"],root["detected"],key,root["ready"])==root["snapshot"],"REVIEW_PRIOR_CAS")
                 cur.execute("SELECT privacy_status,source_hash FROM rag.document_info WHERE document_id=%s FOR UPDATE",(doc,))
                 need(cur.fetchall()==[("REVIEW_REQUIRED",source[doc])],"REVIEW_STATE_CHANGED")
                 cur.execute("""INSERT INTO auth.permission_change_log
                     (actor_user_id,target_role_code,action,reason,after_value)
                     VALUES (%s,'ADMIN',%s,%s,%s) RETURNING log_id""",
                     (user["user_id"],APPROVAL,"원문 전체 및 보호 범위 검토 완료",
-                    Jsonb(dict(doc_id=doc,source_hash=body.source_hash,typed=typed,extra_masks=extra,excluded=excluded,choices=body.choices,confirmed=True))))
+                    Jsonb(dict(doc_id=doc,source_hash=body.source_hash,typed=typed,extra_masks=extra,excluded=excluded,choices=body.choices,confirmed=True,**append_record))))
                 approval_id=cur.fetchone()[0]
                 persist_prepared(cur,doc,chunk,mapping,mentions,vector,approval_id,raw,source,key)
-            # Commit completed: next chat loads the fresh DB scope.
+                if final_mode:
+                    # Validate/build before commit; any exception rolls back
+                    # approval audit, chunks, mentions and token map together.
+                    from .v7_final_live_smoke import refresh_append
+                    replacement=refresh_append(root,cur,snap,detected)
+            # The connection context committed successfully. Publish only now.
+            if final_mode:
+                final.RUNTIME=replacement
+                final.TURNS.clear()
+                print("V7_REVIEW_RUNTIME_PUBLISHED",len(replacement["ready"]),flush=True)
     except HTTPException:
         raise
     except Exception as e:

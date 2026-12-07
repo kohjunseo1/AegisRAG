@@ -27,8 +27,9 @@ def load_runtime(a):
     env=dotenv_values(Path.cwd()/'.env');require(Path.cwd().name=='privacy-rag-e2e' and config.DB_HOST==env.get('DB_HOST')=='127.0.0.1' and config.DB_PORT==5545 and env.get('DB_PORT')=='5545' and config.DB_NAME==env.get('POSTGRES_DB')=='aegisrag_v7_e2e' and config.DATA_VERSION=='v1' and config.EMBED_DIM==1024,'DB_TARGET_GUARD');key=bytes.fromhex(config.HMAC_KEY);require(len(key)==32 and config.HMAC_KEY==env.get('HMAC_KEY'),'KEY_GUARD')
     from . import v7_reer_eval as V
     require(V.sha(a.documents)==V.DOC_SHA,'DOCUMENT_HASH')
-    detected,dk,ready=V.read_detected(a.documents);require(dk==key and len(ready)==185,'READY_SCOPE')
-    t0=time.perf_counter();registry=Registry(json.loads(a.snapshot.read_text()),detected,key,ready);registry_init=time.perf_counter()-t0
+    detected,dk,ready=V.read_detected(a.documents);require(dk==key,'READY_SCOPE')
+    from .v7_review_registry import committed_snapshot
+    base_snapshot=json.loads(a.snapshot.read_text())
     def connect():return psycopg.connect(host='127.0.0.1',port=5545,dbname='aegisrag_v7_e2e',user='migration_user',password=env['MIGRATION_PASSWORD'],connect_timeout=5)
     def guard(cur):
         cur.execute('SELECT version_num FROM public.alembic_version');require(cur.fetchall()==[('0008',)],'MIGRATION_GUARD');cur.execute("SELECT status FROM auth.data_version WHERE version='v1'");require(cur.fetchall()==[('BUILDING',)],'NOT_BUILDING')
@@ -39,6 +40,8 @@ def load_runtime(a):
         guard(cur)
         cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
         require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
+        snap=committed_snapshot(cur,base_snapshot,detected,key,ready)
+        registry=Registry(snap,detected,key,ready,allow_append_preflight=True)
         status_counts=review_audit(cur,ready)
         rows=read(cur);allowed={r[1] for r in rows};require(allowed==set(ready),"A187_READY_SCOPE")
         ts=sorted({t for r in rows for t in r[4] if not t.startswith('region_v1_')})
@@ -72,7 +75,6 @@ def load_runtime(a):
     pv,passage_cache_hit=cached_vectors(dense,[v[0] for v in passages],"passage",a.embedding_cache);passage_init=time.perf_counter()-t0
     ce=LocalCE(a.batch,a.threads)
     from .v7_evidence_gate_lab import occurrence_index
-    snap=json.loads(a.snapshot.read_text())
     ordered=[(d,raw,sorted(es,key=lambda e:(e["start"],e["end"]))) for d,raw,es in detected]
     mentions,attrs=occurrence_index(snap,ordered,key,ready)
     for d,raw,es in ordered:
@@ -84,12 +86,77 @@ def load_runtime(a):
             guard(cur)
             cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
             require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
+            require(committed_snapshot(cur,base_snapshot,detected,key,ready)==snap,"DB_REGISTRY_DRIFT")
             require(read(cur)==rows,"DB_CHUNK_DRIFT")
             cur.execute('SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)',(ts,))
             require({t:(l,n) for t,l,n in cur.fetchall()}==mapping,"DB_MAPPING_DRIFT")
     return dict(detector=detector,Capture=Capture,registry=registry,corpus=corpus,key=key,
         ready=ready,allowed=allowed,mapping=mapping,mentions=mentions,attrs=attrs,rows=rows,
-        dids=dids,kiwi=kiwi,lex=lex,dense=dense,dv=dv,pv=pv,passages=passages,indices=indices,ce=ce,verify_current=verify_current,env=env)
+        dids=dids,kiwi=kiwi,lex=lex,dense=dense,dv=dv,pv=pv,passages=passages,indices=indices,ce=ce,verify_current=verify_current,env=env,
+        detected=detected,snapshot=snap,base_snapshot=base_snapshot,connect=connect,guard=guard,read=read)
+
+
+def refresh_append(root,cur,snapshot,detected):
+    """Build the full replacement index before the transaction commits.
+    Reuse immutable existing vectors; embed only the new document/passages.
+    Nothing is published here.
+    """
+    import numpy as np
+    from .v7_review_registry import committed_snapshot,source_index
+    from .v7_evidence_gate_lab import occurrence_index
+    key=root["key"];ready=source_index(snapshot);allowed=set(ready)
+    root["guard"](cur)
+    cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+    require(dict(cur.fetchall())==ready,"APPEND_DB_READY_DRIFT")
+    require(committed_snapshot(cur,root["base_snapshot"],detected,key,ready)==snapshot,"APPEND_DB_REGISTRY_DRIFT")
+    registry=Registry(snapshot,detected,key,ready,allow_append_preflight=True)
+    rows=root["read"](cur)
+    require([r for r in rows if r[1] in root["allowed"]]==root["rows"],"APPEND_OLD_CHUNK_DRIFT")
+    ts=sorted({t for r in rows for t in r[4] if not t.startswith("region_v1_")})
+    cur.execute("SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)",(ts,))
+    mapping={t:(l,n) for t,l,n in cur.fetchall()}
+    require(set(mapping)==set(ts) and all(mapping.get(t)==v for t,v in root["mapping"].items()),"APPEND_MAPPING_DRIFT")
+    bydoc=defaultdict(set)
+    for _,d,_,_,tokens in rows:bydoc[d].update(t for t in tokens if not t.startswith("region_v1_"))
+    require({r[1] for r in rows}==allowed and all(registry.doc_tokens[d]==bydoc[d] for d in allowed),"APPEND_TOKEN_DRIFT")
+    corpus=Corpus(rows,mapping,registry.group_rows,key,allowed)
+    supplement_regions(corpus,detected,ready,key)
+    ordered=[(d,t,sorted(es,key=lambda e:(e["start"],e["end"]))) for d,t,es in detected]
+    mentions,attrs=occurrence_index(snapshot,ordered,key,ready)
+    for d,t,es in ordered:
+        expected=[make_hmac_token(key,e["label"],t[e["start"]:e["end"]])[0] for e in es]
+        require(A.TOKEN.findall(corpus.text[d])==expected,"APPEND_TOKEN_ORDER_DRIFT")
+    dids=sorted(corpus.plain);new=[d for d in dids if d not in root["allowed"]]
+    require(len(new)==1 and root["allowed"]<=allowed,"APPEND_RUNTIME_SCOPE")
+    dense=root["dense"];kiwi=root["kiwi"]
+    new_dv=dense.encode([corpus.plain[d] for d in new],"append_document")
+    dv_map={d:root["dv"][i] for i,d in enumerate(root["dids"])}
+    dv_map.update(zip(new,new_dv))
+    passages=[];indices={};pvec=[]
+    for d in dids:
+        views=passage_views(corpus.text[d],mapping)
+        indices[d]=list(range(len(passages),len(passages)+len(views)));passages.extend(views)
+        if d in root["allowed"]:
+            prior=root["indices"][d]
+            require(views==[root["passages"][i] for i in prior],"APPEND_OLD_PASSAGE_DRIFT")
+            pvec.extend(root["pv"][prior])
+        else:pvec.extend(dense.encode([v[0] for v in views],"append_passage"))
+    lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids})
+    dv=np.stack([dv_map[d] for d in dids]);pv=np.stack(pvec)
+    def verify_current():
+        with root["connect"]() as conn,conn.cursor() as c:
+            c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            root["guard"](c)
+            c.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+            require(dict(c.fetchall())==ready,"DB_READY_DRIFT")
+            require(committed_snapshot(c,root["base_snapshot"],detected,key,ready)==snapshot,"DB_REGISTRY_DRIFT")
+            require(root["read"](c)==rows,"DB_CHUNK_DRIFT")
+            c.execute("SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)",(ts,))
+            require({t:(l,n) for t,l,n in c.fetchall()}==mapping,"DB_MAPPING_DRIFT")
+    return dict(root,registry=registry,corpus=corpus,ready=ready,allowed=allowed,mapping=mapping,
+                mentions=mentions,attrs=attrs,rows=rows,dids=dids,lex=lex,dv=dv,pv=pv,passages=passages,
+                indices=indices,verify_current=verify_current,detected=detected,snapshot=snapshot)
+
 
 def scoped_runtime(rt,allowed):
     """Build the authorized corpus before retrieval, reuse resident vectors."""
