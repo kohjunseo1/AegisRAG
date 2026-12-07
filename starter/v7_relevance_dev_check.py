@@ -60,6 +60,7 @@ def main():
     p.add_argument("--queries",type=Path,default=root/"holdout_retrieval_queries.jsonl")
     p.add_argument("--gold",type=Path,default=root/"holdout_retrieval_queries_gold.jsonl")
     p.add_argument("--reference",type=Path,help="Previous Final V3 JSON evaluation report (optional)")
+    p.add_argument("--selection-ab",action="store_true",help="Reuse scores for selection and name rank ablations")
     p.add_argument("--name-ab",action="store_true",help="Compare name-route CE depth and original 185-document scope")
     p.add_argument("--snapshot",type=Path,default=Path.home()/"aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json")
     p.add_argument("--model-dir",type=Path)
@@ -69,6 +70,11 @@ def main():
     t=time.perf_counter();rt=load_runtime(a)
     original=set(read_source(a.documents));require(len(original)==187 and original<=rt["allowed"],"DEV_SCOPE")
     rt=scoped_runtime(rt,original)
+    require(not(a.name_ab and a.selection_ab),"CHOOSE_ONE_ABLATION")
+    rt["selection_ab"]=a.selection_ab
+    if a.selection_ab:
+        from .v7_selection_ab import self_test
+        self_test()
     qs=[]
     for line in a.queries.read_text(encoding="utf-8-sig").splitlines():
         if not line.strip():continue
@@ -140,6 +146,13 @@ def main():
                      previous_route=old[q].get("route"),previous_top5=prev[q][key][:5],
                      current_top5=results[q].get(key,[])[:5],gold_ids=sorted(gold[q]))
     else:emit("V7_RELEVANCE_REFERENCE_NOT_FOUND",optional=True)
+    if a.selection_ab:
+        from .v7_selection_ab import report
+        report(results,neg,gold,metrics)
+        emit("V7_RELEVANCE_DEV_COMPLETE",db_writes=False,holdout2_accessed=False,
+             baseline_negative_rejected=sum(x["candidate_count"]==0 for x in neg.values()),
+             negatives=len(neg),seconds=round(time.perf_counter()-t,3))
+        return
     base_neg={q for q,x in neg.items() if x["candidate_count"]==0}
     for bm in (True,False):
         for d in (.35,.4,.45,.5):

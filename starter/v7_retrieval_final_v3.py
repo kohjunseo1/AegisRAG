@@ -427,8 +427,8 @@ def clear_gap(pool,values,minimum,ratio=3.0):
     if gaps[idx]<minimum or gaps[idx]<ratio*max(background,1e-9):return set()
     return set(order[idx+1:])
 
-def provisional_selection(rank,ds,cond,expected,route):
-    selected=shortlist(rank,ds,cond,expected,route,.30,.08,"direct")
+def provisional_selection(rank,ds,cond,expected,route,*,absolute=.30,delta=.08):
+    selected=shortlist(rank,ds,cond,expected,route,absolute,delta,"direct")
     if selected or not rank:return selected,False
     tier=max(cond(d) for d in rank)
     if not any(tier):return [],False
@@ -436,7 +436,7 @@ def provisional_selection(rank,ds,cond,expected,route):
     if not pool:return [],False
     if route=="address" and tier[1]>0:return pool,True
     best=max(ds[d] for d in pool)
-    chosen=[d for d in pool if ds[d]>=.30 and ds[d]>=best-.08]
+    chosen=[d for d in pool if ds[d]>=absolute and ds[d]>=best-delta]
     return chosen,bool(chosen)
 
 def boundaries(pool,ds,logits,route,provisional):
@@ -467,7 +467,7 @@ def extra_test():
 
 
 
-def rescue_top1(rank,chosen,cond,expected,ps,provisional,cap=20):
+def rescue_top1(rank,chosen,cond,expected,ps,provisional,cap=20,*,absolute=.30,delta=.08):
     # Keep the independently ranked first candidate only if passage evidence
     # also satisfies the existing absolute/relative criteria. No forced result.
     if provisional or not chosen or not rank or len(chosen)>=cap:return list(chosen),None
@@ -476,7 +476,7 @@ def rescue_top1(rank,chosen,cond,expected,ps,provisional,cap=20):
     eligible=[x for x in rank if cond(x)==expected]
     if not eligible:return list(chosen),None
     best=max(ps[x] for x in eligible)
-    if ps[d]<.30 or ps[d]<best-.08:return list(chosen),None
+    if ps[d]<absolute or ps[d]<best-delta:return list(chosen),None
     wanted=set(chosen)|{d}
     return [x for x in rank if x in wanted],d
 

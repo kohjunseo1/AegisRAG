@@ -365,12 +365,18 @@ def query_packet(text,rt):
     payload["query_placeholders"]=[dict(alias=v,label=l) for v,l in qmeta.values()]
     payload=A.graph_payload(payload,mentions,attrs,registry,decision,qmeta)
     phase("evidence_and_payload")
+    # Reuse identical scores for offline selection/ranking ablations only.
+    ab={}
+    if rt.get("selection_ab",False):
+        from .v7_selection_ab import variants
+        ab=variants(route,result,ds,cond,expected,ps if use_passage else None,
+            prior if use_passage else None,prefix,logits,chosen,signals)
     # Shadow diagnostics only: do not affect selection or disclosure decisions.
     relevance_preview=[dict(document_id=d,dense=round(ds[d],6),bm25=round(kl.get(d,0.),6),
         ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
     return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview,
         ranked_ids=list(result),selected_ids=list(chosen),relevance_signals=signals,
-        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix))
+        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab)
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified
