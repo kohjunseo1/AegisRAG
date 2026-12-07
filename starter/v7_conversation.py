@@ -7,6 +7,9 @@ ID=re.compile(r"[A-Za-z0-9_-]{16,80}\Z")
 RETRY=re.compile(r"(?:이제\s*)?(?:다시|한\s*번\s*더)\s*(?:검색|조회|알려|보여|확인|답변)(?:해)?(?:\s*(?:줘|주세요|봐|줄래))?\s*[?.!]*\Z")
 DETAIL=re.compile(r"(?:그\s*(?:건|고객|기록|문서)(?:의|은|는)?\s*)?(?:적용일|승인일|처리일|접수일|신청일|발급일|날짜|(?:처리|심사|진행|업무|접수|조치|신청|검토)\s*(?:상태|결과)|결과|상태|승인\s*여부|변경\s*한도|기존\s*한도|금액|연회비(?:\s*문의)?)(?:은|는|이|가|도)?\s*(?:언제(?:야|인가요)?|얼마(?:야|인가요)?|어떻게\s*됐(?:어|나요)|뭐(?:야|예요)|알려\s*(?:줘|주세요)|어때|[?])?\s*[?.!]*\Z")
 
+# Explicit source-bound summary follow-ups, not arbitrary conversation history.
+# Existing DETAIL predicates remain unchanged.
+DETAIL=re.compile(r"(?:"+DETAIL.pattern.removesuffix(r"\Z")+r"|(?:그|해당|위의?)\s*(?:문서(?:들)?|기록(?:들)?|보고서(?:들)?)(?:의)?\s*(?:주요\s*)?내용(?:을|를)?\s*(?:요약|정리)\s*해\s*(?:줘|주세요|줄래요?)\s*[?.!]*\Z)\Z")
 
 # These are schema-level field names, not dataset-specific business rules.
 PRIVACY_FIELDS={"이름":"person","성명":"person","실명":"person","전화번호":"phone",

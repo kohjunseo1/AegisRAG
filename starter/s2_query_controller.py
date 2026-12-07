@@ -92,6 +92,7 @@ def region_recovery(text,typed,meta,key,lookup,region_lookup):
     a,b,path=paths[0];k=_key(key,path)
     if not region_lookup(k) or has_address_detail(text[b:]):return None
     events=meta["review_events"]
+    if not isinstance(events,list) or any(not isinstance(e,dict) or type(e.get("start")) is not int or type(e.get("end")) is not int for e in events):return None
     if any(e.get("label")!="address" or not a<=e["start"]<e["end"]<=b for e in events):return None
     within=[e for e in typed if overlaps(a,b,e)]
     if any(e["label"]!="address" or not a<=e["start"]<e["end"]<=b for e in within):return None
@@ -206,8 +207,9 @@ def self_test():
     # A typed region and its review fragment may be converted only to an
     # existing regional key; a detailed address is never broadened.
     e=dict(start=0,end=6,label="address")
-    assert region_recovery(text,[e],meta([e],[e],[ev]),key,lambda _:False,lambda x:x==k).region_keys==(k,)
-    assert region_recovery(text+"",[],m,key,lambda _:False,lambda _:False) is None
+    assert region_recovery(text,[e],meta([e],[e],ev),key,lambda _:False,lambda x:x==k).region_keys==(k,)
+    assert region_recovery(text,[e],meta([e],[e],[ev]),key,lambda _:False,lambda x:x==k) is None
+    assert region_recovery(text,[],m,key,lambda _:False,lambda _:False) is None
     detail="서울 강남구 가상로 25 상담 사례"
     assert region_recovery(detail,[],m,key,lambda _:False,lambda x:x==k) is None
     print("QUERY_CONTROLLER_SELF_TEST_PASS",flush=True)

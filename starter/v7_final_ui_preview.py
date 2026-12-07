@@ -582,6 +582,8 @@ def self_test():
     require(resolve_turn("가상연 고객 심사 결과",pending,names)[0]=="NEW_TOPIC","TURN_NEW_SUBJECT")
     prior=dict(payload=p,aliases={"[[P1]]","[[A1]]"},sources={"D"})
     require(resolve_turn("적용일은 언제야?",prior,names)[0]=="DETAIL","TURN_DETAIL")
+    require(resolve_turn("그 문서의 내용을 요약해 주세요.",prior,names)[0]=="DETAIL","TURN_SUMMARY_DETAIL")
+    require(resolve_turn("그 문서의 내용을 요약해 주세요.",None,names)[0]=="NO_CONTEXT","TURN_SUMMARY_NO_CONTEXT")
     require(resolve_turn("담당자는?",prior,names)[0]=="DETAIL","TURN_ROLE")
     require(resolve_turn("그 사람 전화번호도 알려줘",prior,names)[0]=="PRIVATE_DETAIL","TURN_PRIVACY")
     require(resolve_turn("적용일은 언제야?",None,names)[0]=="NO_CONTEXT","TURN_NO_CONTEXT")

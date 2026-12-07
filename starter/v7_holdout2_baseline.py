@@ -127,7 +127,8 @@ def retrieve(a,d):
                 row=dict(qid=r["qid"],ranked_doc_ids=ranked,selected_doc_ids=selected,
                     evidence_doc_ids=[x["document_id"] for x in payload["documents"]],
                     identity_state=payload["identity_state"],route=diag.get("route"),
-                    ce_pairs=diag.get("ce_pairs",0),seconds=time.perf_counter()-t,error=None)
+                    ce_pairs=diag.get("ce_pairs",0),query_gate_reason=diag.get("query_gate_reason"),
+                    phase_seconds=diag.get("phase_seconds",{}),seconds=time.perf_counter()-t,error=None)
             except Exception as e:
                 row=dict(qid=r["qid"],ranked_doc_ids=[],selected_doc_ids=[],evidence_doc_ids=[],
                     identity_state="ERROR",route=None,ce_pairs=0,seconds=time.perf_counter()-t,error=type(e).__name__)

@@ -291,7 +291,7 @@ def query_packet(text,rt):
     dec=from_detector(text,cap,key=key,lookup=corpus.index.__contains__,region_lookup=corpus.regions.__contains__)
     phase("query_detection_gate")
     if dec.output is None or dec.status not in ("SEARCH_READY","RECOVERED_LOCAL"):
-        return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0)
+        return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0,query_gate_reason=dec.reason,phase_seconds=timings)
     require(dec.external_transfer_approved is False,"QUERY_EGRESS")
     manifest=dec.output.safe_token_manifest
     names=list(dict.fromkeys(canonicalize("person",text[e["start"]:e["end"]]) for e in manifest if e["label"]=="person"))
@@ -397,7 +397,7 @@ def query_packet(text,rt):
         ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
     return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview,
         ranked_ids=list(result),selected_ids=list(chosen),relevance_signals=signals,
-        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab)
+        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab,query_gate_reason=dec.reason)
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified
