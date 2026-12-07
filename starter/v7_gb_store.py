@@ -22,7 +22,8 @@ MAGIC=b"AEGIS_V7_GB_V1\n"
 MAX_BYTES=128*1024*1024
 EXPECTED={"training_pairs":4496,"positive_pairs":3141,"feature_count":115,
           "validation_tp":107,"validation_fp":1,"validation_fn":8}
-PACKAGES=("catboost","numpy","scikit-learn","scipy")
+# Keep the existing sklearn/numpy/scipy environment; do not require unrelated ML backends.
+PACKAGES=("numpy","scikit-learn","scipy")
 
 
 def canonical(obj):
@@ -119,6 +120,7 @@ def load(a,key,S):
     fit=decode(data,metadata(a,S),key)
     J.emit("V7_GB_ARTIFACT_LOADED",feature_count=EXPECTED["feature_count"],
            artifact_sha256=hashlib.sha256(data).hexdigest(),training_executed=False,
+           fit_component_types=[type(x).__module__+"."+type(x).__qualname__ for x in fit],
            db_writes=False)
     return fit
 
