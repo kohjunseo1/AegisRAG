@@ -374,6 +374,8 @@ def query_packet(text,rt):
     payload,aliases=A.build_payload(qtext,decision,corpus.text,mentions,attrs,mapping,chosen,[],names,regs,corpus)
     payload["query_placeholders"]=[dict(alias=v,label=l) for v,l in qmeta.values()]
     payload=A.graph_payload(payload,mentions,attrs,registry,decision,qmeta)
+    # Counts only: the locally validated region keys never leave the process.
+    payload["query_region_condition_count"]=len(regs)
     phase("evidence_and_payload")
     # Reuse identical scores for offline selection/ranking ablations only.
     ab={}
