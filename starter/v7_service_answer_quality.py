@@ -127,6 +127,8 @@ def main():
     p.add_argument("--expect-v4",action="store_true")
     p.add_argument("--expect-balanced",action="store_true")
     p.add_argument("--expect-verified",action="store_true",help="Require opt-in second pass in balanced service diagnostics")
+    p.add_argument("--expect-repair-only",action="store_true")
+    p.add_argument("--fresh-positives",action="store_true",help="Exclude the 12 repeated answer-development queries; sample from the other 76 retrieval queries")
     p.add_argument("--quick",action="store_true",help="Nine independent regression probes plus five connected turns")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E and 0<=a.interval<=30,"QUALITY_FLAGS")
@@ -136,7 +138,12 @@ def main():
         require(v and len(set(v))==1,"QUERY_FORMAT");allq.append((row["qid"],v[0]))
     require(len(allq)==len({q for q,_ in allq})==88,"QUALITY_QUERY_SCOPE")
     # Deterministic spread over file order; no relevance labels used to sample.
-    sample=[allq[i*(len(allq)-1)//(a.positive_count-1)] for i in range(a.positive_count)]
+    if a.fresh_positives:
+        require(not a.quick and a.positive_count<=76,"FRESH_POSITIVE_FLAGS")
+        used={allq[i*(len(allq)-1)//11][0] for i in range(12)}
+        pool=[x for x in allq if x[0] not in used]
+    else:pool=allq
+    sample=[pool[i*(len(pool)-1)//(a.positive_count-1)] for i in range(a.positive_count)]
     neg=list(enumerate(NEGATIVES,1)) if a.full_negatives else [(i,NEGATIVES[i-1]) for i in (1,3,8,12,13,14,15,16)]
     plan=[(q,t,"positive") for q,t in sample]+[(f"N{i:02d}",t,"social" if i in (13,14) else "negative") for i,t in neg]+[(f"H{i:02d}",t,"hard_review") for i,t in enumerate(HARD,1)]
     if a.fact_probes or a.quick:plan.extend((q,t,"fact_probe") for q,t,_ in FACT_PROBES)
@@ -212,6 +219,12 @@ def main():
     summary["answer_policy"]=expected or "unspecified"
     if a.expect_verified:
         require(any(x["diagnostics"].get("verification_enabled") is True for x in results) and not any(x["diagnostics"].get("verification_enabled") is False for x in results),"QUALITY_VERIFICATION_MISMATCH")
+    if a.expect_repair_only:
+        modes={x["diagnostics"]["repair_only"] for x in results if "repair_only" in x["diagnostics"]}
+        require(modes=={True},"QUALITY_REPAIR_MODE_MISMATCH")
+        require(not any(x["diagnostics"].get("model_shape",{}).get("review_attempted") and not x["diagnostics"].get("model_shape",{}).get("draft_validation_error") for x in results),"QUALITY_UNEXPECTED_REVIEW")
+    summary["repair_only_expected"]=a.expect_repair_only
+    summary["fresh_positives"]=a.fresh_positives
     summary["verification_expected"]=a.expect_verified
     summary["review_attempted"]=sum(bool(x["diagnostics"].get("model_shape",{}).get("review_attempted")) for x in results)
     summary["review_completed"]=sum(bool(x["diagnostics"].get("model_shape",{}).get("review_completed")) for x in results)

@@ -210,7 +210,7 @@ def needs_review(obj,scoped,checked):
     if checked.get("kind")=="DOCUMENT_LIST" and len(scoped["documents"])==1:return False
     return True
 
-def run(payload,aliases,call,detector,*,review=None):
+def run(payload,aliases,call,detector,*,review=None,repair_only=False):
     from . import v7_final_live_smoke as live
     def finish(out):return live.normalize_display(payload,out)
     state=payload["identity_state"]
@@ -226,12 +226,12 @@ def run(payload,aliases,call,detector,*,review=None):
     scoped,meta=project_documents(payload)
     if not scoped["documents"]:
         return finish(dict(empty("CLARIFY_CONDITIONS","조회 조건을 모두 만족하는 기록을 확인하기 어렵습니다. 업무 범위나 대상을 조금 더 구체적으로 알려주세요.","MODEL_CLARIFICATION","CLARIFY"),model_shape=meta))
-    if review is not None:
-        scoped,nrefs=reference_scope(scoped)
-        meta["reference_conditions"]=nrefs
-        meta["reference_filtered_ids"]=[d["document_id"] for d in scoped["documents"]]
-        if nrefs and not scoped["documents"]:
-            return finish(dict(empty("NO_RELEVANT_EVIDENCE","조회된 업무 문서에서 입력하신 식별번호와 일치하는 기록을 확인하지 못했습니다.","EXACT_REFERENCE_NOT_FOUND","NO_EVIDENCE"),model_shape=meta))
+    # Literal reference matching does not depend on a second model call.
+    scoped,nrefs=reference_scope(scoped)
+    meta["reference_conditions"]=nrefs
+    meta["reference_filtered_ids"]=[d["document_id"] for d in scoped["documents"]]
+    if nrefs and not scoped["documents"]:
+        return finish(dict(empty("NO_RELEVANT_EVIDENCE","조회된 업무 문서에서 입력하신 식별번호와 일치하는 기록을 확인하지 못했습니다.","EXACT_REFERENCE_NOT_FOUND","NO_EVIDENCE"),model_shape=meta))
     if call is None:
         return finish(empty("ANSWER_UNAVAILABLE","현재 자동 답변 서비스를 이용할 수 없습니다.","OFFLINE_ONLY"))
     reason=None
@@ -245,7 +245,10 @@ def run(payload,aliases,call,detector,*,review=None):
             meta["kind"]=obj.get("kind") if type(obj) is dict and obj.get("kind") in KINDS else "INVALID"
             out=validate(obj,scoped,detector)
     except Exception as e:reason=error(e)
-    if review is not None and obj is not None and needs_review(obj,scoped,out):
+    # In repair-only mode never overwrite a valid draft with an independent
+    # generation. A rejected draft is never returned; any replacement must
+    # pass the original validator, including output protection.
+    if review is not None and obj is not None and (out is None if repair_only else needs_review(obj,scoped,out)):
         meta["review_attempted"]=True
         meta["draft_kind"]=out.get("kind") if out else meta.get("kind")
         meta["draft_source_ids"]=out.get("source_ids",[]) if out else []
