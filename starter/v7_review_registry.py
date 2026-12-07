@@ -19,6 +19,9 @@ from .s2_pseudonymizer import make_hmac_token
 
 FIELD="registry_append_v1"
 APPROVAL="V7_DOCUMENT_REVIEW_APPROVE"
+AUTO_ACTION="V7_DOCUMENT_AUTO_INGEST"
+AUTO_PREFIX="auto_gate_validated:"
+AUTO_LOGIN="__v7_auto_ingest_service__"
 
 
 def source_index(snap):
@@ -84,15 +87,22 @@ def committed_snapshot(cur,base,detected,key,ready):
     cur.execute("SELECT document_id,privacy_reason FROM rag.document_info WHERE document_id=ANY(%s) AND privacy_status='READY'",(sorted(extra),))
     approvals=[]
     for d,reason in cur.fetchall():
-        require(isinstance(reason,str) and re.fullmatch(r"manual_review_validated:[0-9]+",reason),"REVIEW_REGISTRY_PROVENANCE")
-        approvals.append((int(reason.split(":")[-1]),d))
-    require({d for _,d in approvals}==extra and len({i for i,_ in approvals})==len(extra),"REVIEW_APPROVAL_COVERAGE")
+        require(isinstance(reason,str) and re.fullmatch(r"(?:manual_review_validated|auto_gate_validated):[0-9]+",reason),"REVIEW_REGISTRY_PROVENANCE")
+        automatic=reason.startswith(AUTO_PREFIX)
+        approvals.append((int(reason.split(":")[-1]),d,automatic))
+    require({d for _,d,_ in approvals}==extra and len({i for i,_,_ in approvals})==len(extra),"REVIEW_APPROVAL_COVERAGE")
     snap=base
-    for log_id,d in sorted(approvals):
-        cur.execute("SELECT after_value FROM auth.permission_change_log WHERE log_id=%s AND action=%s",(log_id,APPROVAL))
+    for log_id,d,automatic in sorted(approvals):
+        cur.execute("SELECT after_value FROM auth.permission_change_log WHERE log_id=%s AND action=%s",(log_id,AUTO_ACTION if automatic else APPROVAL))
         records=cur.fetchall();require(len(records)==1,"REVIEW_REGISTRY_AUDIT")
         row=records[0][0]
-        require(row.get("doc_id")==d and row.get("confirmed") is True and row.get("source_hash")==ready[d]
+        if automatic:
+            require(row.get("confirmed") is False and row.get("automatic") is True
+                and row.get("gate_decision")=="READY_FOR_LOCAL_PSEUDONYMIZATION"
+                and row.get("choices")=={} and row.get("excluded")==[]
+                and row.get("rollback_rehearsal_only") is False,"AUTO_REGISTRY_PROVENANCE")
+        else:require(row.get("confirmed") is True and not row.get("automatic",False),"REVIEW_REGISTRY_APPROVAL_DRIFT")
+        require(row.get("doc_id")==d and row.get("source_hash")==ready[d]
                 and span_keys(row["typed"])==span_keys(bydoc[d][2]),"REVIEW_REGISTRY_APPROVAL_DRIFT")
         append=row.get(FIELD)
         require(isinstance(append,dict) and append.get("previous_revision")==snap["snapshot_revision"],"REVIEW_REGISTRY_CHAIN")

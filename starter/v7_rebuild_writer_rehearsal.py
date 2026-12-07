@@ -22,7 +22,7 @@ from .v7_rebuild_append_preflight import state,identity,seal,DEFAULT_CACHE
 from .v7_rebuild_append_lab import read_scores,rehearse
 from .v7_gb_store import DEFAULT_ARTIFACT,load
 from .v7_raw_ingestion import read_source,load_detector
-from .v7_review_registry import committed_snapshot,source_index,validate_transition,FIELD
+from .v7_review_registry import committed_snapshot,source_index,validate_transition,FIELD,AUTO_ACTION,AUTO_PREFIX,AUTO_LOGIN
 from .v7_retrieval_final_v3 import Dense,Corpus,Registry,plain,passage_views
 from .v7_document_review import (detector_protection,review_items,review_choices,
     prepare_document,APPROVAL,REASON_PREFIX)
@@ -122,11 +122,13 @@ def pending(cur,doc,rev):
 
 
 def write_candidate(cur,doc,rev,typed,choices,excluded,base,snap,chunks,mapping,mentions,
-                    inputs,vectors,meta,old_payload,new_records,key,*,actor_id=None):
+                    inputs,vectors,meta,old_payload,new_records,key,*,actor_id=None,automatic=False):
     from psycopg.types.json import Jsonb
     pending(cur,doc,rev)
+    require(not automatic or (actor_id is not None and not choices and not excluded),"AUTO_WRITER_SCOPE")
     audit=dict(doc_id=doc,source_hash=rev,typed=typed,choices=choices,excluded=excluded,
-        confirmed=True,rollback_rehearsal_only=actor_id is None,extra_masks=[],
+        confirmed=not automatic,rollback_rehearsal_only=actor_id is None,extra_masks=[],
+        **({"automatic":True,"gate_decision":"READY_FOR_LOCAL_PSEUDONYMIZATION"} if automatic else {}),
         **{FIELD:dict(previous_revision=base["snapshot_revision"],snapshot=snap)})
     if actor_id is None:
         # Only the rollback rehearsal can use this locked, transaction-local actor.
@@ -139,6 +141,14 @@ def write_candidate(cur,doc,rev,typed,choices,excluded,base,snap,chunks,mapping,
             action,reason,after_value) OVERRIDING SYSTEM VALUE VALUES (%s,%s,'ADMIN',%s,%s,%s)""",
             (TEST_LOG,TEST_ACTOR,APPROVAL,"ROLLBACK_REHEARSAL_NOT_REAL_APPROVAL",Jsonb(audit)))
         log_id=TEST_LOG
+    elif automatic:
+        cur.execute("""SELECT user_id FROM auth.user_info WHERE user_id=%s AND login_id=%s
+            AND status=\'LOCKED\' AND must_change_password AND NOT can_review_persons FOR UPDATE""",(actor_id,AUTO_LOGIN))
+        require(cur.fetchall()==[(actor_id,)],"AUTO_SERVICE_ACTOR")
+        cur.execute("""INSERT INTO auth.permission_change_log(actor_user_id,target_role_code,
+            action,reason,after_value) VALUES (%s,\'ADMIN\',%s,%s,%s) RETURNING log_id""",
+            (actor_id,AUTO_ACTION,"Privacy Gate 및 독립 잔여 보호 검사 통과",Jsonb(audit)))
+        log_id=cur.fetchone()[0]
     else:
         cur.execute("""SELECT u.user_id FROM auth.user_info u JOIN auth.role_info r USING(role_code)
             WHERE u.user_id=%s AND u.role_code='ADMIN' AND u.status='ACTIVE'
@@ -177,7 +187,7 @@ def write_candidate(cur,doc,rev,typed,choices,excluded,base,snap,chunks,mapping,
     require(cur.rowcount==1,"APPEND_F2_META_UPDATE")
     cur.execute("UPDATE rag.document_info SET privacy_status='READY',privacy_reason=%s,pipeline_version=%s "
                 "WHERE document_id=%s AND privacy_status='REVIEW_REQUIRED' AND source_hash=%s",
-                (REASON_PREFIX+str(log_id),POLICY,doc,rev))
+                ((AUTO_PREFIX if automatic else REASON_PREFIX)+str(log_id),POLICY,doc,rev))
     require(cur.rowcount==1,"APPEND_STATE_UPDATE")
     return combined,sha(data)
 
