@@ -1,6 +1,6 @@
 """Fresh raw-to-initial-index preparation for isolated V7 development.
 No previous target spans, target relation scores, registry, gold, DB writes
-or external calls. Reuses the pinned models and Synth2 training recipe.
+or external calls. Reuses pinned models and a verified persisted GB fit.
 """
 import argparse
 from collections import Counter
@@ -91,7 +91,7 @@ def load_relation_policies(a):
     return validate_locked_policies(json.loads((a.checkpoint/"policies.json").read_text()))
 
 
-def infer_registry(a,rows,key):
+def infer_registry(a,rows,key,*,fit=None):
     import benchmark_a187_finish as Z
     import benchmark_a187_scope as S
     from tools.benchmark_s2_ownership_o4 import refine,nodes_for
@@ -108,7 +108,9 @@ def infer_registry(a,rows,key):
     own=team_source(False);t4=E.team4_source(J.AUDIT/"source_cache/team4"/E.REV,False)
     rev={did:hashlib.sha256(text.encode()).hexdigest() for did,text,_ in rows}
     with threadpool_limits(limits=a.threads):
-        fit=J.train_gb(a,payload,model,own,token,refine,nodes_for,t4,suffix,S)
+        if fit is None:
+            from .v7_gb_store import load
+            fit=load(a,key,S)
         d,b,docs,mapping=J.build(rows,own,t4,token,refine,nodes_for,suffix,model,B)
         emit("V7_RAW_F2_START",documents=len(docs),relation_rows=len(mapping),target_score_cache=False)
         probs=B.score(a,payload,docs) if docs else []
@@ -216,6 +218,8 @@ def main():
     p.add_argument("--documents",type=Path,default=HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
     p.add_argument("--source",type=Path,default=HOME/"Downloads/a187_finish")
     p.add_argument("--data",type=Path)
+    from .v7_gb_store import DEFAULT_ARTIFACT
+    p.add_argument("--gb-artifact",type=Path,default=DEFAULT_ARTIFACT)
     p.add_argument("--checkpoint",type=Path,default=AUDIT/"epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123")
     p.add_argument("--cache",type=Path,default=AUDIT/"epr17/epr18c3_cpu_scores")
     p.add_argument("--root",type=Path,default=AUDIT/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47")
@@ -237,13 +241,17 @@ def main():
     load_relation_policies(a)
     payload_path=J.locate_payload(a.data)
     need((a.checkpoint/"best.safetensors").is_file() and payload_path.is_file(),"RAW_RE_ASSETS")
-    emit("V7_RAW_RELATION_PREFLIGHT_OK")
-    detector=load_detector(a)
-    rows,prepared,excluded,states=detect_source(raw,detector,key)
-    need(rows,"RAW_NO_READY_DOCUMENTS")
-    del detector
     with tempfile.TemporaryDirectory(prefix="v7-raw-inference-") as td:
-        J.install_imports(a.source,Path(td));registry=infer_registry(a,rows,key)
+        J.install_imports(a.source,Path(td))
+        import benchmark_a187_scope as S
+        from .v7_gb_store import load
+        fit=load(a,key,S)
+        emit("V7_RAW_RELATION_PREFLIGHT_OK")
+        detector=load_detector(a)
+        rows,prepared,excluded,states=detect_source(raw,detector,key)
+        need(rows,"RAW_NO_READY_DOCUMENTS")
+        del detector
+        registry=infer_registry(a,rows,key,fit=fit)
     ingestion,counts=storage_plan(raw,prepared,excluded,rows,registry,key)
     need(J.sha(a.documents)==before,"RAW_SOURCE_CHANGED")
     atomic_json(a.out,dict(schema="v7_raw_initial_candidate_v1",source_sha256=before,states=states,
