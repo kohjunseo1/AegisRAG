@@ -51,7 +51,7 @@ def prepare(a,d):
         frozen_algorithm_parent=FROZEN,zip_sha256=digest(a.zip),
         public_sha256=digest(d/FILES[0]),documents=len(rows),blank_documents=sum(not r["text"].strip() for r in rows),
         model_or_threshold_changes=False,db="aegisrag_v7_holdout2",port=5547,
-        name_ce4=True,relevance_gate=True,external_llm=False))
+        name_ce4=True,relevance_gate=True,email_boundary=True,external_llm=False))
     emit("H2_PREPARED",documents=len(rows),blank_documents=sum(not r["text"].strip() for r in rows),run=str(d))
 
 def run_module(d,name,args,logname):

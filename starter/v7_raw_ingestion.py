@@ -258,6 +258,10 @@ def main():
         fit=load(a,key,S)
         emit("V7_RAW_RELATION_PREFLIGHT_OK")
         detector=load_detector(a)
+        if config.V7_HOLDOUT2:
+            # Same existing detector adapter as the final incremental service.
+            from .v7_email_boundary import EmailBoundaryDetector
+            detector=EmailBoundaryDetector(detector)
         predictions=[] if a.predictions is not None else None
         rows,prepared,excluded,states=detect_source(raw,detector,key,prediction_rows=predictions)
         if predictions is not None:
