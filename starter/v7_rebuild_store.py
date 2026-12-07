@@ -24,8 +24,8 @@ from .v7_acl_runtime import target_guard
 HOME=Path.home()
 AUDIT=HOME/"aegis_private_audit"
 HOST="127.0.0.1"
-PORT=5546
-DB="aegisrag_v7_rebuild"
+from . import config
+PORT,DB=(5547,"aegisrag_v7_holdout2") if config.V7_HOLDOUT2 else (5546,"aegisrag_v7_rebuild")
 LOCK=738219461083
 TABLES=("rag.document_info","rag.chunks","vault.person","vault.person_mention","vault.token_map","auth.data_version")
 COL_NAMES=["doc_id","owner_key","role","name_token",*COLS,"source_hash","reason","start_offset","end_offset","mention_token","candidate_group_id","evidence"]

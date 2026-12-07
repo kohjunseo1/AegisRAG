@@ -45,21 +45,26 @@ def load_detector(a):
     return ContextValidatedOnepass(folder)
 
 
-def detect_source(raw,detector,key):
+def detect_source(raw,detector,key,*,prediction_rows=None):
     from .s2_project_projection import project
     from .v7_answer_replay import SECRET
     prepared={};excluded=[];rows=[];states=Counter()
     for i,(did,row) in enumerate(sorted(raw.items()),1):
         text=row["text"]
+        prediction=dict(id=did,entities=[],detector_status="NOT_RUN")
+        if prediction_rows is not None:prediction_rows.append(prediction)
         if SECRET.search(text):
             excluded.append(dict(doc_id=did,status="BLOCKED",reason="secret_guard"))
             states["BLOCKED"]+=1
             continue
         try:typed,meta=detector.detect(text)
         except Exception:
+            prediction["detector_status"]="DETECTOR_FAILED"
             excluded.append(dict(doc_id=did,status="BLOCKED",reason="detector_failed"))
             states["BLOCKED"]+=1
             continue
+        if prediction_rows is not None:
+            prediction.update(entities=[{k:e[k] for k in ("label","start","end")} for e in typed],detector_status="DETECTED")
         result=prepare_from_detection(text,typed,meta,hmac_key=key)
         if result.decision!=READY:
             need(result.decision in ("REVIEW_REQUIRED","BLOCKED"),"RAW_GATE_STATE")
@@ -226,6 +231,7 @@ def main():
     p.add_argument("--cache",type=Path,default=AUDIT/"epr17/epr18c3_cpu_scores")
     p.add_argument("--root",type=Path,default=AUDIT/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47")
     p.add_argument("--model-dir",type=Path);p.add_argument("--out",type=Path)
+    p.add_argument("--predictions",type=Path,help="Holdout2-only local typed offsets; never used by ingestion")
     p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=8)
     a=p.parse_args();self_test()
     if a.self_test:return
@@ -237,6 +243,8 @@ def main():
     from .v7_acl_runtime import target_guard
     from . import config
     target_guard();key=bytes.fromhex(config.HMAC_KEY)
+    if a.predictions is not None:
+        need(config.V7_HOLDOUT2 and a.predictions.resolve().is_relative_to(AUDIT.resolve()) and not a.predictions.exists(),"RAW_PREDICTION_PATH")
     before=J.sha(a.documents);raw=read_source(a.documents)
     emit("V7_RAW_INGESTION_START",documents=len(raw),target_gold_read=False,target_snapshot_read=False,db_writes=False)
     # Fail on incompatible relation assets before the expensive NER pass.
@@ -250,7 +258,13 @@ def main():
         fit=load(a,key,S)
         emit("V7_RAW_RELATION_PREFLIGHT_OK")
         detector=load_detector(a)
-        rows,prepared,excluded,states=detect_source(raw,detector,key)
+        predictions=[] if a.predictions is not None else None
+        rows,prepared,excluded,states=detect_source(raw,detector,key,prediction_rows=predictions)
+        if predictions is not None:
+            from .v7_gb_store import write_new
+            need(len(predictions)==len(raw),"RAW_PREDICTION_COVERAGE")
+            write_new(a.predictions,("".join(json.dumps(r,ensure_ascii=False)+"\n" for r in predictions)).encode())
+            emit("V7_RAW_TYPED_PREDICTIONS_SAVED",documents=len(predictions))
         need(rows,"RAW_NO_READY_DOCUMENTS")
         del detector
         registry=infer_registry(a,rows,key,fit=fit)
