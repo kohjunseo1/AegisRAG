@@ -78,10 +78,16 @@ class Corpus:
 class Registry:
     """Version-scoped group and occurrence index. Unresolved candidates are
     not inherited; a matching group is only a retrieval hint, never authority."""
-    def __init__(self,snap,detected,key,ready):
+    def __init__(self,snap,detected,key,ready,*,allow_append_preflight=False):
         from .v7_er_final_policy import scoped,POLICY
         require(snap["schema"]=="v7_er_candidate_snapshot_v1" and snap["policy"]==POLICY,"REGISTRY_SCHEMA")
-        require("append_policy" not in snap and all(snap[k] is False for k in
+        # Only an explicitly opted-in, non-serving append preflight may read
+        # a candidate append snapshot. Live runtime still rejects it.
+        append_ok="append_policy" not in snap
+        if allow_append_preflight:
+            from .v7_er_append_guard_v3 import APPEND_POLICY
+            append_ok=append_ok or snap.get("append_policy")==APPEND_POLICY
+        require(append_ok and all(snap[k] is False for k in
                 ("restore_authorized","serving_changed","db_writes","identity_ids_persistent","external_transfer_approved")),"REGISTRY_SCOPE")
         payload=dict(snap);revision=payload.pop("snapshot_revision")
         require(scoped(key,"snapshot",payload)==revision,"REGISTRY_HMAC")
