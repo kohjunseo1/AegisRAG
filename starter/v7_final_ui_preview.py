@@ -187,8 +187,10 @@ def preload():
         a.documents=Path.home()/"aegis_private_audit"/"holdout2"/h2run/"holdout2_public.jsonl"
         require(a.documents.is_file(),"H2_UI_SOURCE_MISSING")
         require(os.getenv("AEGIS_V7_AUTO_REVIEW")!="1","H2_UI_REVIEW_READ_ONLY")
-        require(os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1","H2_UI_RESTORE_DISABLED")
-        require(os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1","H2_UI_EXTERNAL_DISABLED")
+        if os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" or os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")=="1":
+            require(config.V7_HOLDOUT2_FINAL and os.getenv("AEGIS_V7_HOLDOUT2_SYNTHETIC_DEMO")=="1","H2_EXPLICIT_SYNTHETIC_DEMO_REQUIRED")
+        # Same authenticated ACL, source bindings, restoration logging and
+        # masked provider packet checks as the existing 5546 preview.
     rt=live.load_runtime(a)
     balanced=os.getenv("AEGIS_V7_ANSWER_BALANCED")=="1"
     v4_enabled=os.getenv("AEGIS_V7_ANSWER_V4")=="1"

@@ -21,7 +21,7 @@ V7_FINAL_UI = os.getenv("AEGIS_V7_FINAL_UI") == "1"
 V7_REBUILD_REVIEW = os.getenv("AEGIS_V7_REBUILD_REVIEW") == "1"
 V7_REBUILD_E2E = os.getenv("AEGIS_V7_REBUILD_E2E") == "1"
 V7_HOLDOUT2 = os.getenv("AEGIS_V7_HOLDOUT2") == "1"
-if V7_HOLDOUT2 and V7_REBUILD_REVIEW:
+if V7_HOLDOUT2 and V7_REBUILD_REVIEW and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1":
     raise RuntimeError("HOLDOUT2_REVIEW_READ_ONLY")
 if V7_REBUILD_E2E and not (V7_SYNTHETIC_UI and V7_FINAL_UI and (V7_REBUILD_REVIEW or V7_HOLDOUT2)):
     raise RuntimeError("REBUILD_E2E_REQUIRES_ALL_LOCAL_FLAGS")
@@ -71,7 +71,7 @@ async def lifespan(app):
             with rag_conn() as c:
                 require(c.execute("SELECT current_database()").fetchone()[0]==config.DB_NAME,"NATIVE_RAG_DB")
             final_preload()
-            if not V7_HOLDOUT2:review_preload()
+            if V7_REBUILD_REVIEW:review_preload()
         await run_in_threadpool(prepare_runtime)
         yield
         return
@@ -98,7 +98,7 @@ async def lifespan(app):
 
 app = FastAPI(title="가명처리 검색 챗봇", lifespan=lifespan)
 app.include_router(business_router)
-if V7_SYNTHETIC_UI and not V7_HOLDOUT2:
+if V7_SYNTHETIC_UI and (not V7_HOLDOUT2 or V7_REBUILD_REVIEW):
     from starter.v7_document_review import router as v7_review_router
     app.include_router(v7_review_router)
 if V7_SYNTHETIC_UI:

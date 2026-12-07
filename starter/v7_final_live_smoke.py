@@ -323,6 +323,15 @@ def query_packet(text,rt):
     phase("candidate_generation")
     if use_passage:
         ps,views=best_passages(passage_scores,passages,indices,names)
+        # Experimental reranking only, not identity resolution. For ambiguous
+        # exact names, score the best passage containing that name rather than
+        # a semantically similar passage belonging to another person.
+        if os.getenv("AEGIS_V7_NAME_CONTEXT_V2")=="1" and state in ("AMBIGUOUS_NAME","UNRESOLVED_NAME") and len(names)==1:
+            for d in dids:
+                ix=[i for i in indices[d] if any(n==v or suffix(v,n) for n in names for v in passages[i][1])]
+                if ix:
+                    i=max(ix,key=lambda j:(float(passage_scores[j]),-j))
+                    ps[d]=float(passage_scores[i]);views[d]=passages[i][0]
         pr=ranked(dids,ps,{})
         sem2=fusion([(dr,1),(pr,1),(kr,1)],20)
         pbase,_=condition_ranks(sem2,ns,req,rs,exact)

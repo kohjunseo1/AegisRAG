@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import hmac
+import os
 import re
 from .s2_pseudonymizer import (
     READY, REVIEW, BLOCKED, REGION_ALIASES, V7_POLICY, prepare_from_detection,
@@ -81,12 +82,39 @@ def _rebuild(text,typed,meta,key):
         entities_for_pseudonymization=typed,mask_intervals=effective_masks(text,typed,meta),
         redaction_intervals=[]),hmac_key=key,include_vault_records=True)
 
+def region_recovery(text,typed,meta,key,lookup,region_lookup):
+    """Only locally observed region keys; do not silently drop a detailed
+    address or other identity condition. Expand protection, never unmask."""
+    from .s2_project_projection import has_address_detail
+    from .v7_protection_policy import effective_masks
+    paths=region_paths(text)
+    if len(paths)!=1 or meta.get("unmapped_non_o_uncovered_tokens")!=0:return None
+    a,b,path=paths[0];k=_key(key,path)
+    if not region_lookup(k) or has_address_detail(text[b:]):return None
+    events=meta["review_events"]
+    if any(e.get("label")!="address" or not a<=e["start"]<e["end"]<=b for e in events):return None
+    within=[e for e in typed if overlaps(a,b,e)]
+    if any(e["label"]!="address" or not a<=e["start"]<e["end"]<=b for e in within):return None
+    if not within and not events:return None
+    # An observed exact address token is more specific; preserve it.
+    if any(lookup(make_hmac_token(key,"address",text[e["start"]:e["end"]])[0]) for e in within):return None
+    retained=[e for e in typed if e not in within]
+    if any(e["label"]=="address" or not lookup(make_hmac_token(key,e["label"],text[e["start"]:e["end"]])[0]) for e in retained):return None
+    output=pseudonymize_local(text,dict(decision=READY,entities=retained,
+        entities_for_pseudonymization=retained,
+        mask_intervals=effective_masks(text,typed,meta)+[dict(start=a,end=b)],
+        redaction_intervals=[]),hmac_key=key,include_vault_records=True)
+    return QueryDecision("RECOVERED_LOCAL","observed_region_condition",output=output,region_keys=(k,))
+
 def _plan(text,typed,meta,key,lookup,region_lookup):
     base=prepare_from_detection(text,typed,meta,hmac_key=key,include_vault_records=True)
     if base.decision==BLOCKED and base.reason not in RECOVERABLE:
         if base.reason in {"invalid_text","reserved_marker_in_input","invalid_email_value"}:
             return QueryDecision("INVALID_INPUT",base.reason,MESSAGES["invalid"])
         return QueryDecision("ERROR",base.reason,MESSAGES["error"])
+    if os.getenv("AEGIS_V7_REGION_QUERY_V2")=="1" and (base.decision==READY or base.decision==REVIEW and base.reason=="detector_review"):
+        recovery=region_recovery(text,typed,meta,key,lookup,region_lookup)
+        if recovery is not None:return recovery
     if base.decision==REVIEW:
         events=meta["review_events"]
         if meta["unmapped_non_o_uncovered_tokens"] or not events:
@@ -175,6 +203,13 @@ def self_test():
     assert run(text,[],m).status=="CLARIFY"
     assert run(text,[],{**m,"unmapped_non_o_uncovered_tokens":1},regions=[k]).status=="CLARIFY"
     assert not r.external_transfer_approved
+    # A typed region and its review fragment may be converted only to an
+    # existing regional key; a detailed address is never broadened.
+    e=dict(start=0,end=6,label="address")
+    assert region_recovery(text,[e],meta([e],[e],[ev]),key,lambda _:False,lambda x:x==k).region_keys==(k,)
+    assert region_recovery(text+"",[],m,key,lambda _:False,lambda _:False) is None
+    detail="서울 강남구 가상로 25 상담 사례"
+    assert region_recovery(detail,[],m,key,lambda _:False,lambda x:x==k) is None
     print("QUERY_CONTROLLER_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()

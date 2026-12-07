@@ -30,10 +30,11 @@ def enabled():
 
 def preload():
     global _CONTEXT,_LOCK
+    from . import config
+    read_only=config.V7_HOLDOUT2
     require(enabled() and os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1"
             and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1"
-            and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1","REBUILD_REVIEW_FLAGS")
-    from . import config
+            and (read_only or os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),"REBUILD_REVIEW_FLAGS")
     native=config.V7_REBUILD_E2E
     require(native or (os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1"
             and os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1"),"REBUILD_REVIEW_EXTERNAL_GUARD")
@@ -44,6 +45,8 @@ def preload():
         root=J.AUDIT/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47",
         gb_artifact=DEFAULT_ARTIFACT,model_dir=None,threads=int(os.getenv("AEGIS_V7_THREADS","4")),
         batch=8,allow_download=False)
+    if read_only:
+        a.documents=J.HOME/"aegis_private_audit"/"holdout2"/("improved_v1" if config.V7_HOLDOUT2_FINAL else "baseline_v2")/"holdout2_public.jsonl"
     require(1<=a.threads<=8,"APPEND_ARGS")
     os.umask(0o077)
     os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",
@@ -52,7 +55,8 @@ def preload():
     env=target_guard();key=bytes.fromhex(env["HMAC_KEY"])
     with connect(env) as c,c.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        state(cur,a,key)
+        if read_only:guard(cur)
+        else:state(cur,a,key)
         require(permitted(auth_row(cur,"businessadmin")),"REBUILD_ADMIN_REQUIRED_RUN_IMPORT_ADMINS")
     t=time.perf_counter()
     if native:
@@ -94,9 +98,11 @@ def preload():
         while len(cache)>128:cache.popitem(last=False)
         emit("V7_REBUILD_REVIEW_DETECTION",doc_id=doc,cache_hit=hit,seconds=round(time.perf_counter()-t0,4))
         return cache[k]
-    approve,batch=build_approval_backend(a,env,key,shared_detector=det,detect_document=detect,with_batch=True,shared_raw=raw,
-        shared_dense=final.RUNTIME["dense"] if native else None)
-    _CONTEXT=dict(a=a,env=env,key=key,raw=raw,detect=detect,approve=approve,batch=batch,cache=cache)
+    if read_only:approve=batch=None
+    else:
+        approve,batch=build_approval_backend(a,env,key,shared_detector=det,detect_document=detect,with_batch=True,shared_raw=raw,
+            shared_dense=final.RUNTIME["dense"] if native else None)
+    _CONTEXT=dict(a=a,env=env,key=key,raw=raw,detect=detect,approve=approve,batch=batch,cache=cache,read_only=read_only)
     emit("V7_REBUILD_REVIEW_PRELOAD",ner_seconds=round(time.perf_counter()-t,3),cache_capacity=128)
     emit("V7_REBUILD_EXISTING_REVIEW_READY",db=DB,port=PORT,existing_ui=True,existing_login=True,
          review_only=True,db_writes=False)
@@ -141,7 +147,7 @@ def inventory(request):
         with connect(ctx["env"]) as c:
             c.row_factory=dict_row
             c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            return {"items":review_inventory(c),"batch_supported":True}
+            return {"items":review_inventory(c),"batch_supported":not ctx["read_only"],"read_only":ctx["read_only"]}
 
 
 def detail(request,doc):
@@ -179,6 +185,7 @@ def detail(request,doc):
 
 def approve(request,body):
     ctx=context()
+    if ctx["read_only"]:raise HTTPException(409,"Holdout2 검토 목록은 읽기 전용입니다. 증분 승인 검증은 기존 환경에서 수행하세요.")
     with _LOCK:
         who=actor(request,ctx);refresh_sources(ctx)
         def revalidate():
@@ -190,6 +197,7 @@ def approve(request,body):
 
 def approve_batch(request,documents):
     ctx=context()
+    if ctx["read_only"]:raise HTTPException(409,"Holdout2 검토 목록은 읽기 전용입니다. 증분 승인 검증은 기존 환경에서 수행하세요.")
     with _LOCK:
         who=actor(request,ctx);refresh_sources(ctx)
         def revalidate():require(actor(request,ctx)==who,"APPEND_AUTH_CHANGED")

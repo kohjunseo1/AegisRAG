@@ -23,7 +23,11 @@ def recover(doc,row,typed,meta,detector,key):
     masks=_merge_intervals(_spans(meta["mask_intervals"],len(text),labeled=False,name="masks"))
     events=_spans(meta["review_events"],len(text),labeled=False,name="review")
     require(_no_overlaps(spans),"RECOVERY_TYPED_OVERLAP")
-    require(all(_covered(x,masks) for x in spans+events),"RECOVERY_MASK_COVERAGE")
+    require(all(_covered(x,masks) for x in spans),"RECOVERY_MASK_COVERAGE")
+    # Some review offsets extend beyond the detector mask union. Their
+    # validated offsets are themselves protection obligations; add them,
+    # never remove them or claim the uncertain label is correct.
+    masks=_merge_intervals(masks+events)
     for k in ("raw_spans","core_mask_intervals","uncertainty_candidates"):
         require(all(_covered(x,masks) for x in _spans(meta[k],len(text),labeled=False,name=k)),"RECOVERY_PROTECTION")
     uncertain=[dict(start=x["start"],end=x["end"]) for x in review_items(text,spans,masks,events)]
