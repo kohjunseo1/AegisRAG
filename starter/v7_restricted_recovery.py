@@ -52,3 +52,33 @@ def recover(doc,row,typed,meta,detector,key):
         require(all(_covered(x,_merge_intervals(list(out.replacement_intervals))) for x in masks),"RECOVERY_LOST_PROTECTION")
         return out,dict(reason="restricted_mask_ready",dropped=len(spans)-len(retained),rescan_extra=added)
     return None,dict(reason="residual_scan_rejected")
+
+
+def self_test():
+    from .s2_pseudonymizer import V7_POLICY
+    key=b"T"*32
+    def metadata(typed,masks,events):
+        return dict(policy=V7_POLICY,source="v7_context_validated",deployment_approved=False,
+            entities=typed,mask_intervals=masks,raw_spans=typed,core_mask_intervals=masks,
+            uncertainty_candidates=events,review_events=events,review=events,audit_events=[],
+            unmapped_non_o_uncovered_tokens=0,status=REVIEW if events else READY)
+    class CleanDetector:
+        def detect(self,text):return [],metadata([],[],[])
+    text="업무 처리 기록\n연락처: 010-****-1234\n처리 완료"
+    a=text.index("010");b=a+len("010-****-1234")
+    typed=[dict(label="phone_number",start=a,end=b)];row=dict(text=text,doc_type="test")
+    m=metadata(typed,typed,[])
+    out,info=recover("SYNTH",row,typed,m,CleanDetector(),key)
+    require(out is not None and info["dropped"]==1 and not out.safe_token_manifest
+            and text[a:b] not in out.sanitized_text and "[REDACTED_UNCLASSIFIED]" in out.sanitized_text,
+            "RECOVERY_INVALID_VALUE_TEST")
+    out,_=recover("SYNTH",row,typed,{**m,"unmapped_non_o_uncovered_tokens":1},CleanDetector(),key)
+    require(out is None,"RECOVERY_UNMAPPED_TEST")
+    text="업무 담당 가상민 검토 완료";a=text.index("가상민");b=a+3
+    e=dict(label="person",start=a,end=b);m=metadata([e],[e],[e])
+    out,_=recover("SYNTH",dict(text=text,doc_type="test"),[e],m,CleanDetector(),key)
+    require(out is not None and not out.safe_token_manifest and "가상민" not in out.sanitized_text,
+            "RECOVERY_REVIEW_NO_TOKEN_TEST")
+    print("V7_RESTRICTED_RECOVERY_SELF_TEST_PASS",flush=True)
+
+if __name__=="__main__":self_test()

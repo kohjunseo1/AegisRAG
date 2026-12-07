@@ -193,5 +193,24 @@ def main():
             prediction_sha256=H.digest(d/"detection_predictions.jsonl")))
         emit("H2_IMPROVED_STORAGE_COMPLETE",run=str(d))
     if a.stage in ("all","retrieve"):H.retrieve(a,d)
-    if a.stage in ("all","score"):H.score(a,d)
+    if a.stage in ("all","score"):
+        H.score(a,d)
+        # Gold is accessed only here, after retrieval and prediction hashes
+        # are sealed. No masking/serving decision uses these annotations.
+        gold={str(r["id"]):H.span_set(r) for r in H.read_jsonl(d/"gold"/H.FILES[1])}
+        recovered=H.read_jsonl(d/"recovery_protection.jsonl")
+        counts=Counter()
+        for r in recovered:
+            spans=gold[r["id"]]
+            wanted={i for _,a,b in spans for i in range(a,b)}
+            protected={i for e in r["protection"] for i in range(e["start"],e["end"])}
+            counts["documents"]+=1;counts["gold_characters"]+=len(wanted)
+            counts["protected_gold_characters"]+=len(wanted&protected)
+            counts["uncovered_gold_characters"]+=len(wanted-protected)
+            counts["documents_with_uncovered_gold"]+=bool(wanted-protected)
+        result=dict(counts)
+        result["recovered_character_mask_recall"]=counts["protected_gold_characters"]/counts["gold_characters"] if counts["gold_characters"] else None
+        result["scope"]="recovered_documents_only_not_full_corpus"
+        H.jsonout(d/"recovery_mask_audit.json",result)
+        emit("H2_RECOVERY_MASK_AUDIT",**result)
 if __name__=="__main__":main()
