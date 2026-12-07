@@ -45,10 +45,11 @@ def displayed(r):return set(r.get("display_source_ids",[]))
 def no_restore(r):return not(r.get("restored") or r.get("document_restored") or r.get("restore_authorized"))
 
 @contextmanager
-def fixture():
+def fixture(own_doc=OWN_DOC,team_doc=TEAM_DOC):
+    require(own_doc!=team_doc,"FIXTURE_DISTINCT_DOCS")
     suffix=secrets.token_hex(5);team="V7E2E_"+suffix
     emp=team+"_A";peer=team+"_B";pw=secrets.token_urlsafe(32)
-    assignments={OWN_DOC:emp,TEAM_DOC:peer}
+    assignments={own_doc:emp,team_doc:peer}
     def audit(c,action):
         actor=c.execute("SELECT user_id FROM auth.user_info WHERE login_id='businessadmin' AND status='ACTIVE'").fetchone()
         require(actor is not None,"FIXTURE_ADMIN")
@@ -57,7 +58,7 @@ def fixture():
                   (actor["user_id"],uid,action,Jsonb(dict(team_id=team,document_ids=sorted(assignments)))))
     with connection() as c:
         c.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
-        require(c.execute("SELECT current_database() AS db").fetchone()["db"]=="aegisrag_v7_rebuild","FIXTURE_DB")
+        require(c.execute("SELECT current_database() AS db").fetchone()["db"]==config.DB_NAME and (config.DB_NAME=="aegisrag_v7_rebuild" or config.V7_HOLDOUT2_FINAL),"FIXTURE_DB")
         rows=c.execute("""SELECT document_id,metadata_status,owner_employee_id,team_id,privacy_status FROM rag.document_info
                         WHERE document_id=ANY(%s) FOR UPDATE""",(sorted(assignments),)).fetchall()
         require(len(rows)==2 and all(r["metadata_status"]=="PENDING" and r["owner_employee_id"] is None and r["team_id"] is None
@@ -74,11 +75,13 @@ def fixture():
             c.execute("UPDATE rag.document_info SET owner_employee_id=%s,team_id=%s,metadata_status='CONFIRMED' WHERE document_id=%s",(e,team,d))
         audit(c,"V7_E2E_ACL_SETUP")
     emit("V7_E2E_ACL_FIXTURE_CREATED",team_id=team,documents=sorted(assignments),password_logged=False)
-    def scope(value):
-        require(value in ("OWN","TEAM","NONE"),"FIXTURE_SCOPE")
+    def scope(value,restore_person=False):
+        require(value in ("OWN","TEAM","NONE") and (not restore_person or value!="NONE"),"FIXTURE_SCOPE")
         with connection() as c:
             c.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
-            require(c.execute("UPDATE auth.team_position_policy SET search_scope=%s,can_restore=false WHERE team_id=%s AND position_code='사원'",(value,team)).rowcount==1,"FIXTURE_POLICY")
+            from .business_admin import checked_restore,write_policy
+            levels=checked_restore({"person":"FULL"} if restore_person else {},value)
+            write_policy(c,team,"사원",value,bool(restore_person),levels,True)
             audit(c,"V7_E2E_ACL_"+value)
     try:yield emp,pw,scope
     finally:
