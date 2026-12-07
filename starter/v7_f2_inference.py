@@ -12,7 +12,15 @@ import numpy as np
 from .v7_ranking import require,emit
 
 
-def prepare_new(docs,tok,saved,maxlen=512):
+def window_bounds(lo,hi,start,end,budget):
+    """Token interval [lo,hi) containing both spans, with balanced context."""
+    require(start<=lo<hi<=end and budget>0,"F2_WINDOW_BOUNDS")
+    if hi-lo>budget:return None
+    left=max(start,min(lo-(budget-(hi-lo))//2,end-budget))
+    return left,min(end,left+budget)
+
+
+def prepare_new(docs,tok,saved,maxlen=512,*,long_diagnostics=None):
     from sklearn.feature_extraction import DictVectorizer
     from sklearn.preprocessing import StandardScaler
     names=saved["feature_names"]
@@ -36,7 +44,7 @@ def prepare_new(docs,tok,saved,maxlen=512):
     require(sorted(rows)==list(range(len(rows))),"F2_ROW_INDEX")
     for start in range(0,len(docs),256):
         chunk=docs[start:start+256]
-        enc=tok([d["text"] for d in chunk],truncation=True,max_length=maxlen,
+        enc=tok([d["text"] for d in chunk],truncation=long_diagnostics is None,max_length=maxlen if long_diagnostics is None else None,
                 return_offsets_mapping=True,return_token_type_ids=False)
         for d,ids,offs in zip(chunk,enc["input_ids"],enc["offset_mapping"]):
             off=np.asarray(offs);valid=off[:,1]>off[:,0]
@@ -46,6 +54,37 @@ def prepare_new(docs,tok,saved,maxlen=512):
                 require(len(ix) and off[ix,0].min()<=ab[0] and off[ix,1].max()>=ab[1]
                         and len(ix)==ix[-1]-ix[0]+1,"F2_SPAN_COVERAGE")
                 return [int(ix[0]),int(ix[-1]+1)]
+            if len(ids)>maxlen:
+                require(long_diagnostics is not None,"F2_TRUNCATED_DOCUMENT")
+                # Preserve the original tokenizer IDs, original pair features
+                # and row order; repeat the actual boundary special tokens.
+                first,last=int(np.flatnonzero(valid)[0]),int(np.flatnonzero(valid)[-1]+1)
+                require(valid[first:last].all(),"F2_WINDOW_INTERNAL_SPECIAL")
+                budget=maxlen-first-(len(ids)-last)
+                windows={}
+                long_diagnostics["documents"]+=1
+                for q in d["rows"]:
+                    require(len(q["pairs"])==len(q["gold"]),"F2_PAIR_SHAPE")
+                    for j,(p,y) in enumerate(zip(q["pairs"],q["gold"])):
+                        ps,vs=span(p["p"]),span(p["v"])
+                        bounds=window_bounds(min(ps[0],vs[0]),max(ps[1],vs[1]),first,last,budget)
+                        if bounds is None:
+                            long_diagnostics["unscored_pairs"].append((q["index"],j))
+                            continue
+                        left,right=bounds
+                        win=windows.setdefault(bounds,dict(p=[],v=[],y=[],ix=[],fs=[]))
+                        shift=first-left
+                        win["p"].append([x+shift for x in ps]);win["v"].append([x+shift for x in vs])
+                        win["y"].append(float(y));win["ix"].append((q["index"],j));win["fs"].append(p["f"])
+                for (left,right),win in windows.items():
+                    wi=ids[:first]+ids[left:right]+ids[last:]
+                    wv=valid[:first].tolist()+valid[left:right].tolist()+valid[last:].tolist()
+                    require(len(wi)<=maxlen,"F2_WINDOW_LENGTH")
+                    structure=(scaler.transform(vec.transform(win.pop("fs")))*saved["multiplier"]).astype(np.float32)
+                    require(np.isfinite(structure).all(),"F2_FEATURE_NONFINITE")
+                    out.append(dict(ids=wi,valid=wv,structure=structure,**win))
+                long_diagnostics["windows"]+=len(windows)
+                continue
             pp=[];vv=[];ys=[];ix=[];fs=[]
             for q in d["rows"]:
                 require(len(q["pairs"])==len(q["gold"]),"F2_PAIR_SHAPE")
@@ -76,7 +115,7 @@ def verify_scaler_schema(payload,T,saved):
     emit("V7_F2_SCALER_VERIFIED",training_documents_tokenized=0)
 
 
-def inference(a,S,payload,docs):
+def inference(a,S,payload,docs,*,long_diagnostics=None):
     import torch
     from transformers import AutoModel,AutoTokenizer
     from safetensors.torch import load_file
@@ -94,7 +133,7 @@ def inference(a,S,payload,docs):
     t0=time.perf_counter()
     verify_scaler_schema(payload,T,saved)
     tok=AutoTokenizer.from_pretrained(T.BASE,use_fast=True,**opts)
-    ds,rows=prepare_new(docs,tok,saved,512)
+    ds,rows=prepare_new(docs,tok,saved,512,long_diagnostics=long_diagnostics)
     t1=time.perf_counter()
     model,info=AutoModel.from_pretrained(T.BASE,output_loading_info=True,attn_implementation="sdpa",**opts)
     require(not info.get("missing_keys") and not info.get("mismatched_keys"),"BASE_WEIGHTS")
@@ -105,7 +144,10 @@ def inference(a,S,payload,docs):
     model.float().eval().requires_grad_(False);head.float().eval().requires_grad_(False)
     t2=time.perf_counter()
     probs=[[None]*len(q["pairs"]) for q in rows]
-    batches=T.batches(ds,a.batch,a.batch*512)
+    if long_diagnostics is not None:
+        for r,j in long_diagnostics["unscored_pairs"]:probs[r][j]=0.0
+        emit("V7_F2_LONG_WINDOWS",documents=long_diagnostics["documents"],windows=long_diagnostics["windows"],unscored_pairs=len(long_diagnostics["unscored_pairs"]))
+    batches=T.batches(ds,a.batch,a.batch*512) if ds else []
     with torch.inference_mode():
         for i,ix in enumerate(batches,1):
             b=T.collate(ds,ix,tok.pad_token_id,"cpu")

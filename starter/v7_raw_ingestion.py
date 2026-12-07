@@ -48,24 +48,34 @@ def load_detector(a):
 def detect_source(raw,detector,key,*,prediction_rows=None):
     from .s2_project_projection import project
     from .v7_answer_replay import SECRET
-    prepared={};excluded=[];rows=[];states=Counter()
+    prepared={};excluded=[];rows=[];states=Counter();reasons=Counter();by_type=Counter();events=Counter()
     for i,(did,row) in enumerate(sorted(raw.items()),1):
         text=row["text"]
         prediction=dict(id=did,entities=[],detector_status="NOT_RUN")
         if prediction_rows is not None:prediction_rows.append(prediction)
         if SECRET.search(text):
+            prediction.update(gate_status="BLOCKED",gate_reason="secret_guard")
+            reasons["BLOCKED:secret_guard"]+=1;by_type[(str(row.get("doc_type")),"BLOCKED")]+=1
             excluded.append(dict(doc_id=did,status="BLOCKED",reason="secret_guard"))
             states["BLOCKED"]+=1
             continue
         try:typed,meta=detector.detect(text)
         except Exception:
-            prediction["detector_status"]="DETECTOR_FAILED"
+            prediction.update(detector_status="DETECTOR_FAILED",gate_status="BLOCKED",gate_reason="detector_failed")
+            reasons["BLOCKED:detector_failed"]+=1;by_type[(str(row.get("doc_type")),"BLOCKED")]+=1
             excluded.append(dict(doc_id=did,status="BLOCKED",reason="detector_failed"))
             states["BLOCKED"]+=1
             continue
         if prediction_rows is not None:
             prediction.update(entities=[{k:e[k] for k in ("label","start","end")} for e in typed],detector_status="DETECTED")
         result=prepare_from_detection(text,typed,meta,hmac_key=key)
+        gate="READY" if result.decision==READY else result.decision
+        prediction.update(gate_status=gate,gate_reason=result.reason,
+            review_events=[dict(label=e.get("label"),source=e.get("source"),start=e.get("start"),end=e.get("end")) for e in meta.get("review_events",[])],
+            unmapped_count=meta.get("unmapped_non_o_uncovered_tokens",0))
+        reasons[gate+":"+result.reason]+=1
+        by_type[(str(row.get("doc_type")),gate)]+=1
+        for e in prediction["review_events"]:events[(str(e["label"]),str(e["source"]))]+=1
         if result.decision!=READY:
             need(result.decision in ("REVIEW_REQUIRED","BLOCKED"),"RAW_GATE_STATE")
             excluded.append(dict(doc_id=did,status=result.decision,reason=result.reason))
@@ -81,6 +91,7 @@ def detect_source(raw,detector,key,*,prediction_rows=None):
         if i%20==0 or i==len(raw):
             emit("V7_RAW_DETECTION_PROGRESS",done=i,total=len(raw),status_counts=dict(states))
     need(set(prepared)|{x["doc_id"] for x in excluded}==set(raw),"RAW_GATE_COVERAGE")
+    emit("V7_RAW_GATE_DIAGNOSTICS",states=dict(states),reasons=dict(reasons),by_type=[dict(doc_type=k[0],status=k[1],count=v) for k,v in sorted(by_type.items())],review_events=[dict(label=k[0],source=k[1],count=v) for k,v in sorted(events.items())])
     return rows,prepared,excluded,dict(states)
 
 
@@ -118,7 +129,17 @@ def infer_registry(a,rows,key,*,fit=None,on_f2=None):
             fit=load(a,key,S)
         d,b,docs,mapping=J.build(rows,own,t4,token,refine,nodes_for,suffix,model,B)
         emit("V7_RAW_F2_START",documents=len(docs),relation_rows=len(mapping),target_score_cache=False)
-        probs=B.score(a,payload,docs) if docs else []
+        from . import config
+        unavailable=set()
+        if docs and config.V7_HOLDOUT2:
+            from .v7_f2_inference import inference
+            ld=dict(documents=0,windows=0,unscored_pairs=[])
+            probs=inference(a,S,payload,docs,long_diagnostics=ld)
+            # Do not treat a missing pair score as evidence for ownership.
+            # Withhold ownership of the affected attribute conservatively.
+            unavailable={mapping[i][0] for i,_ in ld["unscored_pairs"]}
+            emit("V7_RAW_F2_UNAVAILABLE_ATTRIBUTES",count=len(unavailable))
+        else:probs=B.score(a,payload,docs) if docs else []
         need(len(probs)==len(mapping) and all(len(probs[i])==len(ms) and
              all(0<=x<=1 for x in probs[i]) for i,(_,ms,_) in mapping.items()),"RAW_F2_OUTPUT")
         emit("V7_RAW_F2_COMPLETE",relation_rows=len(mapping))
@@ -134,6 +155,7 @@ def infer_registry(a,rows,key,*,fit=None,on_f2=None):
         screen=P.local_links(d,b,ev)["screened"];best=R.proposals(d,"best_f1")
         strong,blocked,holder,_=S.occurrence_rules(d,own,token,refine)
         links=S.choose(screen,best,strong,blocked,holder)["best_holder_rescue"]
+        if unavailable:links={v:ms for v,ms in links.items() if v not in unavailable}
         h=E.cluster(n,sc,.5,True);f=H.features(d);obs=Z.filtered_evidence(d,links,ev)
         groups,_=Z.graph(n,sc,h,f,obs,.35,"rank",suffix)
     gs=[set(g) for g in groups.values()]
@@ -143,6 +165,7 @@ def infer_registry(a,rows,key,*,fit=None,on_f2=None):
            for did,text,es in rows for e in es if e["label"]=="person"}
     scores={pair(*p):float(v) for p,v in sc.items()}
     core,final=resolve(gs,names,d["attrs"],ls,scores,pairs(d["local"].values()),rows)
+    if unavailable:final=(final[0],{v:ms for v,ms in final[1].items() if v not in unavailable},final[2])
     validate(final[0],final[1],set(names),d["attrs"])
     snap=snapshot(key,rev,gs,core,final)
     Registry(snap,rows,key,rev)
