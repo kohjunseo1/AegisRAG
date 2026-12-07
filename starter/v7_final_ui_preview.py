@@ -183,11 +183,13 @@ def preload():
     os.umask(0o077)
     a.rebuild_db=config.V7_REBUILD_E2E
     rt=live.load_runtime(a)
+    balanced=os.getenv("AEGIS_V7_ANSWER_BALANCED")=="1"
     v4_enabled=os.getenv("AEGIS_V7_ANSWER_V4")=="1"
     v3_enabled=os.getenv("AEGIS_V7_ANSWER_V3")=="1"
-    require(sum((v4_enabled,v3_enabled,os.getenv("AEGIS_V7_ANSWER_V2")=="1"))<=1,"CHOOSE_ANSWER_POLICY")
-    if v4_enabled or v3_enabled or os.getenv("AEGIS_V7_ANSWER_V2")=="1":
-        if v4_enabled:from . import v7_answer_v4 as answer_module
+    require(sum((balanced,v4_enabled,v3_enabled,os.getenv("AEGIS_V7_ANSWER_V2")=="1"))<=1,"CHOOSE_ANSWER_POLICY")
+    if balanced or v4_enabled or v3_enabled or os.getenv("AEGIS_V7_ANSWER_V2")=="1":
+        if balanced:from . import v7_answer_balanced as answer_module
+        elif v4_enabled:from . import v7_answer_v4 as answer_module
         elif v3_enabled:from . import v7_answer_v3 as answer_module
         else:from . import v7_answer_v2 as answer_module
         require(a.rebuild_db,"ANSWER_EXPERIMENT_ISOLATED_ONLY");answer_module.self_test()
@@ -204,8 +206,9 @@ def preload():
         require(key and env.get("LLM_MODEL","HCX-007").upper()=="HCX-007","HCX_CONFIG")
         def call(payload):
             require(not old.contains_config_secret(str(payload)),"FINAL_SECRET_GUARD")
-            if v4_enabled or v3_enabled:
-                if v4_enabled:from . import v7_answer_v4 as v3
+            if balanced or v4_enabled or v3_enabled:
+                if balanced:from . import v7_answer_balanced as v3
+                elif v4_enabled:from . import v7_answer_v4 as v3
                 else:from . import v7_answer_v3 as v3
                 from .v7_answer_safe_final_lab import call_with_backoff
                 obj,info=call_with_backoff(lambda:hcx_call(session,key,payload,prompt=v3.PROMPT,schema=v3.SCHEMA,packet=v3.packet(payload),max_tokens=2048),
@@ -347,6 +350,7 @@ def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False):
     from .v7_restore import KINDS
     from .restore import PARTIAL_ONLY,partial
     released={};tokens=set();docs=set()
+    if not document_view and out.get("suppress_answer_restore"):return released,tokens,docs
     evidence=set(out["display_source_ids"])
     for d in payload["documents"]:
         did=d["document_id"]
@@ -423,11 +427,13 @@ def chat(request,text,conversation_id=None):
         memory=conversation_state(key)
         if memory and memory["access_state"]!=state:
             TURNS.pop(key,None);memory=None
+        balanced=os.getenv("AEGIS_V7_ANSWER_BALANCED")=="1"
         v4_enabled=os.getenv("AEGIS_V7_ANSWER_V4")=="1"
         v3_enabled=os.getenv("AEGIS_V7_ANSWER_V3")=="1"
-        v2_enabled=v4_enabled or v3_enabled or os.getenv("AEGIS_V7_ANSWER_V2")=="1"
+        v2_enabled=balanced or v4_enabled or v3_enabled or os.getenv("AEGIS_V7_ANSWER_V2")=="1"
         if v2_enabled:
-            if v4_enabled:from . import v7_answer_v4 as v2
+            if balanced:from . import v7_answer_balanced as v2
+            elif v4_enabled:from . import v7_answer_v4 as v2
             elif v3_enabled:from . import v7_answer_v3 as v2
             else:from . import v7_answer_v2 as v2
             greeting=v2.social(text)
@@ -470,7 +476,9 @@ def chat(request,text,conversation_id=None):
             for attempt in info.get("http_attempt_details",[info]):
                 provider_trace.append(dict(ok=not bool(attempt.get("error")),seconds=attempt.get("seconds"),error=attempt.get("error"),finish_reason=attempt.get("finish_reason"),rate_headers=attempt.get("rate_headers",{}),retry_after_seconds=attempt.get("retry_after_seconds"),provider_code=attempt.get("provider_code")))
             return obj,info
-        if v2_enabled:
+        if balanced:
+            out=v2.run(payload,aliases,measured_call if CALL is not None else None,rt["detector"])
+        elif v2_enabled:
             from .v7_answer_replay import inspect_scan
             def output_scan(text):
                 clean,_,report=inspect_scan(text,rt["detector"])
@@ -509,7 +517,7 @@ def chat(request,text,conversation_id=None):
         restore_final(request,root,rt,state,payload,out,bindings,response)
         response["conversation_mode"]=mode
         # Local synthetic evaluation metadata; never include raw provider text.
-        response["answer_diagnostics"]=dict(policy=v2.POLICY if v2_enabled else "baseline",evidence_lines=out.get("evidence_lines",[]),model_shape=out.get("model_shape",{}),retrieval_ids=retrieval_ids,route=diag["route"],identity_state=payload["identity_state"],
+        response["answer_diagnostics"]=dict(policy=v2.POLICY if v2_enabled else "baseline",evidence_lines=out.get("evidence_lines",[]),model_shape=out.get("model_shape",{}),output_redacted=out.get("output_redacted",False),output_scan_reports=out.get("output_scan_reports",[]),retrieval_ids=retrieval_ids,route=diag["route"],identity_state=payload["identity_state"],
             reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),
             retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False)
         # Store only masked evidence for ordinary turns. Raw base exists in RAM
