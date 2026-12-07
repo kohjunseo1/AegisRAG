@@ -124,6 +124,7 @@ def main():
     p.add_argument("--expect-v2",action="store_true",help="Require candidate answer policy in HTTP diagnostics")
     p.add_argument("--fact-probes",action="store_true",help="Add six development fact and partial-answer probes")
     p.add_argument("--expect-v3",action="store_true")
+    p.add_argument("--expect-v4",action="store_true")
     p.add_argument("--quick",action="store_true",help="Nine independent regression probes plus five connected turns")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E and 0<=a.interval<=30,"QUALITY_FLAGS")
@@ -202,7 +203,7 @@ def main():
         response_median_seconds=statistics.median(times) if times else None,
         factual_accuracy_verified=False,hard_negatives_adjudicated=False,holdout2_accessed=False,
         document_db_writes=False,synthetic_history_and_restore_audits_possible=True)
-    expected="evidence_lines_v2" if a.expect_v3 else "evidence_lines_v1" if a.expect_v2 else None
+    expected="evidence_lines_v3" if a.expect_v4 else "evidence_lines_v2" if a.expect_v3 else "evidence_lines_v1" if a.expect_v2 else None
     if expected:
         policies={x["diagnostics"].get("policy") for x in results if x["diagnostics"].get("policy")}
         require(policies=={expected},"QUALITY_POLICY_MISMATCH")

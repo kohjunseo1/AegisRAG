@@ -183,11 +183,13 @@ def preload():
     os.umask(0o077)
     a.rebuild_db=config.V7_REBUILD_E2E
     rt=live.load_runtime(a)
+    v4_enabled=os.getenv("AEGIS_V7_ANSWER_V4")=="1"
     v3_enabled=os.getenv("AEGIS_V7_ANSWER_V3")=="1"
-    require(not(v3_enabled and os.getenv("AEGIS_V7_ANSWER_V2")=="1"),"CHOOSE_ANSWER_POLICY")
-    if v3_enabled or os.getenv("AEGIS_V7_ANSWER_V2")=="1":
-        from . import v7_answer_v3 as answer_module
-        if not v3_enabled:from . import v7_answer_v2 as answer_module
+    require(sum((v4_enabled,v3_enabled,os.getenv("AEGIS_V7_ANSWER_V2")=="1"))<=1,"CHOOSE_ANSWER_POLICY")
+    if v4_enabled or v3_enabled or os.getenv("AEGIS_V7_ANSWER_V2")=="1":
+        if v4_enabled:from . import v7_answer_v4 as answer_module
+        elif v3_enabled:from . import v7_answer_v3 as answer_module
+        else:from . import v7_answer_v2 as answer_module
         require(a.rebuild_db,"ANSWER_EXPERIMENT_ISOLATED_ONLY");answer_module.self_test()
     rt["name_k_override"]=4 if os.getenv("AEGIS_V7_NAME_CE4")=="1" else None
     rt["relevance_gate"]=os.getenv("AEGIS_V7_RELEVANCE_GATE")=="1"
@@ -202,8 +204,9 @@ def preload():
         require(key and env.get("LLM_MODEL","HCX-007").upper()=="HCX-007","HCX_CONFIG")
         def call(payload):
             require(not old.contains_config_secret(str(payload)),"FINAL_SECRET_GUARD")
-            if v3_enabled:
-                from . import v7_answer_v3 as v3
+            if v4_enabled or v3_enabled:
+                if v4_enabled:from . import v7_answer_v4 as v3
+                else:from . import v7_answer_v3 as v3
                 from .v7_answer_safe_final_lab import call_with_backoff
                 obj,info=call_with_backoff(lambda:hcx_call(session,key,payload,prompt=v3.PROMPT,schema=v3.SCHEMA,packet=v3.packet(payload),max_tokens=2048),
                     retries=1,base=8,max_wait=45,notify=lambda n,w,i:emit("V7_HCX_BACKOFF",attempt=n,wait_seconds=w))
@@ -420,10 +423,12 @@ def chat(request,text,conversation_id=None):
         memory=conversation_state(key)
         if memory and memory["access_state"]!=state:
             TURNS.pop(key,None);memory=None
+        v4_enabled=os.getenv("AEGIS_V7_ANSWER_V4")=="1"
         v3_enabled=os.getenv("AEGIS_V7_ANSWER_V3")=="1"
-        v2_enabled=v3_enabled or os.getenv("AEGIS_V7_ANSWER_V2")=="1"
+        v2_enabled=v4_enabled or v3_enabled or os.getenv("AEGIS_V7_ANSWER_V2")=="1"
         if v2_enabled:
-            if v3_enabled:from . import v7_answer_v3 as v2
+            if v4_enabled:from . import v7_answer_v4 as v2
+            elif v3_enabled:from . import v7_answer_v3 as v2
             else:from . import v7_answer_v2 as v2
             greeting=v2.social(text)
             if greeting:
@@ -469,7 +474,7 @@ def chat(request,text,conversation_id=None):
             from .v7_answer_replay import inspect_scan
             def output_scan(text):
                 clean,_,report=inspect_scan(text,rt["detector"])
-                emit("V7_FINAL_HCX_OUTPUT_SCAN",clean=clean,reason=report["reason"],raw_output_logged=False)
+                emit("V7_FINAL_HCX_OUTPUT_SCAN",clean=clean,reason=report["reason"],typed_labels=report.get("typed_labels",{}),review_labels=report.get("review_labels",{}),masks=report.get("masks"),unmapped=report.get("unmapped"),raw_output_logged=False)
                 return clean
             out=v2.run(payload,aliases,measured_call if CALL is not None else None,output_scan)
         else:out=live.answer_packet(payload,aliases,measured_call if CALL is not None else None)
