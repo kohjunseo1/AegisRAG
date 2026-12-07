@@ -183,6 +183,9 @@ def preload():
     os.umask(0o077)
     a.rebuild_db=config.V7_REBUILD_E2E
     rt=live.load_runtime(a)
+    if os.getenv("AEGIS_V7_ANSWER_V2")=="1":
+        from .v7_answer_v2 import self_test as answer_self_test
+        require(a.rebuild_db,"ANSWER_V2_ISOLATED_ONLY");answer_self_test()
     rt["name_k_override"]=4 if os.getenv("AEGIS_V7_NAME_CE4")=="1" else None
     rt["relevance_gate"]=os.getenv("AEGIS_V7_RELEVANCE_GATE")=="1"
     RUNTIME_ARGS=a
@@ -196,7 +199,10 @@ def preload():
         require(key and env.get("LLM_MODEL","HCX-007").upper()=="HCX-007","HCX_CONFIG")
         def call(payload):
             require(not old.contains_config_secret(str(payload)),"FINAL_SECRET_GUARD")
-            obj,info=hcx_call(session,key,payload)
+            if os.getenv("AEGIS_V7_ANSWER_V2")=="1":
+                from . import v7_answer_v2 as v2
+                obj,info=hcx_call(session,key,payload,prompt=v2.PROMPT,schema=v2.SCHEMA,packet=v2.packet(payload),max_tokens=4096)
+            else:obj,info=hcx_call(session,key,payload)
             # The provider must use aliases, never generate raw personal data.
             # Inspect only factual free text; document-list prose is discarded.
             if isinstance(obj,dict) and obj.get("kind")=="FACTS" and isinstance(obj.get("answer"),str):
@@ -406,6 +412,14 @@ def chat(request,text,conversation_id=None):
         memory=conversation_state(key)
         if memory and memory["access_state"]!=state:
             TURNS.pop(key,None);memory=None
+        v2_enabled=os.getenv("AEGIS_V7_ANSWER_V2")=="1"
+        if v2_enabled:
+            from . import v7_answer_v2 as v2
+            greeting=v2.social(text)
+            if greeting:
+                response=old.empty("SOCIAL")
+                response.update(answer=greeting,conversation_mode="SOCIAL",restore_status="PREVIEW_DISABLED",answer_diagnostics=dict(policy=v2.POLICY,route="SOCIAL",provider_attempts=[],retrieval_candidates=0))
+                return response
         mode,effective,prior,topic_number=resolve_topic(text,memory,tuple(rt["corpus"].names))
         t=time.perf_counter()
         if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE","CLARIFY_RESTATE"):
@@ -440,7 +454,14 @@ def chat(request,text,conversation_id=None):
             obj,info=CALL(p)
             provider_trace.append(dict(ok=obj is not None,seconds=info.get("seconds"),error=info.get("error"),finish_reason=info.get("finish_reason")))
             return obj,info
-        out=live.answer_packet(payload,aliases,measured_call if CALL is not None else None)
+        if v2_enabled:
+            from .v7_answer_replay import inspect_scan
+            def output_scan(text):
+                clean,_,report=inspect_scan(text,rt["detector"])
+                emit("V7_FINAL_HCX_OUTPUT_SCAN",clean=clean,reason=report["reason"],raw_output_logged=False)
+                return clean
+            out=v2.run(payload,aliases,measured_call if CALL is not None else None,output_scan)
+        else:out=live.answer_packet(payload,aliases,measured_call if CALL is not None else None)
         # Preserve the existing conservative identity/evidence policies. A
         # clarification never authorizes a factual claim or extra restoration.
         # Provider/network failures and out-of-domain requests are not treated
@@ -449,7 +470,11 @@ def chat(request,text,conversation_id=None):
                  and (out.get("reason") in ("MODEL_CLARIFICATION","IDENTITY_ATTRIBUTION_UNCERTAIN")
                       or (payload["documents"] and all(d["partial_condition"] for d in payload["documents"])
                           and out.get("status")!="CITED_TEXT_UNVERIFIED")))
-        if clarify:
+        if v2_enabled:
+            clarify=mode!="DETAIL" and out.get("reason")=="MODEL_CLARIFICATION" and payload["identity_state"]!="AMBIGUOUS_PARTIAL_NAME"
+            # Only displayed source records may enter rendering or restoration.
+            payload=dict(payload,documents=[d for d in payload["documents"] if d["document_id"] in out["display_source_ids"]])
+        elif clarify:
             from .v7_answer_safe_final_lab import guidance
             message=guidance(payload,"MODEL_CLARIFICATION")
             # Do not expose candidate documents or grant restoration when
@@ -467,7 +492,7 @@ def chat(request,text,conversation_id=None):
         restore_final(request,root,rt,state,payload,out,bindings,response)
         response["conversation_mode"]=mode
         # Local synthetic evaluation metadata; never include raw provider text.
-        response["answer_diagnostics"]=dict(route=diag["route"],identity_state=payload["identity_state"],
+        response["answer_diagnostics"]=dict(policy="evidence_lines_v1" if v2_enabled else "baseline",evidence_lines=out.get("evidence_lines",[]),route=diag["route"],identity_state=payload["identity_state"],
             reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),
             retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False)
         # Store only masked evidence for ordinary turns. Raw base exists in RAM

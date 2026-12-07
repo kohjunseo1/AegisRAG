@@ -110,6 +110,7 @@ def main():
     p.add_argument("--positive-count",type=int,default=12,choices=(12,24,88))
     p.add_argument("--interval",type=float,default=2.0)
     p.add_argument("--full-negatives",action="store_true")
+    p.add_argument("--expect-v2",action="store_true",help="Require candidate answer policy in HTTP diagnostics")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E and 0<=a.interval<=30,"QUALITY_FLAGS")
     allq=[]
@@ -177,6 +178,9 @@ def main():
         response_median_seconds=statistics.median(times) if times else None,
         factual_accuracy_verified=False,hard_negatives_adjudicated=False,holdout2_accessed=False,
         document_db_writes=False,synthetic_history_and_restore_audits_possible=True)
+    if a.expect_v2:
+        require(any(x["diagnostics"].get("policy")=="evidence_lines_v1" for x in results) and not any(x["diagnostics"].get("policy")=="baseline" for x in results),"QUALITY_POLICY_MISMATCH")
+    summary["answer_policy"]="evidence_lines_v1" if a.expect_v2 else "unspecified"
     refs=reference_docs(set().union(*(gold[x["case"]] for x in pos)))
     write_private(run/"report.json",json.dumps(dict(summary=summary,rows=results,masked_reference_docs=refs),ensure_ascii=False,indent=2)+"\n")
     write_private(run/"report.md",markdown(results,summary,refs))
