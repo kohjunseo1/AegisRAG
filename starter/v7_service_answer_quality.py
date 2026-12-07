@@ -131,6 +131,7 @@ def main():
     p.add_argument("--fresh-positives",action="store_true",help="Exclude the 12 repeated answer-development queries; sample from the other 76 retrieval queries")
     p.add_argument("--quick",action="store_true",help="Nine independent regression probes plus five connected turns")
     p.add_argument("--summary-check",action="store_true",help="Five independent content and lookup controls plus five connected turns")
+    p.add_argument("--case",action="append",default=[],help="Run selected independent positive/fact probes only; repeat to select more")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E and 0<=a.interval<=30,"QUALITY_FLAGS")
     allq=[]
@@ -158,6 +159,13 @@ def main():
         want={"Q001","Q024","Q072","Q088","F01","F04","F05","H02","H06"}
         plan=[x for x in plan if x[0] in want]
         require({x[0] for x in plan}==want,"QUICK_SCOPE")
+    if a.case:
+        require(not a.quick and not a.summary_check and not a.fresh_positives and len(a.case)==len(set(a.case)),"QUALITY_CASE_FLAGS")
+        options={q:(q,t,"positive") for q,t in allq}
+        options.update({q:(q,t,"fact_probe") for q,t,_ in FACT_PROBES})
+        require(set(a.case)<=set(options),"QUALITY_CASE_UNKNOWN")
+        plan=[options[q] for q in a.case]
+    multi=[] if a.case else MULTI
     os.umask(0o077);AUDIT.mkdir(parents=True,exist_ok=True)
     require(not AUDIT.is_symlink() and AUDIT.stat().st_uid==os.getuid(),"QUALITY_PRIVATE_DIR")
     run=AUDIT/("run_"+time.strftime("%Y%m%d_%H%M%S")+"_"+secrets.token_hex(3));run.mkdir(mode=0o700)
@@ -183,7 +191,7 @@ def main():
         with (run/"responses.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps(rec,ensure_ascii=False)+"\n")
         emit("V7_QUALITY_CASE",case=qid,category=cat,status=rec["status"],mode=rec["mode"],
             seconds=rec["seconds"],candidate_ids=rec["candidate_ids"],display_sources=rec["display_sources"],
-            diagnostics=rec["diagnostics"],done=len(results),total=len(plan)+len(MULTI))
+            diagnostics=rec["diagnostics"],done=len(results),total=len(plan)+len(multi))
         if a.interval:time.sleep(a.interval)
     admin,me=login("businessadmin",getpass.getpass("businessadmin 비밀번호: "))
     with admin:
@@ -192,9 +200,10 @@ def main():
             cid=secrets.token_hex(16)
             ask(admin,q,t,cat,cid)
             checked(admin.delete(BASE+"/api/v7-history/"+cid,timeout=30))
-        cid=secrets.token_hex(16)
-        for q,t in MULTI:ask(admin,q,t,"multiturn",cid)
-        checked(admin.delete(BASE+"/api/v7-history/"+cid,timeout=30))
+        if multi:
+            cid=secrets.token_hex(16)
+            for q,t in multi:ask(admin,q,t,"multiturn",cid)
+            checked(admin.delete(BASE+"/api/v7-history/"+cid,timeout=30))
         checked(admin.post(BASE+"/api/logout",timeout=20))
     # No Gold access until every service response has been recorded.
     gold={x["qid"]:set(x["relevant_doc_ids"]) for x in lines(ROOT/"holdout_retrieval_queries_gold.jsonl")}
@@ -238,11 +247,12 @@ def main():
     summary["review_errors"]=dict(Counter(x["diagnostics"]["model_shape"]["review_error"] for x in results if x["diagnostics"].get("model_shape",{}).get("review_error")))
     summary["quick"]=a.quick
     summary["summary_check"]=a.summary_check
+    summary["selected_cases"]=a.case
     summary["content_requested_cases"]=[x["case"] for x in results if x["diagnostics"].get("model_shape",{}).get("content_requested")]
     summary["content_answer_cases"]=[x["case"] for x in results if x["diagnostics"].get("model_shape",{}).get("content_requested") and x["answer_mode"] in ("ANSWER","PARTIAL_ANSWER") and x["status"]=="CITED_TEXT_UNVERIFIED"]
     summary["rejection_reasons"]=dict(Counter(x["diagnostics"].get("reason") for x in results if x["status"]=="ANSWER_UNAVAILABLE"))
     summary["retrieval_source_metrics"]=dict(gold_pairs=sum(len(gold[x["case"]]) for x in pos), retrieved_gold_pairs=sum(len(set(x["diagnostics"].get("retrieval_ids",[]))&gold[x["case"]]) for x in pos),retrieval_ids_available=sum("retrieval_ids" in x["diagnostics"] for x in pos))
-    refs=reference_docs(set().union(*(gold[x["case"]] for x in pos)))
+    refs=reference_docs(set().union(*(gold[x["case"]] for x in pos))) if pos else {}
     write_private(run/"report.json",json.dumps(dict(summary=summary,rows=results,masked_reference_docs=refs),ensure_ascii=False,indent=2)+"\n")
     write_private(run/"report.md",markdown(results,summary,refs))
     emit("V7_QUALITY_COMPLETE",**summary,private_report=str(run/"report.md"),private_json=str(run/"report.json"))

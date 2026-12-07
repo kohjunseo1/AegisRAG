@@ -31,7 +31,8 @@ REVIEW_PROMPT="""You are the independent second-pass reviewer of a Korean intern
 1. Identify every explicit requested item and mandatory condition before reviewing the draft. Distinguish searching for records from asking for their content. Check exact reference identifiers literally, and verify status, role, topic and target row together. Similar records are not matches if any required condition fails.
 2. Check all offered documents, not only the draft's citations. For lookup return all and only matching documents. For facts and summaries answer each requested item directly, including the explicit decision/status, dates or amounts. If the question requests content, a document list alone is insufficient. Use PARTIAL_ANSWER when only some requested items are recorded; explicitly identify missing items. Do not claim an action occurred if the evidence only records a request or plan. Do not introduce unsupported facts, identifiers, calculations or claims of global identity.
 3. If no offered evidence supports the requested record or fact, return NO_EVIDENCE and no source IDs, even if related documents exist. CLARIFY is only for genuine ambiguity; OUT_OF_SCOPE only for unrelated or fabrication-only requests. Preserve the original answer when already correct and complete.
-4. Use only target-scoped masked records; never combine distinct people, reveal hidden values or reproduce unnecessary personal information. For shared document context do not attribute document-wide actions to a particular person. Use role-neutral Korean prose and cite all supporting source IDs. No line numbers or extra fields. Return only JSON."""
+4. If the prior validation error is BALANCED_NUMBER_SCOPE, omit optional reference numbers from the prose, copy requested dates and quantities faithfully from the evidence, and use unnumbered bullets. Never remove a required factual value merely to evade validation.
+5. Use only target-scoped masked records; never combine distinct people, reveal hidden values or reproduce unnecessary personal information. For shared document context do not attribute document-wide actions to a particular person. Use role-neutral Korean prose and cite all supporting source IDs. No line numbers or extra fields. Return only JSON."""
 # An explicit content request is a delivery preference, not a relevance or
 # identity decision. Use generic Korean request forms, never domain keywords
 # or evaluation IDs. Unclear forms retain the normal model routing.
@@ -159,7 +160,40 @@ def numeric_atoms(text):
     text=re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))","",text)
     return {str(int(x)) if x.isdigit() else x for x in re.findall(r"\d+(?:\.\d+)?",text.replace(".","."))}
 
-def validate(obj,payload,detector):
+# Treat a selected, server-known document ID as a reference, not a
+# business quantity. Never exempt an arbitrary ID-shaped string.
+_MD_PREFIX=r"^[ \t]*(?:#{1,6}[ \t]+)?(?:[-*+][ \t]+)?(?:\*\*|__)?"
+_DOC_HEADING=re.compile(_MD_PREFIX+r"(?:문서|자료|기록|(?i:document|record))[ \t]+([1-9]\d*)[ \t]*[:：](?:\*\*|__)?",re.M)
+_MD_LIST=re.compile(_MD_PREFIX+r"([1-9]\d*)[.)][ \t]+",re.M)
+_DATE_FORM=re.compile(r"(?<!\d)(\d{4})[ \t]*([.\-/])[ \t]*(\d{1,2})[ \t]*\2[ \t]*(\d{1,2})(?!\d)")
+
+def numeric_view(text):
+    return numeric_atoms(_DATE_FORM.sub(r"\1년 \3월 \4일",text))
+
+def number_scope(answer,selected,ids):
+    probe=_DATE_FORM.sub(r"\1년 \3월 \4일",answer)
+    references=0
+    for did in ids:
+        probe,n=re.subn(r"(?<![A-Za-z0-9_-])"+re.escape(did)+r"(?![A-Za-z0-9_-])"," ",probe)
+        references+=n
+    # Only syntactic list/heading markers; values elsewhere, including
+    # unsupported quantities on the same line, remain subject to the guard.
+    heading_count=0
+    def heading(m):
+        nonlocal heading_count
+        if int(m.group(1))>len(ids):return m.group(0)
+        heading_count+=1
+        return " "
+    probe=_DOC_HEADING.sub(heading,probe)
+    probe,list_count=_MD_LIST.subn(" ",probe)
+    supported=numeric_view("\n".join(d["text"] for d in selected))|{str(len(ids))}
+    actual=numeric_view(probe)
+    missing=actual-supported
+    # No generated digits, rejected values, or raw answer in diagnostics.
+    return not missing,dict(unsupported_atom_count=len(missing),selected_id_mentions=references,
+        document_heading_markers=heading_count,list_markers=list_count)
+
+def validate(obj,payload,detector,*,number_diagnostics=None):
     require(type(obj) is dict and set(obj)=={"kind","answer","source_ids"},"BALANCED_FIELDS")
     kind=obj["kind"];ids=obj["source_ids"]
     require(kind!="DOCUMENT_LIST" or not content_requested(payload),"BALANCED_CONTENT_REQUIRED")
@@ -196,11 +230,9 @@ def validate(obj,payload,detector):
         answer=answer.replace("["+did+"]","").replace("("+did+")","")
     # Preserve date normalization without claiming semantic numeric support.
     if kind!="DOCUMENT_LIST":
-        def numeric_view(s):
-            s=re.sub(r"(?<!\d)(\d{4})[.\-/](\d{1,2})[.\-/](\d{1,2})(?!\d)",r"\1년 \2월 \3일",s)
-            return numeric_atoms(s)
-        supported=numeric_view("\n".join(d["text"] for d in selected))|{str(len(ids))}
-        require(numeric_view(answer)<=supported,"BALANCED_NUMBER_SCOPE")
+        ok,counts=number_scope(answer,selected,ids)
+        if number_diagnostics is not None:number_diagnostics.update(counts)
+        require(ok,"BALANCED_NUMBER_SCOPE")
     clean,reports=sanitize_again(answer,detector,max_passes=3)
     require(clean is not None,"BALANCED_OUTPUT_PROTECTION")
     clean=clean.replace(PLACEHOLDER,"[개인정보 보호]").strip()
@@ -268,7 +300,8 @@ def run(payload,aliases,call,detector,*,review=None,repair_only=False):
         if obj is None:reason=info.get("error","MODEL_NO_OUTPUT")
         else:
             meta["kind"]=obj.get("kind") if type(obj) is dict and obj.get("kind") in KINDS else "INVALID"
-            out=validate(obj,scoped,detector)
+            meta["number_check"]={}
+            out=validate(obj,scoped,detector,number_diagnostics=meta["number_check"])
     except Exception as e:reason=error(e)
     # In repair-only mode never overwrite a valid draft with an independent
     # generation. A rejected draft is never returned; any replacement must
@@ -290,7 +323,8 @@ def run(payload,aliases,call,detector,*,review=None,repair_only=False):
                 meta["review_error"]=reason
                 out=None
             else:
-                out=validate(revised,scoped,detector)
+                meta["review_number_check"]={}
+                out=validate(revised,scoped,detector,number_diagnostics=meta["review_number_check"])
                 meta["review_completed"]=True
                 meta["review_kind"]=out["kind"]
                 meta["review_source_ids"]=out["source_ids"]
@@ -341,6 +375,18 @@ def self_test():
     try:validate(dict(kind="DOCUMENT_LIST",answer="",source_ids=["D1"]),dict(p,question="내용 알려줘"),None)
     except RuntimeError as e:require(str(e)=="BALANCED_CONTENT_REQUIRED","BALANCED_CONTENT_ERROR")
     else:raise RuntimeError("BALANCED_CONTENT_LIST_ACCEPTED")
+    # Synthetic format fixtures, independent of any benchmark document.
+    docs=[dict(document_id="R0042",text="업무 기록 (2025년 3월 17일)\n금액: 800만원"),
+          dict(document_id="R0098",text="업무 기록 (2025년 6월 24일)\n금액: 900만원")]
+    ids=[d["document_id"] for d in docs]
+    for ans in ("R0042: 800만원","문서 1: 800만원\n문서 2: 900만원",
+                "**1. 업무 결과**\n800만원","### 1. 결과\n900만원","2025. 3. 17."):
+        ok,diag=number_scope(ans,docs,ids)
+        require(ok and diag["unsupported_atom_count"]==0,"BALANCED_NUM_FORMAT")
+    for ans in ("R0042: 700만원","문서 1: 700만원","**1. 금액** 700만원",
+                "R00420: 800만원","문서 7: 800만원","2025. 3. 19."):
+        ok,diag=number_scope(ans,docs,ids)
+        require(not ok and diag["unsupported_atom_count"]>0,"BALANCED_NUM_UNSUPPORTED")
     print("V7_BALANCED_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()
