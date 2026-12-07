@@ -59,7 +59,9 @@ def preload():
         from . import v7_final_ui_preview as final
         require(final.RUNTIME is not None,"REBUILD_FINAL_RUNTIME_REQUIRED")
         det=final.RUNTIME["detector"];_LOCK=final.LOCK
-    else:det=load_detector(a)
+    else:
+        from .v7_email_boundary import EmailBoundaryDetector
+        det=EmailBoundaryDetector(load_detector(a))
     from .v7_rebuild_sources import read_sources
     with connect(env) as c,c.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")

@@ -93,6 +93,16 @@ def preload():
         def call(payload):
             require(not old.contains_config_secret(str(payload)),"FINAL_SECRET_GUARD")
             obj,info=hcx_call(session,key,payload)
+            # The provider must use aliases, never generate raw personal data.
+            # Inspect only factual free text; document-list prose is discarded.
+            if isinstance(obj,dict) and obj.get("kind")=="FACTS" and isinstance(obj.get("answer"),str):
+                from .v7_answer_replay import inspect_scan
+                probe=ALIAS.sub(lambda m:" "*len(m.group()),obj["answer"])
+                try:clean,_,report=inspect_scan(probe,rt["detector"])
+                except Exception:
+                    clean=False;report=dict(reason="SCAN_FAILED")
+                emit("V7_FINAL_HCX_OUTPUT_SCAN",clean=clean,reason=report["reason"],raw_output_logged=False)
+                if not clean:obj=None;info=dict(info,error="OUTPUT_PII_GUARD")
             emit("V7_FINAL_HCX_RESULT",ok=obj is not None,seconds=info.get("seconds"),
                  error=info.get("error"),provider_code=info.get("provider_code"))
             return obj,info

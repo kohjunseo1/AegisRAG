@@ -43,6 +43,16 @@ def repair(text,typed,meta):
     require(all(not x or y for x,y in zip(cover(meta["mask_intervals"],len(text)),cover(masks,len(text)))),"EMAIL_PROTECTION_REGRESSION")
     return result,dict(meta,entities=result,mask_intervals=masks,audit_events=audit)
 
+class EmailBoundaryDetector:
+    """Apply the development-validated refinement at new inference boundaries.
+    Persisted detections and the frozen base model are not rewritten.
+    """
+    def __init__(self,detector):self.detector=detector
+    def detect(self,text):
+        typed,meta=self.detector.detect(text)
+        return repair(text,typed,meta)
+
+
 def self_test():
     samples=["a.b+tag@sub.example.com","alpha-beta@work.example.invalid","abc_12@dept.example.co.kr","ops@xn--test.example"]
     for address in samples:

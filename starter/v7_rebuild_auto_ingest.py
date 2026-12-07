@@ -114,7 +114,9 @@ def main():
         emit("V7_REBUILD_AUTO_COMPLETE",committed=0,review_staged=0,blocked=0,skipped=skipped,db_writes=False)
         return
     raw={r["id"]:dict(text=r["text"],doc_type=r["doc_type"]) for r in pending}
-    detector=load_detector(a)
+    from .v7_email_boundary import EmailBoundaryDetector
+    detector=EmailBoundaryDetector(load_detector(a))
+    emit("V7_EMAIL_BOUNDARY_ACTIVE",scope="new_ingestion",existing_rows_rewritten=False)
     detected,projected,excluded,states=detect_source(raw,detector,key)
     emit("V7_REBUILD_AUTO_GATE",status_counts=states,db_writes=False)
     original={r["id"]:r for r in pending}

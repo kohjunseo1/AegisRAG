@@ -101,7 +101,14 @@ def load_runtime(a,*,resident=None):
     else:
         from huggingface_hub import snapshot_download
         folder,_=provision(manifest,DEFAULT_LOCAL,fetch=lambda m:snapshot_download(m['repo_id'],revision=m['revision'],allow_patterns=sorted(m['sha256']),local_files_only=True,token=False))
-    t0=time.perf_counter();detector=resident["detector"] if resident else ContextValidatedOnepass(folder);ner_init=time.perf_counter()-t0;prepared={};states=Counter();query_prep={}
+    t0=time.perf_counter()
+    if resident:detector=resident["detector"]
+    else:
+        detector=ContextValidatedOnepass(folder)
+        if rebuild:
+            from .v7_email_boundary import EmailBoundaryDetector
+            detector=EmailBoundaryDetector(detector)
+    ner_init=time.perf_counter()-t0;prepared={};states=Counter();query_prep={}
     class Capture:
         def detect(self,text):self.typed,self.meta=detector.detect(text);return self.typed,self.meta
     from kiwipiepy import Kiwi
@@ -327,7 +334,7 @@ def query_packet(text,rt):
         result=rank_with_ce(prior,prefix,logits,cond)
     else:
         prefix=base[:k] if can_ce else []
-        if len(prefix)>=2:
+        if len(prefix)>=2 or (len(prefix)==1 and route=="semantic" and rt.get("relevance_gate",False)):
             ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,corpus.plain[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
         result=rank_with_ce(base,prefix,logits,cond)
         result,_=registry_ranks(result,sem,person_docs,req,ns,rs,exact)
