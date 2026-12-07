@@ -25,7 +25,7 @@ HOME=Path.home()
 AUDIT=HOME/"aegis_private_audit"
 HOST="127.0.0.1"
 from . import config
-PORT,DB=(5547,"aegisrag_v7_holdout2") if config.V7_HOLDOUT2 else (5546,"aegisrag_v7_rebuild")
+PORT,DB=(5548,"aegisrag_v7_holdout2_final") if config.V7_HOLDOUT2_FINAL else (5547,"aegisrag_v7_holdout2") if config.V7_HOLDOUT2 else (5546,"aegisrag_v7_rebuild")
 LOCK=738219461083
 TABLES=("rag.document_info","rag.chunks","vault.person","vault.person_mention","vault.token_map","auth.data_version")
 COL_NAMES=["doc_id","owner_key","role","name_token",*COLS,"source_hash","reason","start_offset","end_offset","mention_token","candidate_group_id","evidence"]
@@ -164,7 +164,7 @@ def check(cur,a,key,plan):
          nonready_chunks=0,nonready_mentions=0,registry_validated=True,embedding_readback=True)
 
 
-def apply(a,env,key,plan):
+def apply(a,env,key,plan,*,reuse_vectors=None):
     from psycopg.types.json import Jsonb
     from .data_version import fingerprint
     c,docs,chunks,mapping,mentions,counts,inputs=plan
@@ -173,7 +173,10 @@ def apply(a,env,key,plan):
         empty(cur)
     dense=Dense(a.batch,a.threads)
     meta=vector_meta(dense);fp=sha(canonical(meta))
-    vectors=encode_inputs(dense,inputs,chunks)
+    if reuse_vectors is None:vectors=encode_inputs(dense,inputs,chunks)
+    else:
+        need(config.V7_HOLDOUT2_FINAL,"REUSE_BASELINE_SCOPE")
+        vectors=reuse_vectors(dense,meta,inputs,chunks)
     emit("V7_REBUILD_EMBEDDINGS_READY",unique_inputs=len(vectors),index_entries=len(inputs),
          chunk_entries=len(chunks),duplicate_inference_avoided=len(inputs)+len(chunks)-len(vectors))
     with connect(env) as conn,conn.cursor() as cur:

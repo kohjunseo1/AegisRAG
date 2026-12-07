@@ -182,6 +182,13 @@ def preload():
     require(1<=a.threads<=8,"FINAL_PREVIEW_THREADS")
     os.umask(0o077)
     a.rebuild_db=config.V7_REBUILD_E2E
+    if config.V7_HOLDOUT2:
+        h2run="improved_v1" if config.V7_HOLDOUT2_FINAL else "baseline_v2"
+        a.documents=Path.home()/"aegis_private_audit"/"holdout2"/h2run/"holdout2_public.jsonl"
+        require(a.documents.is_file(),"H2_UI_SOURCE_MISSING")
+        require(os.getenv("AEGIS_V7_AUTO_REVIEW")!="1","H2_UI_REVIEW_READ_ONLY")
+        require(os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1","H2_UI_RESTORE_DISABLED")
+        require(os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1","H2_UI_EXTERNAL_DISABLED")
     rt=live.load_runtime(a)
     balanced=os.getenv("AEGIS_V7_ANSWER_BALANCED")=="1"
     v4_enabled=os.getenv("AEGIS_V7_ANSWER_V4")=="1"
@@ -246,7 +253,7 @@ def preload():
     old.MODELS=dict(detector=rt["detector"],dense=rt["dense"],source=dict(rt["ready"]) if a.rebuild_db else old.source_hashes())
     old.LOCK=LOCK
     emit("V7_FINAL_UI_READY",documents=len(rt["ready"]),hcx=CALL is not None,
-        db="aegisrag_v7_rebuild" if a.rebuild_db else "aegisrag_v7_e2e",name_ce4=rt["name_k_override"]==4,relevance_gate=rt["relevance_gate"],
+        db=config.DB_NAME,name_ce4=rt["name_k_override"]==4,relevance_gate=rt["relevance_gate"],
         synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=not((a.rebuild_db or os.getenv("AEGIS_V7_REVIEW_APPEND")=="1") and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),db_writes=False)
 
 def refresh_runtime():

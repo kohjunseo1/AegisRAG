@@ -20,7 +20,10 @@ V7_SYNTHETIC_UI = os.getenv("AEGIS_V7_SYNTHETIC_UI") == "1"
 V7_FINAL_UI = os.getenv("AEGIS_V7_FINAL_UI") == "1"
 V7_REBUILD_REVIEW = os.getenv("AEGIS_V7_REBUILD_REVIEW") == "1"
 V7_REBUILD_E2E = os.getenv("AEGIS_V7_REBUILD_E2E") == "1"
-if V7_REBUILD_E2E and not (V7_SYNTHETIC_UI and V7_FINAL_UI and V7_REBUILD_REVIEW):
+V7_HOLDOUT2 = os.getenv("AEGIS_V7_HOLDOUT2") == "1"
+if V7_HOLDOUT2 and V7_REBUILD_REVIEW:
+    raise RuntimeError("HOLDOUT2_REVIEW_READ_ONLY")
+if V7_REBUILD_E2E and not (V7_SYNTHETIC_UI and V7_FINAL_UI and (V7_REBUILD_REVIEW or V7_HOLDOUT2)):
     raise RuntimeError("REBUILD_E2E_REQUIRES_ALL_LOCAL_FLAGS")
 if V7_REBUILD_REVIEW and not V7_SYNTHETIC_UI:
     raise RuntimeError("REBUILD_REVIEW_REQUIRES_SYNTHETIC_UI")
@@ -64,10 +67,11 @@ async def lifespan(app):
             from starter.v7_ranking import require
             target_guard()
             with connection() as c:
-                require(c.execute("SELECT current_database() AS db").fetchone()["db"]=="aegisrag_v7_rebuild","NATIVE_AUTH_DB")
+                require(c.execute("SELECT current_database() AS db").fetchone()["db"]==config.DB_NAME,"NATIVE_AUTH_DB")
             with rag_conn() as c:
-                require(c.execute("SELECT current_database()").fetchone()[0]=="aegisrag_v7_rebuild","NATIVE_RAG_DB")
-            final_preload();review_preload()
+                require(c.execute("SELECT current_database()").fetchone()[0]==config.DB_NAME,"NATIVE_RAG_DB")
+            final_preload()
+            if not V7_HOLDOUT2:review_preload()
         await run_in_threadpool(prepare_runtime)
         yield
         return
@@ -94,7 +98,7 @@ async def lifespan(app):
 
 app = FastAPI(title="가명처리 검색 챗봇", lifespan=lifespan)
 app.include_router(business_router)
-if V7_SYNTHETIC_UI:
+if V7_SYNTHETIC_UI and not V7_HOLDOUT2:
     from starter.v7_document_review import router as v7_review_router
     app.include_router(v7_review_router)
 if V7_SYNTHETIC_UI:

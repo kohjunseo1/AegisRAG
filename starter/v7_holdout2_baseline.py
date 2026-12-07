@@ -181,19 +181,21 @@ def score(a,d):
         return {k:{n:(len(v) if n=="n" else sum(v)/len(v) if v else None) for n,v in x.items()} for k,x in result.items()}
     candidate=json.loads((d/"candidate.json").read_text())
     ds=detection_score(read_jsonl(d/"gold"/FILES[1]),pred,read_jsonl(d/FILES[0]))
+    improved=bool(m.get("holdout2_informed_improvement"))
     result=dict(manifest=m,document_states=candidate["states"],storage_counts=candidate["counts"],
         detection_exact_span=ds,detection_method="local exact label/start/end micro; official run_compare not present in branch",
         detector_status=dict(Counter(r["detector_status"] for r in pred)),
         gate_reasons=dict(Counter(r.get("gate_status","UNKNOWN")+":"+r.get("gate_reason","unknown") for r in pred)),
         review_event_types=dict(Counter(str(e.get("label"))+":"+str(e.get("source")) for r in pred for e in r.get("review_events",[]))),
         execution_fix="F2 512-token pair windows; original failed run retained",
+        holdout2_informed_improvement=improved,
         gate_by_type=json.loads((d/"gate_summary.json").read_text())["by_type"],
         official_ranked_retrieval=aggregate(run),
         selected_retrieval=aggregate([dict(qid=r["qid"],ranked_doc_ids=r["selected_doc_ids"]) for r in run]),
         evidence_retrieval=aggregate([dict(qid=r["qid"],ranked_doc_ids=r["evidence_doc_ids"]) for r in run]),
         query_errors=sum(bool(r["error"]) for r in run),query_routes=dict(Counter(str(r["route"]) for r in run)),
         mean_query_seconds=sum(r["seconds"] for r in run)/len(run),
-        query_count=len(run),first_run=False,first_complete_after_execution_fix=True,model_or_threshold_changes=False,review_auto_approved=False,
+        query_count=len(run),first_run=False,first_complete_after_execution_fix=not improved,model_or_threshold_changes=False,review_auto_approved=False,
         hcx_answer_tested=False,live_acl_tested=False)
     jsonout(d/"baseline_summary.json",result)
     emit("H2_BASELINE_COMPLETE",summary=str(d/"baseline_summary.json"),
