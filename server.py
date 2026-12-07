@@ -61,11 +61,12 @@ async def lifespan(app):
         def prepare_runtime():
             from starter.v7_acl_runtime import target_guard
             from starter.db import rag_conn
+            from starter.v7_ranking import require
             target_guard()
             with connection() as c:
-                assert c.execute("SELECT current_database() AS db").fetchone()["db"]=="aegisrag_v7_rebuild"
+                require(c.execute("SELECT current_database() AS db").fetchone()["db"]=="aegisrag_v7_rebuild","NATIVE_AUTH_DB")
             with rag_conn() as c:
-                assert c.execute("SELECT current_database()").fetchone()[0]=="aegisrag_v7_rebuild"
+                require(c.execute("SELECT current_database()").fetchone()[0]=="aegisrag_v7_rebuild","NATIVE_RAG_DB")
             final_preload();review_preload()
         await run_in_threadpool(prepare_runtime)
         yield
