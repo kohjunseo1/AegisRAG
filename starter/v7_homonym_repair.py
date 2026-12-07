@@ -1,0 +1,372 @@
+"""Read-only A187 alias and independent contact repair hypotheses. No serving changes."""
+import argparse
+from collections import Counter, defaultdict
+from itertools import combinations
+import hashlib
+import inspect
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+
+def need(ok, code):
+    if not ok: raise RuntimeError(code)
+
+def row_manifest(docs, mapping):
+    out={}
+    for doc in docs:
+        for q in doc["rows"]:
+            i=q["index"];v,ms,groups=mapping[i]
+            need(v not in out and q["groups"]==groups and len(q["pairs"])==len(ms),"F2_ROW_MAPPING")
+            out[v]=(i,json.dumps([doc["text"],{k:x for k,x in q.items() if k!="index"},ms],
+                 ensure_ascii=False,sort_keys=True,separators=(",",":")))
+    need(len(out)==len(mapping),"F2_ROW_COVERAGE")
+    return out
+
+def pair(a,b): return tuple(sorted((a,b)))
+
+def atomic_json(path,data):
+    path=path.resolve()
+    need(path.is_relative_to((Path.home()/"aegis_private_audit").resolve()),"OUTPUT_PATH")
+    path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+    fd,tmp=tempfile.mkstemp(dir=path.parent,prefix=".merge-trace-")
+    try:
+        with os.fdopen(fd,"w") as f:json.dump(data,f,ensure_ascii=False,indent=2,allow_nan=False)
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
+
+
+# Experimental hypotheses only. Different contact numbers can belong to one person;
+# never use a proposed partition for restoration or a confirmed identity.
+CONTACT={"phone_number","email","resident_registration_number"}
+
+def direct_evidence(groups, names, attrs, links, local_pairs):
+    by_m={m:set() for m in names}; observations=defaultdict(set)
+    for v,ms in links.items():
+        if not ms or attrs[v][0] not in CONTACT:continue
+        # One occurrence may have several repeated same-name mentions, but
+        # must not be inherited from an unverified cross-name alias.
+        if len({names[m] for m in ms})!=1 or len({m[0] for m in ms})!=1:continue
+        if any(pair(x,y) not in local_pairs for x,y in combinations(ms,2)):continue
+        val=attrs[v]
+        for m in ms:by_m[m].add(val)
+        observations[val].add(v)
+    return by_m,observations
+
+def disjoint(a,b,lab):
+    x={v for k,v in a if k==lab};y={v for k,v in b if k==lab}
+    return bool(x and y and not x&y)
+
+def alias_parts(group,names,scores,anchors,local_pairs):
+    buckets=defaultdict(set)
+    for m in group:buckets[names[m]].add(m)
+    parts=[set(v) for _,v in sorted(buckets.items())]
+    # Candidate separation only when cross-document evidence contradicts
+    # the alias and no independently attributed shared value supports it.
+    conflict=set()
+    for i,j in combinations(range(len(parts)),2):
+        a,b=parts[i],parts[j]
+        cross=[scores.get(pair(x,y)) for x in a for y in b if x[0]!=y[0]]
+        if any(anchors[x]&anchors[y] for x in a for y in b if x[0]!=y[0]):continue
+        if sum(v is not None and v<.3 for v in cross)>=2:
+            conflict.add((i,j))
+    if not conflict:return [set(group)],0
+    # Complete-link on alias name buckets, so a third name cannot bridge a conflict.
+    clusters=[{i} for i in range(len(parts))]
+    while True:
+        eligible=[]
+        for i,j in combinations(range(len(clusters)),2):
+            if any(tuple(sorted((x,y))) in conflict for x in clusters[i] for y in clusters[j]):continue
+            strength=max((scores.get(pair(x,y),0) for u in clusters[i] for v in clusters[j]
+                          for x in parts[u] for y in parts[v]),default=0)
+            if strength>=.5:eligible.append((strength,i,j))
+        if not eligible:break
+        _,i,j=max(eligible,key=lambda t:(t[0],-t[1],-t[2]))
+        clusters[i].update(clusters.pop(j))
+    return [set().union(*(parts[i] for i in c)) for c in clusters],len(conflict)
+
+def contact_parts(group,names,scores,anchors,local_pairs):
+    # Preserve same-name local links as atomic blocks within this hypothesis.
+    blocks=[]
+    for m in sorted(group):
+        hits=[i for i,b in enumerate(blocks) if any(names[x]==names[m] and
+                pair(x,m) in local_pairs for x in b)]
+        if not hits:blocks.append({m});continue
+        i=hits[0];blocks[i].add(m)
+        for j in reversed(hits[1:]):blocks[i].update(blocks.pop(j))
+    n=len(blocks);weights={};bad=set()
+    for i,j in combinations(range(n),2):
+        vals=[]
+        for x in blocks[i]:
+            for y in blocks[j]:
+                p=scores.get(pair(x,y))
+                if p is None:continue
+                # Do not let weak positive paths override independently observed
+                # competing contact values when the original model also rejects.
+                if p<.3 and not anchors[x]&anchors[y] and any(
+                        disjoint(anchors[x],anchors[y],lab) for lab in CONTACT):
+                    bad.add((i,j))
+                p=max(1e-6,min(1-1e-6,p))
+                vals.append(math.log(p/(1-p)))
+        weights[i,j]=sum(vals)/len(vals) if vals else 0.
+    if not bad:return [set(group)],0,"unchanged"
+    # Exact signed partition (subset DP), bounded by local component count.
+    if n<=12:
+        valid=[True]*(1<<n);value=[0.]*(1<<n)
+        for mask in range(1,1<<n):
+            bit=mask&-mask;i=bit.bit_length()-1;rem=mask^bit
+            others=[j for j in range(n) if rem>>j&1]
+            valid[mask]=valid[rem] and all(tuple(sorted((i,j))) not in bad for j in others)
+            value[mask]=value[rem]+sum(weights[tuple(sorted((i,j)))] for j in others)
+        best=[0.]*(1<<n);pick=[0]*(1<<n)
+        for mask in range(1,1<<n):
+            bit=mask&-mask;sub=mask;score=-float("inf")
+            while sub:
+                if sub&bit and valid[sub]:
+                    z=value[sub]+best[mask^sub]
+                    if z>score:score=z;pick[mask]=sub
+                sub=(sub-1)&mask
+            best[mask]=score
+        chunks=[];mask=(1<<n)-1
+        while mask:
+            sub=pick[mask];need(sub>0,"PARTITION_DP")
+            chunks.append(set().union(*(blocks[i] for i in range(n) if sub>>i&1)))
+            mask^=sub
+        return chunks,len(bad),"exact"
+    # Deterministic bounded alternative for larger groups; no global optimum claim.
+    clusters=[{i} for i in range(n)]
+    while True:
+        best=None
+        for i,j in combinations(range(len(clusters)),2):
+            pairs=[tuple(sorted((x,y))) for x in clusters[i] for y in clusters[j]]
+            if any(p in bad for p in pairs):continue
+            gain=sum(weights[p] for p in pairs)
+            if gain>0 and (best is None or (gain,-i,-j)>best[0]):best=((gain,-i,-j),i,j)
+        if best is None:break
+        _,i,j=best;clusters[i].update(clusters.pop(j))
+    return [set().union(*(blocks[i] for i in c)) for c in clusters],len(bad),"greedy"
+
+def repair(groups, names, attrs, links, scores, local_pairs, mode):
+    anchors,observations=direct_evidence(groups,names,attrs,links,local_pairs)
+    out=[];diag=Counter()
+    for g in groups:
+        parts=[set(g)]
+        if "alias" in mode:
+            parts,k=alias_parts(g,names,scores,anchors,local_pairs)
+            diag["alias_conflict_pairs"]+=k
+            diag["alias_split_groups"]+=len(parts)>1
+        for part in parts:
+            if "contact" in mode:
+                ps,k,algorithm=contact_parts(part,names,scores,anchors,local_pairs)
+                diag["contact_conflict_blocks"]+=k
+                diag["contact_split_groups"]+=len(ps)>1
+                diag["contact_"+algorithm]+=1
+            else:ps=[part]
+            out.extend(ps)
+    loc={m:i for i,g in enumerate(out) for m in g}
+    need(len(loc)==sum(map(len,out))==sum(map(len,groups)) and set(loc)==set(names),"PARTITION")
+    kept={};held={}
+    for v,ms in links.items():
+        ids={loc[m] for m in ms}
+        if len(ids)==1:kept[v]=tuple(sorted(ms));continue
+        # Only recover a provisional link if a single candidate has an
+        # independently attributed identical value in another document.
+        support={loc[m] for m in ms if attrs[v] in anchors[m]}
+        # A direct same-occurrence match is insufficient.
+        support={i for i in ids if any(attrs[v] in anchors[x] and x[0]!=v[0]
+                                        for x in out[i])}
+        if mode.endswith("rescue") and len(support)==1 and attrs[v][0] in CONTACT:
+            i=next(iter(support));kept[v]=tuple(sorted(m for m in ms if loc[m]==i))
+            diag["provisional_rescued_attributes"]+=1
+        else:held[v]=ms
+    diag["held_attributes"]=len(held)
+    diag["anchored_mentions"]=sum(bool(v) for v in anchors.values())
+    return out,kept,dict(diag)
+
+def self_test():
+    a,b,c,d=[(x,0,3) for x in "ABCD"]
+    names={a:"alpha",b:"alpha",c:"alpha",d:"beta"}
+    attrs={("A","phone_number",10,20):("phone_number","x"),
+           ("B","phone_number",10,20):("phone_number","y")}
+    links={v:((a,) if v[0]=="A" else (b,)) for v in attrs}
+    sc={pair(a,b):.1,pair(a,c):.9,pair(b,c):.8,
+        pair(a,d):.1,pair(b,d):.1,pair(c,d):.9}
+    gs,ls,dg=repair([{a,b,c,d}],names,attrs,links,sc,set(),"alias_contact")
+    need(all(not ({a,b}<=g or (d in g and len(g)>1)) for g in gs),"REPAIR_CONFLICT")
+    need(ls==links and dg["alias_split_groups"]==1 and dg["contact_split_groups"]==1,"REPAIR_DIAG")
+    x=("A",4,7)
+    ns={a:"alpha",x:"alpha"}
+    an,_=direct_evidence([{a,x}],ns,{next(iter(attrs)):next(iter(attrs.values()))},
+                         {next(iter(attrs)):(a,x)},{pair(a,x)})
+    need(an[a] and an[a]==an[x],"MULTI_MENTION_ANCHOR")
+    print("V7_HOMONYM_REPAIR_SELF_TEST_PASS",flush=True)
+
+def context_report(path,rows,truth,baseline,token):
+    # Development diagnosis only. Mask detected spans and common untagged
+    # numeric/email patterns. This is NOT certified anonymization.
+    # Keep this file local until separately checked for residual identifiers.
+    import re
+    selected={m[0] for g in baseline if len({truth[m] for m in g})>1 for m in g}
+    classes={};out=[]
+    for did,txt,es in rows:
+        if did not in selected:continue
+        fragments=[];pos=0
+        for e in es:
+            a,b,lab=e["start"],e["end"],e["label"]
+            v=token(None,lab,txt[a:b])[0]
+            k=(lab,v)
+            label=classes.setdefault(k,lab.upper()+"_"+str(len(classes)+1))
+            fragments.extend([txt[pos:a],"["+label+"]"]);pos=b
+        fragments.append(txt[pos:])
+        text="".join(fragments)
+        text=re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}","[EXTRA_EMAIL]",text)
+        text=re.sub(r"\d(?:[\d .()+-]*\d){5,}","[EXTRA_NUMBER]",text)
+        out.append(dict(doc_id=did,text=text))
+    atomic_json(path,dict(scope="LOCAL_REVIEW_REQUIRED_BEFORE_SHARING",
+        certified_anonymous=False,contains_document_context=True,documents=out))
+    return len(out)
+def run(a):
+    from . import v7_reer_bridge as J,v7_reer_eval as V
+    from .v7_person_profile import profile
+    from .s2_pseudonymizer import make_hmac_token
+    from tools.benchmark_s2_ownership_o4 import refine,nodes_for
+    from tools.benchmark_s2_identity_graph import team_source,suffix
+    import benchmark_a187_finish as Z
+    import benchmark_a187_scope as S
+    from threadpoolctl import threadpool_limits
+    B,H,G,I,F,P,D,C,R,E=S.B,S.H,S.G,S.I,S.F,S.P,S.D,S.C,S.R,S.E
+    need(V.sha(a.documents)==V.DOC_SHA and C.SHA==J.DATA_SHA and
+         J.sha(a.checkpoint/"best.safetensors")==C.CK,"SOURCE_HASH")
+    policies=json.loads((a.checkpoint/"policies.json").read_text())
+    locked=dict(policies["unique_alias"])
+    need(locked["best_f1"][:2]==[.3,0] and locked["p95"][:2]==[.95,0],"LOCKED_POLICIES")
+    model={"locked_policies":policies}
+    payload=json.loads(J.locate_payload(a.data).read_text())
+    need(payload["base_revision"]==J.REV and payload["source_revision"]==E.REV,"PINNED_PAYLOAD")
+    rows,key,ready=J.read_detected(a.documents)
+    bundle=json.loads(a.bundle.read_text())
+    need(bundle["schema"]=="v7_a187_comparison_v1" and bundle["document_hashes"]==ready and
+         all(bundle[k] is False for k in ("db_writes","restore_authorized","external_transfer_approved")),"BUNDLE_DRIFT")
+    ref=bundle["candidates"]["rank_guard_holder"]
+    rg=[set(map(tuple,g)) for g in ref["groups"]]
+    rl={tuple(x["occurrence"]):tuple(sorted(map(tuple,x["mentions"]))) for x in ref["links"]}
+    def token(_,lab,val):return make_hmac_token(key,lab,val)
+    own=team_source(False);t4=E.team4_source(J.AUDIT/"source_cache/team4"/E.REV,False)
+    with threadpool_limits(limits=a.threads):
+        fit=J.train_gb(a,payload,model,own,token,refine,nodes_for,t4,suffix,S)
+        d,b,docs,mapping=J.build(rows,own,t4,token,refine,nodes_for,suffix,model,B)
+        full=row_manifest(docs,mapping)
+        fingerprint=hashlib.sha256(json.dumps(dict(rows=sorted((v,sig) for v,(_,sig) in full.items()),
+            checkpoint=C.CK,base=J.REV,train=C.SHA,policy=policies,pin=J.PIN,
+            source={p.name:J.sha(p) for p in sorted(a.source.glob("*.py"))},bridge=J.sha(Path(J.__file__))),
+            ensure_ascii=False,sort_keys=True).encode()).hexdigest()
+        cache=json.loads(a.score_cache.read_text())
+        need(cache["fingerprint"]==fingerprint,"F2_CACHE_DRIFT")
+        probs=cache["probabilities"]
+        need(len(probs)==len(mapping) and all(len(probs[i])==len(ms) and
+             all(isinstance(x,(float,int)) and 0<=x<=1 for x in probs[i])
+             for i,(_,ms,_) in mapping.items()),"F2_CACHE_SHAPE")
+        ranked=B.fill(d,mapping,probs)
+        n,ps,fs=C.design(d,b,suffix,"confidence")
+        sc=C.scores_for(fit,(n,ps,fs)) if ps else {}
+        _,_,flags=D.repair(d,ranked,suffix)
+        flags["union"].update(set(d["attrs"])-set(ranked))
+        ev=F.Fusion(d,suffix,flags["union"],n,sc=sc,t=.3)
+        screen=P.local_links(d,b,ev)["screened"];best=R.proposals(d,"best_f1")
+        strong,blocked,holder,_=S.occurrence_rules(d,own,token,refine)
+        links=S.choose(screen,best,strong,blocked,holder)["best_holder_rescue"]
+        h=E.cluster(n,sc,.5,True);f=H.features(d);obs=Z.filtered_evidence(d,links,ev)
+        groups,diag=Z.graph(n,sc,h,f,obs,.35,"rank",suffix)
+    gs=[set(g) for g in groups.values()]
+    ls={v:tuple(sorted(ms)) for v,ms in links.items()}
+    V.validate(gs,ls,set(d["nodes"]),d["attrs"])
+    need(set(map(frozenset,gs))==set(map(frozenset,rg)) and ls==rl,"FROZEN_PARITY")
+    local_pairs=V.pairs(d["local"].values())
+    gb_pairs={pair(*p) for p in E.pairs_for(h)}
+    need(len(ps)==len(fs),"FEATURE_LENGTH")
+    scores={pair(*p):float(v) for p,v in sc.items()}
+    feature_map={pair(*p):z for p,z in zip(ps,fs) if isinstance(z,dict)}
+    need(set(scores)<=set(pair(*p) for p in ps),"SCORE_PAIR_KEYS")
+    names={};profiles={}
+    for did,text,es in rows:
+        for e in es:
+            if e["label"]=="person":
+                x,y=e["start"],e["end"];m=(did,x,y)
+                names[m]=token(None,"person",text[x:y])[1]
+                profiles[m]=profile(text,x,y)
+
+    from .v7_homonym_audit import audit
+    predictions={"baseline":(gs,ls,{})}
+    for mode in ("alias","contact","alias_contact","alias_contact_rescue"):
+        predictions[mode]=repair(gs,names,d["attrs"],ls,scores,local_pairs,mode)
+        V.validate(predictions[mode][0],predictions[mode][1],set(names),d["attrs"])
+    # Predictions fixed before labels. Gold is used solely in development evaluation.
+    pgp=V.EVAL/"holdout_persons_gold.jsonl"
+    need(V.sha(pgp)==V.PERSON_SHA,"PERSON_HASH")
+    pg={str(x["id"]):x["persons"] for x in V.jsonl(pgp)}
+    truth={(doc,e["start"],e["end"]):e["person_id"] for doc in ready for e in pg[doc]}
+    need(set(truth)==set(names),"SPAN_DRIFT")
+    ref=json.loads(V.locate_reference(a.reference).read_text())
+    need(ref["document_sha256"]==V.DOC_SHA and ref["person_gold_sha256"]==V.PERSON_SHA,"REF_SOURCE")
+    texts={doc:text for doc,text,_ in rows};owner={};gold_attrs={}
+    for row in ref["rows"]:
+        doc=str(row["doc_id"])
+        if doc not in ready:continue
+        for e in row["attributes"]:
+            v=(doc,e["label"],e["start"],e["end"]);status=e["status"]
+            need(status in ("PERSON_ASSOCIATED","EVENT_OR_ORG","UNCERTAIN"),"REF_STATUS")
+            ps={truth[(doc,*m)] for m in e["owner_mentions"]} if status=="PERSON_ASSOCIATED" else set()
+            need(status!="PERSON_ASSOCIATED" or len(ps)==1,"REF_OWNER")
+            owner[v]=next(iter(ps)) if ps else None
+            gold_attrs[v]=(v[1],token(None,v[1],texts[doc][v[2]:v[3]])[0])
+    results={}
+    for mode,(gg,ll,dd) in predictions.items():
+        z=V.score(gg,ll,truth,owner,d["attrs"],gold_attrs)
+        z["homonym"]=audit(names,gg,truth,profiles)["same_name_cross_doc_pairs"]
+        z["diagnostics"]=dd
+        cases=[]
+        loc={m:i for i,g in enumerate(gg) for m in g}
+        for g in gs:
+            if len({truth[m] for m in g})<2:continue
+            pairs=[(x,y) for x,y in combinations(sorted(g),2)]
+            cases.append(dict(mentions=len(g),retained_fp=sum(truth[x]!=truth[y] and loc[x]==loc[y] for x,y in pairs),
+                     lost_tp=sum(truth[x]==truth[y] and loc[x]!=loc[y] for x,y in pairs)))
+        z["mixed_case_impact"]=cases
+        results[mode]=z
+        print("V7_HOMONYM_REPAIR_SUMMARY",json.dumps(dict(policy=mode,er=z["identity_cross_doc"],homonym=z["homonym"],
+              dictionary=z["dictionary_hypothesis_only"],ownership=z["ownership"],mixed_groups=z["mixed_groups"],
+              diagnostics=dd,mixed_case_impact=cases),sort_keys=True),flush=True)
+    need(results["baseline"]["homonym"]["fp"]==38 and results["baseline"]["identity_cross_doc"]["fp"]==46,"BASELINE_DRIFT")
+    count=context_report(a.context_out,rows,truth,gs,token)
+    atomic_json(a.out,dict(scope="A187_DEVELOPMENT_ONLY",independent_test=False,db_writes=False,
+                external_calls=0,restore_authorized=False,serving_changed=False,results=results))
+    print("V7_HOMONYM_REPAIR_RESULT",json.dumps(dict(policies=list(results),context_documents=count,
+          report=str(a.out),context_local_review=str(a.context_out),prefix_tested=False,db_writes=False),sort_keys=True),flush=True)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    home=Path.home();audit=home/"aegis_private_audit"
+    p.add_argument("--self-test",action="store_true");p.add_argument("--bundle",type=Path)
+    p.add_argument("--source",type=Path,default=home/"Downloads/a187_finish");p.add_argument("--data",type=Path)
+    p.add_argument("--documents",type=Path,default=home/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
+    p.add_argument("--checkpoint",type=Path,default=audit/"epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123")
+    p.add_argument("--cache",type=Path,default=audit/"epr17/epr18c3_cpu_scores")
+    p.add_argument("--root",type=Path,default=audit/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47")
+    p.add_argument("--score-cache",type=Path,default=audit/"e2e_runtime/incremental_f2_scores_v1.json")
+    p.add_argument("--out",type=Path,default=audit/"e2e_runtime/homonym_repair_v1.json")
+    p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=8)
+    p.add_argument("--context-out",type=Path,default=audit/"e2e_runtime/homonym_context_REVIEW_LOCAL.json")
+    p.add_argument("--reference",type=Path)
+    a=p.parse_args();self_test()
+    if a.self_test:return
+    need(a.bundle is not None and all(x.resolve().is_relative_to(audit.resolve()) for x in (a.bundle,a.out,a.score_cache))
+         and 1<=a.threads<=8 and a.batch>0,"ARGS")
+    os.umask(0o077);a.allow_download=False
+    os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",TOKENIZERS_PARALLELISM="false")
+    from . import v7_reer_bridge as J
+    with tempfile.TemporaryDirectory(prefix="v7-merge-trace-") as td:
+        J.install_imports(a.source,Path(td));run(a)
+
+if __name__=="__main__":main()

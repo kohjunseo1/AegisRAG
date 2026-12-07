@@ -1,0 +1,334 @@
+"""Read-only A187 Person-aware Retriever ablation against the final ER candidate snapshot.
+No identity authorization, DB updates, external inference, or serving activation.
+"""
+import argparse, hashlib, json, os, re, time, gc
+from pathlib import Path
+from collections import Counter, defaultdict
+import numpy as np
+from .v7_ranking import (Lexical, kiwi_terms, ranked, fusion, condition_ranks, cov, suffix, LocalCE, rerank_modes, rr_self_test, marked_view, require, emit)
+from .s2_pseudonymizer import make_hmac_token, canonicalize
+from .s2_query_controller import from_detector, region_paths, _key
+from .s2_project_projection import project
+TOKEN=re.compile(r'<[A-Z_]+_[0-9a-f]{24}>|\[REDACTED_UNCLASSIFIED\]|\[ROLE_REFERENCE\]')
+LABELS={'person':'인물','phone_number':'전화번호','email':'이메일','address':'주소','resident_registration_number':'정보','account_number':'계좌번호','card_number':'카드번호'}
+BGE_REPO='BAAI/bge-m3'; BGE_REV='9a0624b896d81da7492a910ffa53731274b6cf3d'
+def plain(s):return ' '.join(TOKEN.sub(' ',s).split())
+def mark(s,mapping,names):
+    # Equivalent label projection for isolated replacements. Adjacent original
+    # masks may differ from old offset-union view; evaluate actual DB variant.
+    def replace(m):
+        l,n=mapping.get(m.group(),(None,None));tag=LABELS.get(l,'정보')
+        if l=='person':
+            slots=[i for i,q in enumerate(names,1) if n==q or suffix(n,q)]
+            if len(slots)==1:tag='검색인물'+str(slots[0])
+        return ' '+tag+' '
+    return ' '.join(TOKEN.sub(replace,s).split())
+def region_keys(normalized,key):
+    out=set()
+    for a,b,p in region_paths(normalized):
+        if a==0:
+            out.add(_key(key,p))
+            if p.count('/')==2:out.add(_key(key,p.rsplit('/',1)[0]))
+    return out
+class Dense:
+    def __init__(self,batch,threads):
+        import torch
+        from huggingface_hub import snapshot_download
+        from transformers import AutoTokenizer,AutoModel
+        torch.set_num_threads(threads);self.torch=torch;self.batch=batch
+        folder=Path(snapshot_download(BGE_REPO,revision=BGE_REV,token=False,local_files_only=True))
+        require((folder/'model.safetensors').is_file() or (folder/'model.safetensors.index.json').is_file(),'SAFE_WEIGHTS_MISSING')
+        pooling=json.loads((folder/'1_Pooling/config.json').read_text());modes=[k for k,v in pooling.items() if k.startswith('pooling_mode_') and v is True];require(len(modes)==1 and modes[0] in ('pooling_mode_mean_tokens','pooling_mode_cls_token'),'POOLING_UNSUPPORTED');self.mode=modes[0]
+        self.tok=AutoTokenizer.from_pretrained(str(folder),local_files_only=True,trust_remote_code=False)
+        self.model=AutoModel.from_pretrained(str(folder),local_files_only=True,trust_remote_code=False,use_safetensors=True,torch_dtype=torch.float32).eval()
+    def encode(self,texts,kind):
+        out=[];torch=self.torch
+        with torch.inference_mode():
+            for i in range(0,len(texts),self.batch):
+                x=self.tok(texts[i:i+self.batch],padding=True,truncation=True,max_length=512,return_tensors='pt');h=self.model(**x).last_hidden_state
+                if self.mode=='pooling_mode_cls_token':v=h[:,0]
+                else:
+                    mask=x['attention_mask'].unsqueeze(-1);v=(h*mask).sum(1)/mask.sum(1).clamp_min(1)
+                out.append(torch.nn.functional.normalize(v.float(),p=2,dim=1).cpu().numpy())
+                if i==0 or (i//self.batch+1)%10==0 or i+self.batch>=len(texts):emit('V7_DENSE_PROGRESS',kind=kind,done=min(i+self.batch,len(texts)),total=len(texts))
+        v=np.concatenate(out);require(v.shape==(len(texts),1024) and np.isfinite(v).all(),'EMBEDDING_INVALID');return v
+class Corpus:
+    def __init__(self,rows,mapping,group_rows,key,allowed):
+        self.mapping=mapping;self.text={};self.index=defaultdict(set);self.names=defaultdict(set);self.regions=defaultdict(set);self.groups=defaultdict(set);self.namegroups=defaultdict(set);self.chunk_regions={};self.address_regions={}
+        for cid,did,idx,text,tokens in rows:
+            require(did in allowed,'ACL_SCOPE');self.text.setdefault(did,[]).append(text);reg=set()
+            for t in tokens:
+                if t.startswith('region_v1_'):continue
+                require(t in mapping,'MAPPING_MISSING');l,n=mapping[t];self.index[t].add(did)
+                if l=='person':self.names[n].add(did)
+                if l=='address':
+                    keys=region_keys(n,key);self.address_regions[t]=keys;reg.update(keys)
+            self.chunk_regions[cid]=reg
+            for t in reg:self.regions[t].add(did)
+        self.text={d:'\n'.join(t) for d,t in self.text.items()};self.plain={d:plain(t) for d,t in self.text.items()}
+        for did,g,t in group_rows:
+            require(did in allowed and t in mapping and mapping[t][0]=='person','GROUP_ACL_SCOPE');self.groups[g].add(did);self.namegroups[(did,mapping[t][1])].add(g)
+    def conditions(self,manifest,names,regions):
+        attrs=list(dict.fromkeys((e['label'],e['token']) for e in manifest if e['label']!='person'))
+        req=[set(self.index[t]) for _,t in attrs];ns=[set().union(*(docs for name,docs in self.names.items() if name==n or suffix(name,n))) for n in names];exact=[set(self.names[n]) for n in names];rs=[set(self.regions[t]) for t in regions]
+        ids=any(l!='address' for l,t in attrs);address=any(l=='address' for l,t in attrs) or bool(rs);name=bool(ns);route='mixed' if sum((ids,address,name))>1 else 'identifier' if ids else 'address' if address else 'name' if name else 'semantic'
+        return req,ns,exact,rs,route
+
+
+class Registry:
+    """Version-scoped group and occurrence index. Unresolved candidates are
+    not inherited; a matching group is only a retrieval hint, never authority."""
+    def __init__(self,snap,detected,key,ready):
+        from .v7_er_final_policy import scoped,POLICY
+        require(snap["schema"]=="v7_er_candidate_snapshot_v1" and snap["policy"]==POLICY,"REGISTRY_SCHEMA")
+        require("append_policy" not in snap and all(snap[k] is False for k in
+                ("restore_authorized","serving_changed","db_writes","identity_ids_persistent","external_transfer_approved")),"REGISTRY_SCOPE")
+        payload=dict(snap);revision=payload.pop("snapshot_revision")
+        require(scoped(key,"snapshot",payload)==revision,"REGISTRY_HMAC")
+        require(len(snap["source_index"])==len(ready) and
+                {r["document_id"]:r["source_hash"] for r in snap["source_index"]}==ready,"REGISTRY_SOURCE_DRIFT")
+        require({d for d,_,_ in detected}==set(ready),"REGISTRY_DOCUMENTS")
+        self.revision=revision;self.docs=defaultdict(set);self.by_name=defaultdict(set)
+        self.by_attr=defaultdict(set);self.group_names=defaultdict(set)
+        self.group_attrs=defaultdict(set);self.direct=defaultdict(set)
+        self.group_rows=[];self.pending=set();self.doc_tokens=defaultdict(set)
+        refs={};attrs={}
+        for did,raw,es in detected:
+            require(hashlib.sha256(raw.encode()).hexdigest()==ready[did],"REGISTRY_RAW_HASH")
+            for e in es:
+                lab,a,b=e["label"],e["start"],e["end"]
+                token,norm=make_hmac_token(key,lab,raw[a:b])
+                self.doc_tokens[did].add(token)
+                if lab=="person":
+                    ref=scoped(key,"mention",[did,ready[did],a,b])
+                    require(ref not in refs,"REGISTRY_DUP_MENTION")
+                    refs[ref]=(did,a,b,token,norm)
+                else:
+                    ref=scoped(key,"attribute_occurrence",[did,ready[did],lab,a,b])
+                    require(ref not in attrs,"REGISTRY_DUP_ATTRIBUTE")
+                    attrs[ref]=(did,lab,token)
+        require(len(snap["mentions"])==len(refs),"REGISTRY_MENTION_COUNT")
+        seen=set()
+        for m in snap["mentions"]:
+            ref=m["mention_ref"];require(ref in refs and ref not in seen,"REGISTRY_MENTION_REF")
+            did,a,b,_,_=refs[ref]
+            require((m["document_id"],m["start"],m["end"],m["source_hash"])==(did,a,b,ready[did]),"REGISTRY_MENTION_DRIFT")
+            seen.add(ref)
+        loc={};states={}
+        for g in snap["groups"]:
+            gid=g["group_revision"];ms=g["mention_refs"];state=g["status"]
+            require(gid not in states and ms and len(set(ms))==len(ms) and
+                    gid==scoped(key,"group_revision",[POLICY,sorted(ms)]),"REGISTRY_GROUP_REF")
+            require(state in ("RESOLVED_HYPOTHESIS","UNRESOLVED") and g["restore_authorized"] is False,"REGISTRY_GROUP_STATE")
+            states[gid]=state
+            for ref in ms:
+                require(ref in refs and ref not in loc,"REGISTRY_PARTITION")
+                loc[ref]=gid;did,_,_,token,norm=refs[ref]
+                self.docs[gid].add(did);self.by_name[norm].add(gid);self.group_names[gid].add(norm)
+                self.group_rows.append((did,gid,token))
+        require(set(loc)==set(refs),"REGISTRY_PARTITION_COVERAGE")
+        pending_refs=set()
+        for row in snap["pending"]:
+            ref=row["mention_ref"];gid=row["group_revision"]
+            require(ref not in pending_refs and loc.get(ref)==gid and states[gid]=="UNRESOLVED" and
+                    row["restore_authorized"] is False,"REGISTRY_PENDING")
+            pending_refs.add(ref);self.pending.add(gid)
+            require(all(c["group_revision"] in states and c["group_revision"]!=gid and
+                        c["status"]=="PROVISIONAL_ONLY" for c in row["candidates"]),"REGISTRY_PENDING_TARGET")
+        require(self.pending=={g for g,s in states.items() if s=="UNRESOLVED"},"REGISTRY_PENDING_COVERAGE")
+        require({r for r,g in loc.items() if g in self.pending}==pending_refs,"REGISTRY_PENDING_MEMBERS")
+        seen=set()
+        for e in snap["ownership"]:
+            ref=e["occurrence_ref"];gid=e["group_revision"];ms=e["mention_refs"]
+            require(ref in attrs and ref not in seen and gid in states and gid not in self.pending and ms,"REGISTRY_OWNER")
+            did,lab,token=attrs[ref]
+            require(all(loc.get(m)==gid and refs[m][0]==did for m in ms),"REGISTRY_OWNER_PROVENANCE")
+            seen.add(ref);self.by_attr[token].add(gid);self.group_attrs[gid].add(token);self.direct[gid,token].add(did)
+        # Search signals are scoped to source occurrences, never inherited attributes.
+        self.counts=dict(groups=len(states),mentions=len(refs),attributes=len(attrs),
+                         owned_occurrences=len(seen),pending=len(pending_refs))
+    def select(self,names,manifest,allowed):
+        """Single-name or identifier-only queries. Multi-person and unresolved
+        queries fall back to the ordinary hybrid search. ACL must be supplied
+        by caller; offline evaluation uses all READY only."""
+        names=list(dict.fromkeys(names))
+        tokens=list(dict.fromkeys(e["token"] for e in manifest if e["label"]!="person"))
+        if len(names)>1:return "MULTI_NAME",set()
+        if not names and not tokens:return "NO_IDENTITY_CONDITION",set()
+        if names:
+            candidates=set(self.by_name.get(names[0],set()))
+            if not candidates:return "NO_EXACT_NAME",set()
+        else:
+            candidates=set().union(*(self.by_attr.get(t,set()) for t in tokens))
+        # A named group counts as accessible only if at least one of its
+        # mentions is in scope; identifiers require direct in-scope evidence.
+        candidates={g for g in candidates if self.docs[g]&allowed}
+        if tokens:
+            candidates={g for g in candidates if g not in self.pending and
+                        all(self.direct[g,t]&allowed for t in tokens)}
+            if len(candidates)!=1:return "AMBIGUOUS_OR_UNOWNED_ATTR",set()
+            g=next(iter(candidates))
+            return "OWNED_ATTR_UNIQUE",self.docs[g]&allowed
+        if len(candidates)!=1:return "AMBIGUOUS_NAME",set()
+        g=next(iter(candidates))
+        if g in self.pending:return "UNRESOLVED_NAME",set()
+        return "UNIQUE_NAME_HINT",self.docs[g]&allowed
+
+def registry_ranks(base,semantic,docs,req,ns,rs,exact):
+    """Keep direct condition ordering unchanged; identity is a soft RRF
+    channel or a tier tie-break. Never hard filter semantic candidates."""
+    if not docs:return list(base),list(base)
+    rank={d:i for i,d in enumerate(base,1)}
+    # identity membership ties at rank one; no artificial doc-ID advantage.
+    pool=set(base)|docs
+    def direct(d):return (cov(d,req),cov(d,rs),cov(d,ns))
+    def hybrid(d):return 1/(60+rank[d]) if d in rank else semantic.get(d,0)/3
+    soft=sorted(pool,key=lambda d:(tuple(-v for v in direct(d)),
+                -(hybrid(d)+(0.5/61 if d in docs else 0)),
+                -cov(d,exact),rank.get(d,10**9),d))
+    tier=sorted(pool,key=lambda d:(tuple(-v for v in direct(d)), -int(d in docs),
+                -hybrid(d),-cov(d,exact),rank.get(d,10**9),d))
+    return soft,tier
+
+def registry_test():
+    from .v7_er_final_policy import snapshot
+    key=b"x"*32
+    raws={"A":"가상민 010-1234-5678","B":"가상민 010-9999-8888","C":"가상민"}
+    ready={d:hashlib.sha256(t.encode()).hexdigest() for d,t in raws.items()}
+    a,b,c=[(d,0,3) for d in "ABC"];va=("A","phone_number",4,len(raws["A"]))
+    vb=("B","phone_number",4,len(raws["B"]))
+    rows=[(d,t,[dict(label="person",start=0,end=3)]+
+           ([dict(label="phone_number",start=4,end=len(t))] if d!="C" else [])) for d,t in raws.items()]
+    dec=dict(mention=list(c),original=0,preferred=None,candidates=[
+       dict(part=0,template_similarity=.5,max_gb=.9),dict(part=1,template_similarity=.5,max_gb=.9)])
+    snap=snapshot(key,ready,[{a,b,c}],([{a,c},{b}],{},{}),
+                  ([{a},{b},{c}],{va:(a,),vb:(b,)},dict(decisions=[dec])))
+    reg=Registry(snap,rows,key,ready);name=make_hmac_token(key,"person","가상민")[1]
+    tok=make_hmac_token(key,"phone_number",raws["A"][4:])[0]
+    man=[dict(label="phone_number",token=tok)]
+    require(reg.select([name],[],set(raws))==("AMBIGUOUS_NAME",set()),"REGISTRY_AMBIGUOUS_TEST")
+    require(reg.select([name],man,set(raws))==("OWNED_ATTR_UNIQUE",{"A"}),"REGISTRY_ATTR_TEST")
+    require(reg.select([name],man,{"B","C"})[1]==set(),"REGISTRY_ACL_TEST")
+    require(reg.select([name],man+[dict(label="email",token="absent")],set(raws))[1]==set(),"REGISTRY_MISSING_TEST")
+    soft,tier=registry_ranks(["B","A"],{},{"A"},[{"B"}],[],[],[])
+    require(soft==tier==["B","A"],"REGISTRY_DIRECT_PRECEDENCE")
+    require(registry_ranks(["B","A"],{},set(),[],[],[],[])[0]==["B","A"],"REGISTRY_FALLBACK")
+    print("V7_PERSON_RETRIEVER_SELF_TEST_PASS",flush=True)
+
+
+def metrics(ranks,gold,confusable=None):
+    confusable=confusable or {}
+    out={};n=len(gold)
+    for mode,rows in ranks.items():
+        require(set(rows)==set(gold),'QUERY_COVERAGE');hit=[0,0,0];rr=0;rec=0;micro=0;den=0;complete=0;returned=0;total5=0;conf5=0;conf_before=0
+        for q,rel in gold.items():
+            r=rows[q];require(len(r)==len(set(r)),'DUP_RANK');returned+=bool(r);total5+=len(r[:5]);cf=confusable.get(q,set());conf5+=len(set(r[:5])&cf);conf_before+=sum(d in cf for d in r[:next((i for i,d in enumerate(r[:5]) if d in rel),5)]);m=len(set(r[:5])&rel);den+=len(rel);micro+=m;rec+=m/len(rel) if rel else 0;complete+=bool(rel) and rel<=set(r[:5]);rr+=next((1/i for i,d in enumerate(r,1) if d in rel),0)
+            for j,k in enumerate((1,3,5)):hit[j]+=bool(set(r[:k])&rel)
+        out[mode]=dict(hit1=hit[0]/n,hit3=hit[1]/n,hit5=hit[2]/n,mrr=rr/n,macro_recall5=rec/n,micro_recall5=micro/den if den else 0,complete5=complete,precision5=micro/total5 if total5 else None,returned_coverage=returned/n,confusable5=conf5,confusable_before_first_relevant=conf_before,hit_counts=hit,gold_memberships=den)
+    return out
+
+def self_test():
+    rr_self_test();key=b'x'*32;p,n=make_hmac_token(key,'person','가상민');t,m=make_hmac_token(key,'phone_number','010-1234-5678');mapping={p:('person',n),t:('phone_number',m)}
+    c=Corpus([('A#0','A',0,p+' 업무 '+t,[p,t])],mapping,[('A','g',p)],key,{'A'});assert c.plain['A']=='업무';assert mark(p,mapping,['가상민'])=='검색인물1';assert c.conditions([{'label':'phone_number','token':t}],['가상민'],[])[-1]=='mixed';assert metrics({'x':{'Q':['A']}},{'Q':{'A'}})['x']['hit1']==1
+    print('V7_DB_RETRIEVAL_SELF_TEST_PASS',flush=True)
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument('--out',type=Path);p.add_argument('--batch',type=int,default=4);p.add_argument('--threads',type=int,default=4);p.add_argument('--model-dir',type=Path);p.add_argument('--snapshot',type=Path,default=Path.home()/'aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json');p.add_argument('--documents',type=Path,default=Path.home()/'AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl');p.add_argument('--self-test',action='store_true');a=p.parse_args();self_test();registry_test()
+    if a.self_test:return
+    require(a.out and not a.out.exists() and a.out.resolve().is_relative_to((Path.home()/'aegis_private_audit').resolve()),'OUTPUT_REQUIRED_OR_EXISTS');require(a.batch>0 and a.threads>0,'BAD_ARGS');os.umask(0o077)
+    from dotenv import dotenv_values
+    from . import config
+    from .v7_model_store import read_manifest,verify,provision,DEFAULT_LOCAL
+    from .v7_context_validated import ContextValidatedOnepass
+    import psycopg
+    env=dotenv_values(Path.cwd()/'.env');require(Path.cwd().name=='privacy-rag-e2e' and config.DB_HOST==env.get('DB_HOST')=='127.0.0.1' and config.DB_PORT==5545 and env.get('DB_PORT')=='5545' and config.DB_NAME==env.get('POSTGRES_DB')=='aegisrag_v7_e2e' and config.DATA_VERSION=='v1' and config.EMBED_DIM==1024,'DB_TARGET_GUARD');key=bytes.fromhex(config.HMAC_KEY);require(len(key)==32 and config.HMAC_KEY==env.get('HMAC_KEY'),'KEY_GUARD')
+    from . import v7_reer_eval as V
+    require(V.sha(a.documents)==V.DOC_SHA,'DOCUMENT_HASH')
+    detected,dk,ready=V.read_detected(a.documents);require(dk==key and len(ready)==185,'READY_SCOPE')
+    registry=Registry(json.loads(a.snapshot.read_text()),detected,key,ready)
+    def connect():return psycopg.connect(host='127.0.0.1',port=5545,dbname='aegisrag_v7_e2e',user='migration_user',password=env['MIGRATION_PASSWORD'],connect_timeout=5)
+    def guard(cur):
+        cur.execute('SELECT version_num FROM public.alembic_version');require(cur.fetchall()==[('0008',)],'MIGRATION_GUARD');cur.execute("SELECT status FROM auth.data_version WHERE version='v1'");require(cur.fetchall()==[('BUILDING',)],'NOT_BUILDING')
+    def read(cur):
+        cur.execute("SELECT c.chunk_id,c.doc_id,c.chunk_idx,c.masked_text,c.tokens FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id WHERE d.privacy_status='READY' ORDER BY c.doc_id,c.chunk_idx");return cur.fetchall()
+    with connect() as conn,conn.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        guard(cur)
+        cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+        require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
+        rows=read(cur);allowed={r[1] for r in rows};require(allowed==set(ready),"A187_READY_SCOPE")
+        ts=sorted({t for r in rows for t in r[4] if not t.startswith('region_v1_')})
+        cur.execute('SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)',(ts,))
+        mapping={t:(l,n) for t,l,n in cur.fetchall()};require(set(mapping)==set(ts),"MAPPING_SCOPE")
+        bydoc=defaultdict(set)
+        for _,did,_,_,tokens in rows:bydoc[did].update(t for t in tokens if not t.startswith('region_v1_'))
+        require(all(registry.doc_tokens[d]==bydoc[d] for d in allowed),"REGISTRY_CHUNK_TOKEN_DRIFT")
+    corpus=Corpus(rows,mapping,registry.group_rows,key,allowed)
+    dids=sorted(corpus.plain)
+    emit("V7_PERSON_CORPUS_READY",docs=len(dids),chunks=len(rows),registry=registry.counts,scope="offline_all_READY_not_live_ACL")
+    root=Path.home()/'AegisRAG/step2_privacy_rag/local_eval';qp=root/'holdout_retrieval_queries.jsonl';gp=root/'holdout_retrieval_queries_gold.jsonl';qs=[]
+    for line in qp.read_text(encoding='utf-8-sig').splitlines():
+        if not line.strip():continue
+        r=json.loads(line);v=[r[k] for k in ('query','question','text') if isinstance(r.get(k),str)];require(v and len(set(v))==1,'QUERY_FORMAT');qs.append((r['qid'],v[0]))
+    require(len(qs)==len({q for q,_ in qs})==88,'QUERY_COUNT')
+    os.environ.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',HF_HUB_DISABLE_TELEMETRY='1',TOKENIZERS_PARALLELISM='false',PII_SPANS_CACHE='',PII_SPANS_FALLBACK='0',PII_SPANS_FILTER='0',PII_NUM_THREADS=str(a.threads))
+    manifest=read_manifest(Path.cwd()/'models/v7_model_release.json');require(manifest['revision']=='8ff10e86137c4abb2f402a0fd91264b7c02f6404','V7_REVISION')
+    if a.model_dir:folder=verify(a.model_dir,manifest)
+    else:
+        from huggingface_hub import snapshot_download
+        folder,_=provision(manifest,DEFAULT_LOCAL,fetch=lambda m:snapshot_download(m['repo_id'],revision=m['revision'],allow_patterns=sorted(m['sha256']),local_files_only=True,token=False))
+    detector=ContextValidatedOnepass(folder);prepared={};states=Counter()
+    class Capture:
+        def detect(self,text):self.typed,self.meta=detector.detect(text);return self.typed,self.meta
+    for i,(qid,text) in enumerate(qs,1):
+        cap=Capture();dec=from_detector(text,cap,key=key,lookup=corpus.index.__contains__,region_lookup=corpus.regions.__contains__);states[dec.status]+=1
+        if dec.output is not None and dec.status in ('SEARCH_READY','RECOVERED_LOCAL'):
+            require(dec.external_transfer_approved is False,'QUERY_EGRESS');m=dec.output.safe_token_manifest;names=list(dict.fromkeys(canonicalize('person',text[e['start']:e['end']]) for e in m if e['label']=='person'))
+            proj=project(text,dec.output,cap.meta,key=key,query=True,region_lookup=corpus.regions.__contains__);regions=tuple(sorted(set(dec.region_keys)|set(proj.region_keys)));mask=cap.meta['mask_intervals'];record={'mask_intervals':mask,'entities':cap.typed};qplain=' '.join(''.join(' ' if any(e['start']<=j<e['end'] for e in mask) else ch for j,ch in enumerate(text)).split());prepared[qid]=(qplain,marked_view(text,record,names),m,names,regions)
+        if i==1 or i%10==0 or i==88:emit('V7_QUERY_PROGRESS',done=i,total=88,states=dict(states))
+    del detector,cap;gc.collect();require(prepared,'NO_PREPARED_QUERIES')
+    from kiwipiepy import Kiwi
+    kiwi=Kiwi(num_workers=1);lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids});dense=Dense(a.batch,a.threads);dv=dense.encode([corpus.plain[d] for d in dids],'document');qids=sorted(prepared);qv=dense.encode([prepared[q][0] for q in qids],'query');scores=qv@dv.T;del dense,qv;gc.collect();ce=LocalCE(a.batch,a.threads)
+    modes=('RR0_DB','RR2_DB','RR4_DB','PERSON_SOFT','PERSON_TIER');ranks={m:{q:[] for q,_ in qs} for m in modes};exp=Counter();query_routes={};identity_states={};person_candidates={}
+    for i,q in enumerate(qids):
+        qp_,qm,manifest,names,regs=prepared[q];ds=dict(zip(dids,map(float,scores[i])));kl=lex.score(kiwi_terms(kiwi,qp_));dr=ranked(dids,ds,{});kr=ranked([d for d,v in kl.items() if v>0],kl,{});req,ns,exact,rs,route=corpus.conditions(manifest,names,regs);base,_=condition_ranks(fusion([(dr,2),(kr,1)],20),ns,req,rs,exact);cond=lambda d:(cov(d,req),cov(d,rs),cov(d,ns));marked={d:mark(corpus.text[d],mapping,names) for d in base[:8]};rr=rerank_modes(base,ce,qp_,qm,corpus.plain,marked,cond,route,8,bool(qp_));ranks['RR0_DB'][q]=base;ranks['RR2_DB'][q]=rr['RR2_condition'];ranks['RR4_DB'][q]=rr['RR4_fused']
+        state,person_docs=registry.select(names,manifest,allowed)
+        exp[state]+=1;query_routes[q]=route;identity_states[q]=state;person_candidates[q]=sorted(person_docs)
+        sem=fusion([(dr,2),(kr,1)],20)
+        soft,tier=registry_ranks(rr['RR2_condition'],sem,person_docs,req,ns,rs,exact)
+        ranks['PERSON_SOFT'][q]=soft;ranks['PERSON_TIER'][q]=tier
+        exp['queries_with_expansion']+=bool(person_docs-set(base))
+        exp['extra_candidates']+=len(person_docs-set(base))
+        if i==0 or (i+1)%10==0 or i+1==len(qids):emit('V7_RANK_PROGRESS',done=i+1,total=len(qids),ce_pairs=ce.pairs)
+    # Gold enters only after all ranks are fixed.
+    gold={};confusable={}
+    for line in gp.read_text(encoding='utf-8-sig').splitlines():
+        if line.strip():
+            r=json.loads(line);require(r['qid'] not in gold,'DUP_GOLD');gold[r['qid']]=set(r['relevant_doc_ids']);confusable[r['qid']]=set(r.get('confusable_doc_ids',[]))
+    # Gold is evaluation-only. Include anonymized document IDs and paired
+    # rank deltas to diagnose regressions rather than optimize a mean alone.
+    trace={};delta={}
+    for q,_ in qs:
+        rel=gold[q];cf=confusable[q]
+        trace[q]=dict(route=query_routes.get(q,"DEFERRED"),
+            registry_state=identity_states.get(q,"DEFERRED"),person_candidates=person_candidates.get(q,[]),
+            relevant_doc_ids=sorted(rel),confusable_doc_ids=sorted(cf),
+            top10={m:ranks[m][q][:10] for m in modes})
+    for m in ("PERSON_SOFT","PERSON_TIER"):
+        c=Counter()
+        for q,rel in gold.items():
+            old=ranks["RR2_DB"][q];new=ranks[m][q];cf=confusable[q]
+            for k in (1,5):
+                x=bool(set(old[:k])&rel);y=bool(set(new[:k])&rel)
+                c[f"hit{k}_gained"]+=int(y and not x);c[f"hit{k}_lost"]+=int(x and not y)
+            c["confusable_top5_delta"]+=len(set(new[:5])&cf)-len(set(old[:5])&cf)
+            c["relevant_top5_delta"]+=len(set(new[:5])&rel)-len(set(old[:5])&rel)
+        delta[m]=dict(c)
+    result=dict(development_only=True,scope='all_READY_offline_no_live_ACL',query_status=dict(states),metrics=metrics(ranks,gold,confusable),candidate_expansion=dict(exp),registry_revision=registry.revision,registry=registry.counts,paired_delta=delta,query_trace=trace,candidate_memberships={m:sum(len(set(ranks[m][q])&rel) for q,rel in gold.items()) for m in modes},bge_revision=BGE_REV,ce_pairs=ce.pairs,db_writes=False,runtime_enabled=False,external_model_calls=False,holdout2_accessed=False,embedding_representation='strict_rendered_tokens_removed',marked_representation='DB_placeholder_projection_not_exact_original_union')
+    with a.out.open('x') as f:json.dump(result,f,indent=2)
+    emit('V7_PERSON_RETRIEVER_COMPLETE',metrics=result['metrics'],paired_delta=delta,registry=registry.counts,db_writes=result['db_writes'])
+if __name__=='__main__':
+    try:main()
+    except Exception as e:
+        # No raw text, vault values or DB query parameters in logs.
+        print('V7_PERSON_RETRIEVER_FAILED',type(e).__name__,str(e) if type(e) is RuntimeError and re.fullmatch('[A-Z0-9_]+',str(e)) else getattr(e,'sqlstate',None),flush=True);raise SystemExit(1) from None

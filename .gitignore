@@ -1,68 +1,74 @@
-# macOS archive metadata
-.DS_Store
-__MACOSX/
-**/__MACOSX/
-**/.DS_Store
-# Local credentials
+# 비밀 정보 (절대 커밋 금지)
 .env
-**/.env
-!.env.example
-!**/.env.example
-/.local_eval/
-/local_eval/
-
-.DS_Store
-**/.DS_Store
-__MACOSX/
-**/__MACOSX/
-__pycache__/
-**/__pycache__/
-*.py[cod]
-*.safetensors
-*.onnx
-*.log
-.ipynb_checkpoints/
-**/.ipynb_checkpoints/
-.pytest_cache/
-**/.pytest_cache/
-.cache/
-**/.cache/
-*.egg-info/
-build/
-dist/
-.local_eval
-
-
-# Ignore both the directory and a symlink to the private local_eval directory.
-# A trailing slash matches only directories, not a symlink at this path.
-/step2_privacy_rag/local_eval
-/step2_privacy_rag/local_eval/embed_benchmark_private/
-
-# Private corpora, evaluation outputs and local configuration
-/step2_privacy_rag/local_eval/
-**/private/
-**/*_private/
 .env.*
 !.env.example
-!**/.env.example
-*.dump
-*.sql.gz
-*.bak
-*.sqlite*
-*.tar*
-*.zip
-*.bin
-*.pt
-*.pth
-*.onnx_data
-*.pem
-*.key
-pgdata/
-.vscode/
-/CODEX.md
 
+# 가상환경
 .venv/
 venv/
+env/
 
-# Database dump exports
-*.sql
+# 파이썬 캐시
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 실행 결과 (스타터 기본값)
+outputs/
+
+# 학습된 모델 (약 270MB) — models/ 밖에 저장한 가중치도 막기
+models/
+*.safetensors
+*.bin
+*.pt
+*.onnx
+
+# 데이터
+data/*
+!data/README.md
+
+# Mac
+.DS_Store
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# 에디터 / 노트북
+.ipynb_checkpoints/
+.vscode/
+.idea/
+# 서버 관리자 비밀 설정·개인키·실행 기록
+.env.*
+!.env.example
+*.pem
+*.key
+*.log
+initial-login.txt
+server_admin/.runtime/
+server_admin/**/auth.json
+server_admin/**/monitor.json
+server_admin/**/login_attempts.json
+server_admin/**/audit*.jsonl
+
+# 서버 제어 비밀 상태
+server_admin/**/operations.json
+server_admin/**/processes.json
+server_admin/**/remote_hosts.json
+server_admin/**/agent.json
+
+# 업무 계정의 비밀 설정은 저장소 밖에서만 사용
+business-runtime.json
+business-initial-login.txt
+
+# Private evaluation data and temporary developer outputs
+**/local_eval/
+**/aegis_private_audit/
+*.bak
+*.dump
+*.sql.gz
+*.sqlite
+*.sqlite3

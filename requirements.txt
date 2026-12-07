@@ -1,0 +1,17 @@
+# 탐지(하이브리드 + V6)는 macOS Python 3.12 + torch 2.11.0 / transformers 5.20.2 에서 검증 (blind 노출 0, V6 171/171 동일)
+# DB·관리자 기능 패키지는 feature/db 에서 Windows Python 3.14 로 검증한 버전
+# V6 탐지기 패키지는 install.sh 가 --no-deps 로 따로 설치
+psycopg[binary]==3.3.6
+pgvector==0.5.1
+numpy==2.5.4
+requests==2.34.2
+python-dotenv==1.2.4
+torch==2.11.0
+transformers==5.20.2
+fastapi==0.162.0
+uvicorn==0.54.0
+onnx==1.23.2
+onnxruntime==1.32.0
+alembic==1.20.1
+SQLAlchemy==2.1.9
+psutil==7.2.2

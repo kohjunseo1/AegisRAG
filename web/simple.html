@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>가명처리 검색 챗봇</title>
+<style>
+  :root{--bg:#F6F7F9;--card:#FFFFFF;--ink:#1D2433;--ink2:#5B6474;--line:#E2E5EA;--accent:#2F6FDE;--chip:#E8EFFC;--chip-ink:#1F4FA8}
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Malgun Gothic','Noto Sans KR',sans-serif;
+       font-size:15px;line-height:1.6;word-break:keep-all;overflow-wrap:anywhere}
+  .app{max-width:860px;margin:0 auto;height:100%;display:flex;flex-direction:column;padding:0 16px}
+  header{display:flex;align-items:center;gap:12px;padding:16px 0;border-bottom:1px solid var(--line)}
+  header h1{font-size:18px;margin:0;font-weight:700}
+  header span{color:var(--ink2);font-size:13px}
+  header label{margin-left:auto;font-size:13px;color:var(--ink2);display:flex;align-items:center;gap:6px;white-space:nowrap}
+  select{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:3px 6px}
+  #log{flex:1;overflow-y:auto;padding:20px 0 8px;display:flex;flex-direction:column;gap:14px}
+  .row{display:flex}.row.me{justify-content:flex-end}
+  .bubble{max-width:min(680px,88%);padding:10px 14px;border-radius:12px}
+  .bot .bubble{background:var(--card);border:1px solid var(--line)}
+  .me .bubble{background:var(--accent);color:#fff}
+  .tok{display:inline-block;background:var(--chip);color:var(--chip-ink);border-radius:4px;padding:0 6px;
+       font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.85em;white-space:nowrap}
+  .tok.restored{background:#DDF3E4;color:#1F6B3A;font-family:inherit}
+  .muted{color:var(--ink2)}
+  details{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+  summary{cursor:pointer;color:var(--ink2);font-size:13px}
+  .meta{font-size:13px;margin:6px 0;color:var(--ink2)}
+  .doc{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:8px 0;font-size:13px}
+  .doc .key{color:var(--accent);font-weight:600}
+  .doc pre{margin:6px 0 0;white-space:pre-wrap;font-family:inherit;color:var(--ink2);max-height:140px;overflow:auto}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;padding:6px 0 8px}
+  .chips button{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:4px 10px;cursor:pointer}
+  .chips button:hover{border-color:var(--accent)}
+  form{display:flex;gap:8px;padding:4px 0 12px}
+  #q{flex:1;min-width:0;font:inherit;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);outline:none}
+  #q:focus{border-color:var(--accent)}
+  #send{font:inherit;font-weight:600;border:none;border-radius:8px;padding:0 18px;background:var(--accent);color:#fff;cursor:pointer}
+  #send:disabled{opacity:.5;cursor:default}
+  .note{font-size:12px;color:var(--ink2);text-align:center;padding-bottom:10px}
+  .dots span{display:inline-block;width:6px;height:6px;margin-right:4px;border-radius:50%;background:var(--ink2);animation:d 1s infinite}
+  .dots span:nth-child(2){animation-delay:.15s}.dots span:nth-child(3){animation-delay:.3s}
+  @keyframes d{0%,100%{opacity:.25}50%{opacity:1}}
+  #me{font-size:12px;color:var(--chip-ink);background:var(--chip);border-radius:999px;padding:2px 10px;white-space:nowrap}
+  #me:empty{display:none}
+  #logout{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:4px 10px;cursor:pointer;white-space:nowrap}
+  #logout:hover{border-color:var(--accent)}
+  @media (max-width:560px){#info,header label{display:none}#me{margin-left:auto}}
+  #adminLink{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:4px 9px;text-decoration:none;white-space:nowrap}
+  #adminLink:hover{border-color:var(--accent)}
+  #adminLink[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>가명처리 검색 챗봇</h1><span id="info"></span>
+    <label>참고 문서
+      <select id="k"><option>1</option><option>2</option><option selected>3</option><option>5</option><option>10</option></select>
+    </label>
+    <span id="me"></span>
+    <a id="adminLink" href="/admin" hidden>관리자 페이지</a>
+    <button type="button" id="logout">로그아웃</button>
+  </header>
+  <main id="log"></main>
+  <div class="chips" id="examples"></div>
+  <form id="f" autocomplete="off">
+    <input id="q" placeholder="질문을 입력하세요">
+    <button id="send" type="submit">보내기</button>
+  </form>
+  <div class="note">API에는 가명처리된 텍스트만 전송되며, 허용된 답변 값만 서버에서 복원합니다.</div>
+</div>
+<script src="/chat-assets/v7_history.js"></script>
+<script>
+// 예시 질문: 실제 이름·전화번호 같은 개인정보 원문을 화면에 두지 않도록 일반 질문만 씁니다.
+const EXAMPLES = ["카드 이용한도 상향 심사 결과 알려줘", "신용카드 신규 발급 심사 메모 정리해줘", "보이스피싱 피해 접수 기록 알려줘"];
+const log = document.getElementById("log"), q = document.getElementById("q"), send = document.getElementById("send");
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+// 권한에 따라 서버가 보내 준 표시값(restored)이 있으면 토큰 자리에 넣고, 없으면 가명 토큰을 그대로 보여줍니다.
+// 일부 복원 값의 * 는 &#42; 로 바꿔 답변의 **굵게** 변환과 섞이지 않게 합니다.
+let shown = {};
+const chips = (s, allowRestore = true, values = shown) => esc(s).replace(/&lt;([A-Z_]+_[0-9a-f]{8})&gt;|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?/g, (m, t) => {
+  const key = t ? "<" + t + ">" : m.match(/^\[D\d+_[PV]\d+\]/)[0];
+  const label = t || m;
+  const r = allowRestore ? values[key] : null;
+  return r ? `<span class="tok restored" title="${label} · ${r.level === "FULL" ? "전체" : "일부"} 복원">${esc(r.value).replace(/\*/g, "&#42;")}</span>` : `<span class="tok">${label}</span>`;
+});
+
+function row(who, html){
+  const r = document.createElement("div");
+  r.className = "row " + who; r.innerHTML = `<div class="bubble">${html}</div>`;
+  log.appendChild(r); log.scrollTop = log.scrollHeight; return r;
+}
+function answerHtml(res){
+  shown = res.restored || {};
+  const docShown = res.document_restored || shown;
+  const tm = res.timing || {};
+  const timingText = Number.isFinite(tm.total_seconds) ? `처리 시간 ${tm.total_seconds.toFixed(1)}초 (검색 ${(tm.retrieval_seconds || 0).toFixed(1)}초 · 답변 ${(tm.answer_seconds || 0).toFixed(1)}초)` : '';
+  const restoreNote = res.restore_status === 'RESTORE_NOT_RELEASED' ? '<div class="meta">복원 검증을 통과하지 못해 개인정보는 가명 상태로 표시합니다.</div>' : '';
+  const docs = res.docs || [], qt = new Set(res.query_tokens || []);
+  const list = docs.map((d, i) => {
+    const hit = (d.tokens || []).some(t => qt.has(t));
+    const canShow = !res.synthetic_preview || (res.restored_documents || []).includes(d.doc_id);
+    const targets = (d.target_aliases || []).map(t => chips(t, canShow, docShown)).join(" · ");
+    const docText = canShow && res.synthetic_preview ? d.masked_text.replace("[가명처리 문서]", "[권한에 따라 복원된 문서]") : d.masked_text;
+    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · score " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">토큰 일치</span>' : ""}${targets ? `<div class="key">검색 대상: ${targets}</div>` : ""}<pre>${chips(docText, canShow, docShown)}</pre></div>`;
+  }).join("");
+  const body = res.answer ? chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>") : '<span class="muted">(LLM_API_KEY 없음 — 검색 결과만 표시)</span>';
+  return `${body}${restoreNote}${timingText ? `<div class="meta">${esc(timingText)}</div>` : ""}${Object.keys(shown).length ? '<div class="muted">초록색 값은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 것입니다.</div>' : ""}<details><summary>처리 과정 보기 (문서 ${docs.length}건)</summary>
+    <div class="meta">가명처리된 질의: ${chips(res.masked_query, !res.synthetic_preview)}</div>
+    <div class="meta">질의 토큰: ${[...qt].map(t => chips(t)).join(" ") || "표시된 문서별 검색 대상을 확인하세요."}</div>${list}</details>`;
+}
+let conversationId = newConversationId();
+async function ask(text){
+  text = text.trim(); if (!text || send.disabled) return;
+  row("me", esc(text)); q.value = ""; send.disabled = true;
+  if(window.V7_HISTORY_ENABLED){rememberActive();historyControls(true)}
+  const t = row("bot", '<span class="dots"><span></span><span></span><span></span></span>');
+  try {
+    const r = await fetch("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({query:text, k:Number(document.getElementById("k").value), conversation_id:conversationId})});
+    const res = await r.json(); t.remove();
+    row("bot", res.error ? esc(friendly(res.error)) : answerHtml(res));
+  } catch (e) {
+    t.remove(); row("bot", '<span class="muted">서버에 연결하지 못했습니다. uvicorn 실행 여부를 확인하세요.</span>');
+  } finally { if(window.V7_HISTORY_ENABLED){await historyAfterTurn();historyControls(false)} send.disabled = false; q.focus(); }
+}
+document.getElementById("f").addEventListener("submit", e => { e.preventDefault(); ask(q.value); });
+const ex = document.getElementById("examples");
+EXAMPLES.forEach(s => { const b = document.createElement("button"); b.type = "button"; b.textContent = s; b.onclick = () => ask(s); ex.appendChild(b); });
+fetch("/api/info").then(r => r.json()).then(i => {
+  document.getElementById("info").textContent = `검색 ${i.search_mode} · 임베딩 ${i.embed_model} · LLM ${i.llm_model}`;
+}).catch(() => {});
+
+// ── 로그인한 직원 정보 · 로그아웃 (로그아웃하면 로그인 화면 /login 으로 이동) ──
+const SCOPE = {OWN: "본인 담당 문서", TEAM: "소속 팀 문서", NONE: "검색 불가"};
+let staffCsrf = "";
+async function loadMe(){
+  let r;
+  try { r = await fetch("/api/me", {cache: "no-store"}); } catch { return null; }
+  if (!r.ok){ location.replace("/login"); return null; }       // 세션 만료 → 로그인 화면
+  const me = await r.json();
+  if (me.must_change_password){ location.replace("/login"); return null; }  // 첫 비밀번호 변경 전
+  staffCsrf = me.csrf;
+  document.getElementById("adminLink").hidden = !me.can_manage_users;
+  const team = [me.team_id, me.position_code].filter(Boolean).join(" ") || "팀 미지정";
+  document.getElementById("me").textContent = `${me.login_id} · ${team} · 검색: ${me.synthetic_admin_preview ? "전체 합성 READY 문서 (테스트 전용)" : (SCOPE[me.search_scope] || me.search_scope)}`;
+  return me;
+}
+// 서버 오류 문구를 직원이 이해하기 쉬운 말로 바꿉니다.
+function friendly(err){
+  if (/다시 로그인|계정 상태/.test(err)){ setTimeout(() => location.replace("/login"), 1500); return "로그인 시간이 끝났습니다. 로그인 화면으로 이동합니다."; }
+  if (/확정 문서가 없/.test(err)) return "아직 볼 수 있는 문서가 없습니다. 관리자에게 문서 권한을 요청하세요.";
+  return err;
+}
+document.getElementById("logout").onclick = async () => {
+  try {
+    if (!staffCsrf) await loadMe();
+    await fetch("/api/logout", {method: "POST", headers: {"X-CSRF-Token": staffCsrf}});
+  } catch {}
+  if(window.V7_HISTORY_ENABLED){try{sessionStorage.removeItem(HISTORY_KEY)}catch{} log.replaceChildren();shown={}}
+  location.replace("/login");
+};
+if(window.V7_HISTORY_ENABLED)send.disabled=true;
+loadMe().then(async me=>{try{await initHistory(me)}finally{if(me)send.disabled=false}});
+window.addEventListener("pageshow",e=>{if(window.V7_HISTORY_ENABLED&&e.persisted)location.reload()});
+</script>
+</body>
+</html>

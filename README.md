@@ -1,183 +1,180 @@
 # AegisRAG
 
-> **Privacy-Preserving RAG for Korean Financial Documents**
->
-> 개인정보를 감추면서도 같은 개체를 검색할 수 있도록, **실제 PII 탐지 → 안전성 검증 → HMAC 가명처리 → 근거 검색 → 인용 기반 답변**을 연결한 로컬 RAG 프로젝트입니다.
+> **Privacy-Preserving RAG for Korean Financial Documents**  
+> 금융 업무 환경을 위한 개인정보 보호형 RAG 시스템
 
-**현재 상태:** 실전 1 문서 187건 적재 및 실전 2 검색 평가 완료 · 질의 88건 중 85건 자동 처리 · 실제 HCX 응답·인용의 온라인 E2E 검증은 진행 중
+개인정보를 단순히 마스킹하는 데 그치지 않고, **누구의 정보인지, 어떤 근거로 답변할지, 누구에게 어느 수준까지 공개할지**를 분리하여 판단하는 RAG 프로젝트입니다.
 
-## Key Features
+**현재 상태 — V7 로컬 통합 프로토타입 (2026-12-07)**  
+실전 프로젝트 1·2의 결과를 종합 프로젝트로 통합했습니다. 기존 적재 문서에 대한 인증·검색·답변·권한별 복원 E2E를 개발했으며, 관리자 승인 이후의 인물 사전 증분 갱신, 신규 데이터 일반화, 팀 서버 통합은 개발 중입니다. 운영 배포나 실제 금융 데이터의 안전성을 인증받은 시스템은 아닙니다.
 
-| 영역 | 구현 |
-| --- | --- |
-| **PII Detection** | A.X + Veil 이중 모델, Privacy Gate, 보류(REVIEW)/차단(BLOCKED) |
-| **Pseudonymization** | 라벨별 정규화 + HMAC-SHA256 96-bit 토큰, 주소 Region Key |
-| **Retrieval** | KoE5 (1024-dim) + PostgreSQL/pgvector, HMAC·지역 우선 순위 + 안전한 문서 유형 어휘 보정 |
-| **Answer Generation** | HyperCLOVA X HCX-007, Structured Outputs, 근거 문서 ID 인용 검증 |
-| **Operations** | 187건 단일 Live Index, 승인된 신규 문서만 증분 적재, 로컬 웹 UI |
-| **Evaluation** | Hit@K, Recall@K, MRR, Confusable@K, 유형별 실패 분석, CPU p50/p95 |
+- **팀 프로젝트:** LIKELION AI · TEAM 05
+- **개인 저장소:** 팀 프로젝트 기반 탐지·가명처리·RE/ER·검색·답변 검증 통합 개발 및 실험 기록
+- [평가 결과 및 해석](docs/V7_EVALUATION.md) · [현재 실행·재현 조건](docs/V7_REPRODUCTION.md) · [개발 브랜치](https://github.com/kohjunseo1/AegisRAG/tree/feature/v7-rag-e2e)
 
-## Architecture
+## 1. 프로젝트 발전 과정
+
+| 단계 | 해결 과제 | 주요 구현 |
+| --- | --- | --- |
+| **실전 1 — PII Detection** | 한국어 금융 문서에서 개인정보 유형과 경계 탐지 | 모델·규칙 결합 실험, ModernBERT 단일 모델 개선, 유형·경계와 보호 범위 분리 |
+| **실전 2 — Privacy-Preserving RAG** | 원문 개인정보를 감추면서 정확한 개체·문서 검색 | 정규화, HMAC 가명 토큰, 지역 조건, Privacy Gate, 의미 검색 및 HCX-007 연동 |
+| **종합 — AegisRAG V7** | 동명이인, 잘못된 정보 귀속, 검색 후보 혼입, 권한별 공개 | RE/ER 인물 사전, Hybrid Retrieval, 가변 문서 선별, Evidence Gate, 답변·문서 복원 분리, 팀 UI·DB 통합 |
+
+초기 실전 1·2의 연구 계획은 [Stage 1](docs/stage1_research_plan.md), [Stage 2](docs/stage2_research_plan.md)에 보존되어 있습니다. 기존 V6 코드와 결과는 [archive/v6-baseline](https://github.com/kohjunseo1/AegisRAG/tree/archive/v6-baseline)에서 확인할 수 있습니다.
+
+## 2. System Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Offline["Offline · Document Ingestion"]
-        A["원본 합성 금융 문서"] --> B["A.X + Veil"]
-        B --> C{"Privacy Gate"}
-        C -- READY --> D["HMAC / Region 가명처리"]
-        C -- REVIEW --> R["별도 로컬 관리자 검토"]
-        R -. 승인 배치 재검증 후 적재 .-> D
-        D --> E["KoE5 Passage Embedding"]
-        E --> F[("PostgreSQL · pgvector\nrag.aegis_live_docs")]
+    subgraph Ingestion["Offline · 내부 문서 처리"]
+        D["금융 문서"] --> N["ModernBERT + 후처리"]
+        N --> G{"Privacy Gate"}
+        G -->|READY| R["RE / ER 관계 후보"]
+        G -->|REVIEW| V["관리자 검토"]
+        G -->|BLOCKED| X["처리 중단"]
+        V -. "승인 후 증분 통합: 개발 중" .-> R
+        R --> P["HMAC 가명처리 · 청킹"]
+        P --> I[("가명 문서 · PostgreSQL / pgvector")]
+        P --> M[("Vault · 매핑")]
+        R --> E[("인물 관계 스냅샷")]
     end
-    subgraph Online["Online · Private Retrieval QA"]
-        Q["사용자 질문"] --> G["A.X + Veil / Gate"]
-        G -- READY --> H["HMAC / Region 질의 처리"]
-        G -- REVIEW / BLOCKED --> W["검색 보류 · 재질문 안내"]
-        H --> I["KoE5 Query Embedding"]
-        I --> J["Dense + HMAC/Region 재정렬"]
-        F --> J
-        J --> K["Top-5 근거"]
-        K --> L["HCX-007 · 구조화 답변"]
-        L --> M["인용/출력 검사 → 로컬 UI"]
+    subgraph Serving["Online · 내부 검색 및 외부 LLM"]
+        Q["사용자 질의"] --> A["인증 · ACL"]
+        A --> T["질의 탐지 · 보호"]
+        T --> H["Hybrid Retrieval"]
+        I --> H
+        E --> H
+        H --> K["조건 일치 · RRF · 재정렬 · 가변 선별"]
+        K --> B["Evidence Gate · 요청별 가명 근거"]
+        B --> L["HCX-007"]
+        B --> F["근거 발췌 / 추가 확인"]
+        L --> C["출처 · 별칭 · 결합 위험 검사"]
+        C --> F
+        C --> O["답변 복원 정책"]
+        F --> O
+        K --> W["관련 문서 복원 정책"]
+        M --> O
+        M --> W
+        O --> U["기존 팀 챗봇 UI"]
+        W --> U
     end
 ```
 
-- 원문/Gold를 GitHub에 포함하지 않습니다. 문서 임베딩은 적재 시 한 번 계산하고, 온라인에서는 **질의만** 임베딩합니다.
-- 보류된 질의를 강제로 가명처리하거나 LLM에 보내지 않습니다. **신규 문서 REVIEW**는 이 저장소의 독립 로컬 관리자 UI(8781)에서 원문 수정 → 동일 Gate 재검증 → 승인 후 증분 적재하도록 연결했습니다. 기존 8771 관리자 화면과는 별개입니다.
-- 현재 검색은 **Dense + 결정적 토큰/지역 일치 기반 순위 보정**입니다. BM25나 Cross-Encoder를 적용한 실험 결과는 아직 없습니다.
+검색 및 복원은 내부에서 수행합니다. 외부 LLM에는 보호 처리된 질문과 문서 근거를 전달하도록 설계했으며, 현재 합성 데이터로만 연동을 검증했습니다. 탐지 누락 가능성 때문에 개인정보 유출이 없다고 보장하지 않습니다.
 
-## Evaluation
+## 3. Technical Contributions
 
-**동결 V6 기준선 (2026-11-12 · 합성 Holdout 187문서/88질의 · macOS CPU)**
+### 01 · Detection & Privacy Gate
+- ModernBERT 기반 7종 개인정보 토큰 분류와 한국어 문맥·형식 후처리.
+- 유형/경계가 정확한 탐지 결과와 실제 보호할 문자 범위를 구분합니다.
+- 불확실한 구간은 보호 범위에 남기고 자동 처리·검토·차단 경로로 나눕니다. 검토 후 적재는 최종 런타임 증분 갱신과 연결하는 단계입니다.
 
-> 아래 수치는 **문서 유형 어휘 보정 및 안전한 단일 인물 질의 복구 기능 추가 이전** 결과입니다. 최신 MVP의 실측 점수는 `AEGISRAG_TOPIC_BOOST=1`, `AEGISRAG_QUERY_RECOVERY=1` 조건에서 **다시 측정해야 합니다**.
+### 02 · Entity Resolution & Relation Extraction
+- RE: 문서 내 인물과 속성 사이의 소유 관계 후보를 문맥 모델 및 구조 검증으로 분석.
+- ER: Gradient Boosting 기반 인물 쌍 점수, 그래프 충돌 제약, 직접 근거를 조합해 잘못된 병합을 줄입니다.
+- 동일 이름 HMAC 토큰을 동일 인물 ID로 간주하지 않으며, 근거가 부족한 연결은 유보합니다. 인물 사전은 확정 신원이나 공개 승인 목록이 아닙니다.
 
-| 지표 | 결과 |
-| --- | ---: |
-| 문서 처리·인덱싱 | **187 / 187** (자동 처리 177 + 검토 후 적재 10) |
-| 온라인 질의 상태 | **READY 85 · REVIEW 2 · BLOCKED 1** |
-| 전체 질의 Hit@1 / Hit@5 | **77/88 (87.50%) / 83/88 (94.32%)** |
-| 전체 질의 MRR | **0.9051** |
-| 검색 가능 85질의 Hit@1 / Hit@5 | **90.59% / 97.65%** |
-| 검색 가능 85질의 Recall@5 / MRR | **0.8848 / 0.9371** |
-| 검색 가능 85질의 Confusable@5 | **27/85 (31.76%, 낮을수록 좋음)** |
-| 로컬 CPU 검색 p50 / p95 | **717ms / 1,637ms** (모델 워밍업 후, HCX 제외) |
+### 03 · Identity-Aware Hybrid Retrieval
+- 정규화한 가명 토큰·지역 조건과 BGE-M3 의미 검색, Kiwi/BM25 키워드 검색을 결합합니다.
+- RRF(Reciprocal Rank Fusion), 조건별 순위, 로컬 BGE Cross-Encoder의 문서·구절 재평가를 사용합니다.
+- 질의 유형과 조건 일치에 따라 반환 문서 수를 조절하고, 검색 후보와 답변 근거를 구분합니다.
 
-**평가 범위:** 88질의 전체 성능은 REVIEW/BLOCKED 3건을 실패로 계산합니다. Recall@5와 Confusable@5는 검색 가능한 85질의 기준이며, 기존 Hit/MRR은 Gold의 neutral 문서를 *채점할 때만* 제외합니다. 전체 답변 정확도·새로운 비공개 데이터 일반화·PII 누락 제로를 증명하는 수치는 아닙니다.
+### 04 · Evidence Gate & Grounded Generation
+- 인물/속성 관계 및 조건 충족 여부를 검토하고, 문서 내 등장 위치에 대응하는 요청별 별칭으로 근거를 전달합니다.
+- HCX-007 구조화 출력의 출처와 별칭 범위를 검사하고 위험한 다중 문서 결합을 제한합니다.
+- 불확실한 경우 원문에 대응하는 가명 구절 발췌 또는 추가 질문으로 전환합니다. 모든 생성 문장의 의미적 참·거짓을 완벽하게 검증하는 것은 아닙니다.
 
-**현재 오류 분석:** Q001/Q015/Q033 질의 보류 · Q055/Q065 정답 Top-5 미포함 · 동일 이름 및 혼동 근거 노출 개선 필요. 상세 결과와 개선 이력은 [실험 로그](docs/IMPROVEMENT_LOG.md)에 분리합니다.
+### 05 · Access Control & Operations
+- 계정·팀·직책 정책에 따라 검색 전 문서 범위를 제한합니다.
+- 이름, 전화번호, 이메일, 주소, 주민등록번호, 계좌번호, 카드번호에 개별 복원 정책을 적용합니다. 주민등록번호·계좌·카드는 일부 복원까지만 허용합니다.
+- 최신 코드에서는 답변의 귀속 검증과 관련 문서의 독립적인 복원 경로를 분리했습니다. 전체 회귀 검증은 진행 중입니다.
+- 복원 감사 로그, 관리자 UI, 제한적인 세션 기반 멀티턴을 포함합니다. 키·데이터 버전 및 서버 순차 전환은 팀 운영 구조이며 V7 다중 서버 실측 검증은 남아 있습니다.
 
-## Tech Stack
+## 4. Evaluation Highlights
 
-`Python 3.11` · `PyTorch` · `ONNX Runtime` · `Transformers` · `KoE5` · `PostgreSQL 16` · `pgvector` · `Docker` · `HCX-007` · `HTML/CSS/JavaScript`
+> 아래 수치는 합성 데이터 기반 **오프라인 개발 평가**입니다. 모델 학습 데이터와 별도로 평가했더라도 후처리·검색 정책 개선 과정에서 사용한 데이터이므로 독립적인 블라인드 일반화 성능으로 해석하지 않습니다.
 
-## Quick Start
+### PII Detection
 
-> 실제 모델은 [PII-detect Hugging Face 조직](https://huggingface.co/PII-detect)의 Private 저장소입니다. 적절한 읽기 권한의 `HF_TOKEN`, 로컬 `.env`, PostgreSQL 환경과 **별도로 제공된 합성 평가 파일/인덱스**가 필요합니다. 새 clone만으로 187문서가 자동 적재되지는 않습니다.
+| 데이터 | 문서 수 | Strict P | Strict R | Strict F1 | Mask Char Recall |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A187 (Holdout 1) | 187 | 99.67% | 99.67% | **99.67%** | 100.00% |
+| B171 | 171 | 96.24% | 99.72% | **97.95%** | 100.00% |
+| Hard403 | 403 | 89.10% | 92.70% | **90.86%** | 99.19% |
 
-```bash
-git clone https://github.com/kohjunseo1/AegisRAG.git
-cd AegisRAG
-# PR #7을 병합하기 전에는 해당 feature 브랜치 사용:
-git checkout fix/v6-chat-index-hcx-hf-org-20261112
+단일 모델 one-pass + core postal join / semantic guard 후보 평가. Mask Char Recall은 정답 개인정보 문자에 대한 보호 구간 커버리지이며 실제 외부 전송 안전성 인증이 아닙니다.
 
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.lock -e ./step1_pii_detector
+### RE / ER — A187
 
-test -f .env || cp .env.example .env
-chmod 600 .env
-# .env에 HF_TOKEN, 기존 HMAC 키, DB 및 LLM 연결값 설정
-docker compose --env-file .env -f step2_privacy_rag/compose.yaml up -d db
-python scripts/aegisrag.py models --device cpu
-python scripts/verify_v6_e2e.py
-```
+| 평가 대상 | Precision | Recall | F1 | TP / Gold |
+| --- | ---: | ---: | ---: | ---: |
+| 속성 소유 관계 | 100.00% | 97.20% | 98.58% | 278 / 286 |
+| 문서 간 인물 연결 | 100.00% | 99.28% | 99.64% | 2,193 / 2,209 |
+| 동명이인 내 연결 | 100.00% | 92.05% | 95.86% | 81 / 88 |
+| 인물 사전 후보 | 100.00% | 99.53% | 99.76% | 210 / 211 |
 
-**187문서 Live Index를 사용하는 로컬 챗봇**
+동명이인 음성 쌍 104개 중 오병합 38 → 0개, F1 82.24% → 95.86%. 잘못 연결하는 대신 일부 판단을 유보하는 정책을 채택했습니다.
 
-```dotenv
-AEGISRAG_TABLE=rag.aegis_live_docs
-AEGISRAG_INDEX_MODE=live
-AEGISRAG_LIVE_MIN_ROWS=187
-```
+### Retrieval — A187 / 88 queries
 
-```bash
-AEGISRAG_V6_EXTERNAL_TRANSFER_APPROVED=YES \
-python scripts/aegisrag.py run-chat --device cpu --port 8768
-# 브라우저: http://127.0.0.1:8768
-```
+**Hit@1 96.59% (85/88) · Hit@5 100% (88/88) · MRR 0.9792**
 
-위 환경변수는 운영자가 **외부 HCX API로 가명처리된 데이터가 전송되는 동작을 명시적으로 허용**하는 설정입니다. 실제 고객 데이터 처리 승인이나 PII 안전성 인증을 의미하지 않습니다.
+| 반환 정책 | Precision | Micro Recall | Micro F1 | 평균 반환 수 |
+| --- | ---: | ---: | ---: | ---: |
+| Top-5 | 44.77% | 74.06% | 55.81% | 5.00 |
+| Top-10 | 29.32% | 96.99% | 45.03% | 10.00 |
+| **V7 가변 선별** | **72.88%** | **96.99%** | **83.23%** | **4.02** |
 
-**88개 질의 검색 재현 (기존 DB 읽기 전용, HCX 호출 없음)**
+Top-10과 같은 정답 문서 회수 건수(258/266)를 유지하면서 반환 문서를 880 → 354건으로 약 **59.77% 감소**시켰습니다. 이는 사용자별 ACL 적용 전 검색 후보 평가이며, 답변 정확도나 실제 LLM 비용 절감률을 뜻하지 않습니다.
 
-```bash
-TOKENIZERS_PARALLELISM=false \
-python scripts/verify_v6_e2e.py --eval-raw
+### Generalization & E2E
+- Holdout 2 (756문서 / 155질의) 초기 평가: Strict F1 92.4%, Hit@1 80.6%; 검색 병합 오류 수정 후 Hit@1 87.1%. 최신 V7 전체 재평가는 예정입니다.
+- 기존 합성 READY 문서의 로컬 인증·검색·HCX 응답·복원은 시연했습니다. 최신 문서/답변 복원 분리 패치와 전체 직원 계정 회귀 검증은 남아 있습니다.
+- 세부 평가 조건과 제한은 [Evaluation](docs/V7_EVALUATION.md)에 정리했습니다.
 
-# 실시간 질의 Gate 원인·근거 문서 로컬 점검
-python scripts/verify_v6_e2e.py --interactive --diagnose-gate
-```
+## 5. Repository Guide
 
-원본 합성 질의/Gold JSONL은 `step2_privacy_rag/local_eval/`에 별도로 배치해야 합니다.
-
-**실사용 자연어 질의 평가**
-
-```bash
-python scripts/eval_chat_mvp.py --write-example
-python scripts/eval_chat_mvp.py  # 기존 DB만 읽는 신규 질문 예제, HCX 호출 없음
-
-# frozen V6 vs new MVP ablation
-AEGISRAG_TOPIC_BOOST=0 AEGISRAG_QUERY_RECOVERY=0 \
-  python scripts/verify_v6_e2e.py --eval-raw
-AEGISRAG_TOPIC_BOOST=1 AEGISRAG_QUERY_RECOVERY=1 \
-  python scripts/verify_v6_e2e.py --eval-raw
-```
-
-[자연어 질의 평가 가이드](docs/NATURAL_QUERY_EVAL.md). 새로운 문서 자체의 일반화 평가를 하려면 **별도 합성 문서·질의 코퍼스와 격리된 DB**가 필요합니다. 이 예제는 현재 187문서에 대한 새로운 표현의 질의 평가입니다. 문서 적재·키 관리·의존성·모델 revision은 [재현 가이드](docs/REPRODUCIBILITY.md)를 참고하세요.
-
-## New Dataset → Review → Live Index
-
-기존 187문서 재적재 없이 **새 JSONL의 자동 READY/REVIEW 분류 → 로컬 관리자 화면 수정·재검증 → 승인 문서만 증분 적재**까지 이어지는 개발용 운영 경로입니다. 문서 ID에 데이터셋 namespace를 붙이고, 필드명(원본 ID, 본문, 제목, 문서 유형)은 입력마다 지정할 수 있습니다.
-
-```bash
-# 새 데이터셋 자동 분류 (git-ignored local_eval에 stage 저장)
-python scripts/dataset_intake.py stage \
-  --input /path/to/new_source.jsonl \
-  --dataset corp2 --id-field id --text-field text \
-  --stage step2_privacy_rag/local_eval/corp2/stage.json
-
-# 별도 관리자 화면 (기존 8771 UI 대신 독립 포트 8781)
-python scripts/dataset_review_ui.py \
-  --stage step2_privacy_rag/local_eval/corp2/stage.json --port 8781
-```
-
-터미널에 출력된 임시 토큰으로 http://127.0.0.1:8781/ 에 접속하여 원문을 수정하고 Gate 재검증 후 승인 문서 DB 반영 버튼을 누릅니다. 해당 UI는 실제 모델 + DB를 사용하는 로컬 E2E 통합 검증이 아직 필요합니다. 문서의 자동 READY 또한 미탐 PII가 없다는 보증이 아닙니다. [세부 실행 및 제한](docs/DATASET_INTAKE.md) · [관리자 UI](docs/DATASET_REVIEW_UI.md)
-
-문서 유형별 동의어 재정렬(`AEGISRAG_TOPIC_BOOST=1`)은 특정 업무 분야의 수동 규칙 실험으로 **기본 OFF**입니다. 범용 검색 개선은 신규 블라인드 데이터에서 Dense+Lexical/Reranker를 비교한 뒤 결정합니다.
-
-## Repository Structure
-
-```text
-AegisRAG/
-├── step1_pii_detector/     # A.X / Veil 개인정보 탐지
-├── step2_privacy_rag/      # Gate · 가명처리 · pgvector · HCX · Web UI
-├── scripts/                # 로컬 E2E 진단 · 평가 · 실행
-├── dataset_explorer/       # 원본/Gold 로컬 탐색 UI (127.0.0.1:8770)
-├── config/                 # 모델·평가 설정 (비밀 제외)
-└── docs/                   # 재현 절차 · 실험 기록 · 개선 이력
-```
-
-## Documentation & Scope
-
-| 문서 | 내용 |
+| 목적 | 경로 |
 | --- | --- |
-| [Step 1](step1_pii_detector/README.md) | 탐지 모델 및 검증 |
-| [Step 2](step2_privacy_rag/README.md) | Privacy Gate · 검색 · 웹·HCX 구현 |
-| [Reproducibility](docs/REPRODUCIBILITY.md) | 설치, DB/키, 비공개 데이터 준비, 실험 재현 |
-| [Experiment History](docs/EXPERIMENT_HISTORY.md) | 이전 실험 및 모델·정책 선정 근거 |
-| [Improvement Log](docs/IMPROVEMENT_LOG.md) | Latency 최적화와 개선 실험 |
-| [Dataset Explorer](dataset_explorer/README.md) | 합성 원본·Gold 로컬 확인 |
+| 최신 탐지 모델 및 검증 | [v7_context_validated.py](starter/v7_context_validated.py), [v7_model_store.py](starter/v7_model_store.py) |
+| 가명처리 및 질의 보호 | [s2_pseudonymizer.py](starter/s2_pseudonymizer.py), [s2_query_controller.py](starter/s2_query_controller.py) |
+| 관계 분석 및 증분 실험 | [v7_er_final_policy.py](starter/v7_er_final_policy.py), [v7_er_append_guard_v3.py](starter/v7_er_append_guard_v3.py) |
+| 최종 검색 정책 | [v7_retrieval_final_v3.py](starter/v7_retrieval_final_v3.py) |
+| 근거·응답 검증 | [v7_evidence_gate_lab.py](starter/v7_evidence_gate_lab.py), [v7_grounded_response.py](starter/v7_grounded_response.py) |
+| V7 로컬 통합 경로 | [v7_final_live_smoke.py](starter/v7_final_live_smoke.py), [v7_final_ui_preview.py](starter/v7_final_ui_preview.py) |
+| 권한·복원·기록 | [business_admin.py](starter/business_admin.py), [restore.py](starter/restore.py), [v7_chat_history.py](starter/v7_chat_history.py) |
+| 적재·검토 | [v7_ingestion_stage.py](starter/v7_ingestion_stage.py), [v7_document_review.py](starter/v7_document_review.py) |
+| 서비스·운영 | [server.py](server.py), [web/](web/), [server_admin/](server_admin/), [migrations/](migrations/) |
 
-**Known limitations:** 신규 데이터셋 자동 스테이징·로컬 검토 UI는 합성 CI까지만 확인했으며, 사용자의 실제 Mac과 새 원본 문서/DB로 된 통합 검증은 아직 필요합니다. 범용 DB 메타데이터/ACL, PDF/CSV 어댑터와 독립 블라인드 안전성 평가는 후속 과제입니다. 일부 `이름 + 정보/자료` 질의에 한정해 안전한 독립 인물 검증 후 복구를 시도합니다. 나머지 REVIEW/BLOCKED, 동명이인 Identity Resolution, Q055/Q065 검색 실패, 혼동 문서 억제 및 실제 HCX 답변의 사실성 정량 검증은 후속 과제입니다. 개인 로컬 MVP이므로 인증·사용자별 문서 권한·운영 배포는 구현 범위 밖입니다.
+**Stack:** Python · PyTorch · Transformers · ModernBERT · BGE-M3 · BM25/Kiwi · PostgreSQL/pgvector · FastAPI · HyperCLOVA X HCX-007 · Docker · HTML/CSS/JS.
+
+## 6. Run & Reproduce
+
+현재 버전은 **기존 격리 로컬 A187 환경을 전제로 한 연구·개발용 통합 프로토타입**입니다. 새 clone만으로 모델, 데이터, DB, 인물 스냅샷이 자동 준비되지는 않습니다.
+
+- [현재 V7 재현 조건 및 실행 명령](docs/V7_REPRODUCTION.md)
+- [팀 기존 설치 가이드](SETUP.md) — V7 최종 실행과 구분
+- [팀 운영 문서 원본](docs/TEAM_OPERATIONS_BASELINE.md)
+- 탐지 모델 manifest: [models/v7_model_release.json](models/v7_model_release.json)
+
+실제 모델 접근 권한, 별도 합성 데이터, 로컬 비밀 설정이 필요합니다. 공개 저장소에 원본 데이터나 비밀 값을 추가하지 않습니다. 기존 실험 코드도 재현 및 변경 이력 보존을 위해 유지합니다.
+
+## 7. Remaining Work
+
+- [ ] 관리자 승인 → 원자적 증분 적재 → 인물 사전 및 런타임 갱신
+- [ ] 문서 수정·삭제, 중복 적재, 실패 롤백 및 재시작 검증
+- [ ] 범용 데이터 경로 및 신규 DB 실행 환경
+- [ ] 멀티턴 조건 누적·반복 검색, 누적 개인정보 공개 검증
+- [ ] Holdout 2 최신 통합 재평가 및 별도 미사용 데이터 평가
+- [ ] 계정별 권한 회귀, 팀 서버·데이터 버전 전환 통합 검증
+
+## History
+
+| 브랜치 | 역할 |
+| --- | --- |
+| [main](https://github.com/kohjunseo1/AegisRAG/tree/main) | 최신 공개 개발 스냅샷 |
+| [feature/v7-rag-e2e](https://github.com/kohjunseo1/AegisRAG/tree/feature/v7-rag-e2e) | V7 통합 개발 |
+| [archive/v7-rehearsal](https://github.com/kohjunseo1/AegisRAG/tree/archive/v7-rehearsal) | 2026-12-03 리허설 코드 보존 |
+| [archive/v6-baseline](https://github.com/kohjunseo1/AegisRAG/tree/archive/v6-baseline) | 기존 실전 1·2 코드 및 평가 보존 |
+
+팀 공통 구현과 개인 개발 작업은 Git 이력에 함께 보존합니다. 원본 팀 저장소나 다른 팀원의 작업 브랜치는 이 공개 정리 작업의 대상이 아닙니다.

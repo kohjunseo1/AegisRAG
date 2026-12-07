@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>어흥이 챗봇</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Jua&family=Gowun+Dodum&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#FFF6E6; --card:#FFFDF8; --ink:#4A2E14; --ink2:#7A5634; --line:#EED9B5;
+    --mane:#E8892B; --mane2:#C9671A; --accent:#E26D2C; --user:#5B8C5A;
+    --chip:#FFE3B8; --chip-ink:#8A3F0E; --stage:#FDE7BF;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;overflow:hidden}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:'Gowun Dodum','Apple SD Gothic Neo','Malgun Gothic',sans-serif;
+       font-size:16px;line-height:1.6;word-break:keep-all;overflow-wrap:anywhere}
+  .app{height:100vh;height:100dvh;overflow:hidden;display:grid;grid-template-columns:minmax(320px,400px) 1fr;grid-template-rows:minmax(0,1fr)}
+
+  /* ── 왼쪽: 어흥이 무대 ── */
+  .stage{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:28px 24px;
+         background:radial-gradient(circle at 50% 78%,#FFD58F 0,var(--stage) 38%,#F9D9A4 100%);border-right:3px dashed var(--line);overflow:hidden}
+  .back{position:absolute;top:18px;left:16px;z-index:3;width:42px;height:42px;display:grid;place-items:center;border-radius:50%;padding:0;cursor:pointer;
+        background:var(--card);border:3px solid var(--ink);color:var(--ink);box-shadow:0 3px 0 rgba(74,46,20,.18);transition:transform .1s,background .15s}
+  .back:hover{background:#FFF1DB}
+  .back:active{transform:translateY(2px);box-shadow:0 1px 0 rgba(74,46,20,.18)}
+  .back:focus-visible{outline:3px solid var(--mane);outline-offset:3px}
+  .back svg{width:22px;height:22px}
+  .stage h1{position:absolute;top:22px;left:0;right:0;text-align:center;margin:0;font-family:'Jua',sans-serif;font-weight:400;font-size:26px;line-height:1.2}
+  .stage h1 small{display:block;font-family:inherit;font-size:14px;color:var(--ink2);margin-top:4px}
+  .speech{position:relative;width:100%;max-width:320px;min-height:96px;background:var(--card);border:3px solid var(--ink);border-radius:24px;
+          padding:14px 18px;font-size:18px;line-height:1.55;box-shadow:0 5px 0 rgba(74,46,20,.18)}
+  .speech::after{content:"";position:absolute;left:50%;bottom:-16px;transform:translateX(-50%) rotate(45deg);width:24px;height:24px;
+                 background:var(--card);border-right:3px solid var(--ink);border-bottom:3px solid var(--ink)}
+  .speech .caret{display:inline-block;width:2px;height:1.1em;background:var(--ink);vertical-align:-3px;margin-left:2px;animation:caret 1s steps(1) infinite}
+  .lionWrap{width:min(300px,80%);aspect-ratio:1/1.05;position:relative}
+  .lionWrap svg{width:100%;height:100%;overflow:visible}
+  .ground{width:220px;height:22px;border-radius:50%;background:rgba(122,74,30,.18);margin-top:-30px}
+  .bubbles{position:absolute;right:6%;top:20%;font-size:30px;opacity:0;transition:opacity .2s}
+
+  /* 어흥이 애니메이션 */
+  #head{transform-box:fill-box;transform-origin:50% 90%;animation:sway 4s ease-in-out infinite}
+  #body{transform-box:fill-box;transform-origin:50% 100%;animation:breathe 3s ease-in-out infinite}
+  .eye{transform-box:fill-box;transform-origin:center;animation:blink 4.5s infinite}
+  #tail{transform-box:fill-box;transform-origin:0% 100%;animation:wag 1.6s ease-in-out infinite}
+  #mouthOpen{transform-box:fill-box;transform-origin:50% 0%;transform:scaleY(0);opacity:0}
+  #frown{opacity:0}
+  .stage.talking #mouthOpen{opacity:1;animation:talk .22s ease-in-out infinite alternate}
+  .stage.talking #smile{opacity:0}
+  .stage.thinking #head{animation:rummage .9s ease-in-out infinite}
+  #pile{opacity:0;transform:translateY(10px);transition:opacity .3s,transform .3s}
+  .stage.thinking #pile{opacity:1;transform:none}
+  .paw{transform-box:fill-box;transform-origin:50% 100%}
+  .stage.thinking #pawL{animation:dig .42s ease-in-out infinite}
+  .stage.thinking #pawR{animation:dig .42s ease-in-out infinite .21s}
+  .sheet{transform-box:fill-box;transform-origin:50% 100%;opacity:0}
+  .stage.thinking .f1{animation:fly1 1.3s ease-out infinite}
+  .stage.thinking .f2{animation:fly2 1.3s ease-out infinite .45s}
+  .stage.thinking .f3{animation:fly3 1.3s ease-out infinite .9s}
+  .stage.thinking .bubbles{opacity:1;animation:float 1.2s ease-in-out infinite}
+  .stage.sad #smile{opacity:0}
+  .stage.sad #frown{opacity:1}
+  .stage.sad #head{animation:none;transform:rotate(-6deg) translateY(4px)}
+  .stage.sad #tail{animation:none}
+  .stage.happy .lionWrap{animation:hopBig .5s ease-out 2}
+
+  /* ── 오른쪽: 채팅 ── */
+  .chat{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;overflow:hidden;padding:0 24px}
+  .top,form{flex:none}
+  .top{display:flex;align-items:center;gap:10px;padding:16px 0 12px;border-bottom:2px dashed var(--line);color:var(--ink2);font-size:14px}
+  .top b{font-family:'Jua',sans-serif;font-weight:400;font-size:20px;color:var(--ink)}
+  .top label{margin-left:auto;display:flex;align-items:center;gap:6px;white-space:nowrap}
+  /* 로그인한 직원 정보 (사번 · 팀 · 직책 · 검색 범위) */
+  #me{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;background:var(--chip);color:var(--chip-ink);font-size:13px;white-space:nowrap}
+  #me:empty{display:none}
+  select{font:inherit;border:2px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:3px 8px}
+  #log{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:18px 0 8px;display:flex;flex-direction:column;gap:14px;scroll-behavior:smooth}
+  .row{display:flex}
+  .row.me{justify-content:flex-end}
+  .bubble{max-width:min(680px,86%);padding:12px 16px;border-radius:18px}
+  .bot .bubble{background:var(--card);border:2px solid var(--line);border-top-left-radius:6px;box-shadow:0 3px 0 var(--line)}
+  .me .bubble{background:var(--user);color:#fff;border-top-right-radius:6px}
+  .who{display:block;font-family:'Jua',sans-serif;color:var(--accent);font-size:15px;margin-bottom:2px}
+  .tok{display:inline-block;background:var(--chip);color:var(--chip-ink);border-radius:999px;padding:0 8px;margin:1px 0;
+       font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.82em;line-height:1.7;white-space:nowrap}
+  .tok.restored{background:#DDF3E4;color:#1F6B3A;font-family:inherit}
+  .tail{display:block;margin-top:8px;color:var(--ink2);font-size:13px}
+  details{margin-top:10px;border-top:1px dashed var(--line);padding-top:8px}
+  summary{cursor:pointer;color:var(--ink2);font-size:14px;list-style:none}
+  summary::before{content:"🐾 "}
+  summary::-webkit-details-marker{display:none}
+  .meta{font-size:14px;margin:8px 0;color:var(--ink2)}
+  .doc{background:#FFF8EC;border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:8px 0;font-size:14px}
+  .doc .key{color:var(--accent);font-weight:700}
+  .doc pre{margin:6px 0 0;white-space:pre-wrap;font-family:inherit;color:var(--ink2);max-height:150px;overflow:auto}
+  .chips{display:flex;flex-wrap:wrap;gap:8px;padding:6px 0 10px}
+  .chips button{font:inherit;font-size:14px;border:2px solid var(--line);background:var(--card);color:var(--ink);border-radius:999px;padding:5px 12px;cursor:pointer}
+  .chips button:hover{border-color:var(--mane);background:#FFF1DB}
+  form{display:flex;gap:10px;padding:4px 0 14px}
+  #q{flex:1;min-width:0;font:inherit;padding:12px 16px;border-radius:999px;border:2px solid var(--line);background:var(--card);color:var(--ink);outline:none}
+  #q:focus{border-color:var(--mane)}
+  #send{font-family:'Jua',sans-serif;font-size:18px;border:none;border-radius:999px;padding:0 22px;background:var(--accent);color:#fff;cursor:pointer;box-shadow:0 3px 0 var(--mane2)}
+  #send:disabled{opacity:.55;cursor:default}
+  .note{font-size:12px;color:var(--ink2);text-align:center;padding-bottom:10px}
+
+  @keyframes sway{0%,100%{transform:rotate(-2deg)}50%{transform:rotate(2deg)}}
+  @keyframes breathe{0%,100%{transform:scaleY(1)}50%{transform:scaleY(1.025)}}
+  @keyframes blink{0%,92%,100%{transform:scaleY(1)}95%{transform:scaleY(.1)}}
+  @keyframes wag{0%,100%{transform:rotate(-8deg)}50%{transform:rotate(10deg)}}
+  @keyframes talk{from{transform:scaleY(.25)}to{transform:scaleY(1)}}
+  @keyframes rummage{0%,100%{transform:rotate(-5deg) translateY(4px)}50%{transform:rotate(5deg) translateY(6px)}}
+  @keyframes dig{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-12px) rotate(-12deg)}}
+  @keyframes fly1{0%{opacity:0;transform:translate(0,6px) rotate(0)}15%{opacity:1}100%{opacity:0;transform:translate(-46px,-70px) rotate(-55deg)}}
+  @keyframes fly2{0%{opacity:0;transform:translate(0,6px) rotate(0)}15%{opacity:1}100%{opacity:0;transform:translate(44px,-78px) rotate(60deg)}}
+  @keyframes fly3{0%{opacity:0;transform:translate(0,6px) rotate(0)}15%{opacity:1}100%{opacity:0;transform:translate(-8px,-92px) rotate(-25deg)}}
+  @keyframes think{0%,100%{transform:rotate(-7deg)}50%{transform:rotate(7deg)}}
+  @keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-8px)}}
+  @keyframes hopBig{0%,100%{transform:translateY(0)}40%{transform:translateY(-18px)}}
+  @keyframes caret{50%{opacity:0}}
+  @media (prefers-reduced-motion:reduce){*{animation:none!important}}
+
+  /* 좁은 화면: 어흥이를 위로 작게 */
+  @media (max-width:820px){
+    .app{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr)}
+    .stage{flex-direction:row;padding:12px 16px;gap:12px;border-right:none;border-bottom:3px dashed var(--line);justify-content:flex-start}
+    .stage h1,.ground{display:none}
+    .lionWrap{width:96px;flex:none;order:-1}
+    .back{position:static;flex:none;order:-2;width:38px;height:38px}
+    .speech{font-size:15px;min-height:0;padding:10px 12px;max-width:none;flex:1}
+    .speech::after{left:-15px;top:50%;bottom:auto;transform:translateY(-50%) rotate(135deg)}
+    .chat{padding:0 16px;min-height:0}
+    .top{padding:8px 0}                 /* 좁은 화면: 내 정보만 남김 */
+    .top b,.top label,#info{display:none}
+  }
+  #adminLink{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:4px 9px;text-decoration:none;white-space:nowrap}
+  #adminLink:hover{border-color:var(--accent)}
+  #adminLink[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="stage" id="stage">
+    <button type="button" class="back" id="logout" aria-label="로그아웃" title="로그아웃">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15 8l4 4-4 4M19 12H9"/></svg>
+    </button>
+    <h1>아기 사자 어흥이<small>개인정보는 이름표로 숨기고 기록을 찾아줘요</small></h1>
+    <div class="speech" id="speech" aria-live="polite"></div>
+    <div class="lionWrap">
+      <span class="bubbles">🔍</span>
+      <svg viewBox="0 0 200 210" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="아기 사자 어흥이">
+        <!-- 꼬리 -->
+        <g id="tail"><path d="M140 182 Q178 176 176 140" stroke="#D9771F" stroke-width="8" fill="none" stroke-linecap="round"/>
+          <circle cx="176" cy="136" r="10" fill="#C9671A"/></g>
+        <!-- 몸 -->
+        <g id="body">
+          <ellipse cx="100" cy="168" rx="50" ry="38" fill="#F2B457"/>
+          <ellipse cx="100" cy="176" rx="28" ry="24" fill="#FFF1D6"/>
+        </g>
+        <!-- 머리 -->
+        <g id="head">
+          <g fill="#E8892B" id="mane"></g>
+          <circle cx="100" cy="82" r="58" fill="#D9771F"/>
+          <circle cx="58" cy="40" r="15" fill="#F7C46C"/><circle cx="58" cy="40" r="7.5" fill="#F2A35E"/>
+          <circle cx="142" cy="40" r="15" fill="#F7C46C"/><circle cx="142" cy="40" r="7.5" fill="#F2A35E"/>
+          <circle cx="100" cy="86" r="46" fill="#F7C46C"/>
+          <ellipse cx="100" cy="106" rx="22" ry="16" fill="#FFF1D6"/>
+          <g class="eye"><ellipse cx="81" cy="80" rx="6" ry="7.5" fill="#4A2E14"/><circle cx="83" cy="77.5" r="2.3" fill="#fff"/></g>
+          <g class="eye"><ellipse cx="119" cy="80" rx="6" ry="7.5" fill="#4A2E14"/><circle cx="121" cy="77.5" r="2.3" fill="#fff"/></g>
+          <ellipse cx="68" cy="96" rx="8" ry="5" fill="#F29C8B" opacity=".7"/>
+          <ellipse cx="132" cy="96" rx="8" ry="5" fill="#F29C8B" opacity=".7"/>
+          <path d="M93 97 Q100 93 107 97 Q100 105 93 97Z" fill="#7A3E1A"/>
+          <path id="smile" d="M100 103 V107 M100 107 Q94 113 88 110 M100 107 Q106 113 112 110" stroke="#7A3E1A" stroke-width="2.6" fill="none" stroke-linecap="round"/>
+          <path id="frown" d="M100 103 V108 M89 114 Q100 106 111 114" stroke="#7A3E1A" stroke-width="2.6" fill="none" stroke-linecap="round"/>
+          <g id="mouthOpen"><ellipse cx="100" cy="113" rx="10" ry="9" fill="#7A3E1A"/><ellipse cx="100" cy="117" rx="6" ry="4" fill="#F28C8C"/></g>
+        </g>
+        <!-- 서류 더미 (검색 중에만 보임) -->
+        <g id="pile">
+          <g class="sheet fly f1"><rect x="92" y="168" width="22" height="28" rx="2" fill="#FFFDF8" stroke="#CDB894" stroke-width="1.5"/><path d="M96 176h14M96 181h14M96 186h9" stroke="#CDB894" stroke-width="1.5"/></g>
+          <g class="sheet fly f2"><rect x="96" y="170" width="22" height="28" rx="2" fill="#FFF8E8" stroke="#CDB894" stroke-width="1.5"/><path d="M100 178h14M100 183h14M100 188h9" stroke="#CDB894" stroke-width="1.5"/></g>
+          <g class="sheet fly f3"><rect x="88" y="170" width="22" height="28" rx="2" fill="#FFFDF8" stroke="#CDB894" stroke-width="1.5"/><path d="M92 178h14M92 183h14M92 188h9" stroke="#CDB894" stroke-width="1.5"/></g>
+          <rect x="58" y="194" width="84" height="14" rx="3" fill="#E9D7B5" stroke="#B89C6E" stroke-width="1.5" transform="rotate(-3 100 201)"/>
+          <rect x="62" y="186" width="78" height="12" rx="3" fill="#FFF8E8" stroke="#CDB894" stroke-width="1.5" transform="rotate(4 100 192)"/>
+          <rect x="60" y="179" width="80" height="11" rx="3" fill="#FFFDF8" stroke="#CDB894" stroke-width="1.5" transform="rotate(-2 100 184)"/>
+          <rect x="66" y="172" width="70" height="10" rx="3" fill="#F6E7CB" stroke="#CDB894" stroke-width="1.5" transform="rotate(5 100 177)"/>
+        </g>
+        <!-- 앞발 -->
+        <g id="pawL" class="paw"><ellipse cx="68" cy="198" rx="17" ry="11" fill="#F7C46C"/><path d="M62 198 v5 M68 198 v6 M74 198 v5" stroke="#C9671A" stroke-width="2" stroke-linecap="round"/></g>
+        <g id="pawR" class="paw"><ellipse cx="132" cy="198" rx="17" ry="11" fill="#F7C46C"/><path d="M126 198 v5 M132 198 v6 M138 198 v5" stroke="#C9671A" stroke-width="2" stroke-linecap="round"/></g>
+      </svg>
+    </div>
+    <div class="ground"></div>
+  </aside>
+
+  <section class="chat">
+    <div class="top"><b>상담 기록 찾기</b><span id="me"></span><span id="info"></span><a id="adminLink" href="/admin" hidden>관리자 페이지</a>
+      <label>참고 문서
+        <select id="k"><option>1</option><option>2</option><option selected>3</option><option>5</option><option>10</option></select>
+      </label>
+    </div>
+    <main id="log"></main>
+    <div class="chips" id="examples"></div>
+    <form id="f" autocomplete="off">
+      <input id="q" placeholder="어흥이에게 물어보세요 (예: 보이스피싱 피해 접수 기록 알려줘)">
+      <button id="send" type="submit">어흥!</button>
+    </form>
+    <div class="note">API에는 가명처리된 텍스트만 보내고, 권한에 따라 답변의 이름표를 복원해요.</div>
+  </section>
+</div>
+
+<script src="/chat-assets/v7_history.js"></script>
+<script>
+// 갈기 (원 12개)
+document.getElementById("mane").innerHTML = Array.from({length:12}, (_, i) => {
+  const a = i * Math.PI / 6;
+  return `<circle cx="${(100 + 56 * Math.cos(a)).toFixed(1)}" cy="${(84 + 56 * Math.sin(a)).toFixed(1)}" r="24"/>`;
+}).join("");
+
+// 예시 질문: 실제 이름·전화번호 같은 개인정보 원문을 화면에 두지 않도록 일반 질문만 씁니다.
+const EXAMPLES = ["카드 이용한도 상향 심사 결과 알려줘", "신용카드 신규 발급 심사 메모 정리해줘", "보이스피싱 피해 접수 기록 알려줘"];
+const WAIT = ["킁킁… 서류 더미를 뒤지는 중이에요", "영차영차, 서류를 한 장씩 넘기는 중이에요", "이름표가 맞는 서류를 찾는 중이에요"];
+const FOUND = ["어흥! 찾았어요!", "킁킁, 냄새를 따라가 봤어요!", "어흥~ 서류 더미에서 찾아왔어요!"];
+
+const stage = document.getElementById("stage"), speech = document.getElementById("speech");
+const log = document.getElementById("log"), q = document.getElementById("q"), send = document.getElementById("send");
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+// 권한에 따라 서버가 보내 준 표시값(restored)이 있으면 토큰 자리에 넣고, 없으면 가명 토큰을 그대로 보여줍니다.
+// 일부 복원 값의 * 는 &#42; 로 바꿔 답변의 **굵게** 변환과 섞이지 않게 합니다.
+let shown = {};
+const chips = (s, allowRestore = true, values = shown) => esc(s).replace(/&lt;([A-Z_]+_[0-9a-f]{8})&gt;|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?/g, (m, t) => {
+  const key = t ? "<" + t + ">" : m.match(/^\[D\d+_[PV]\d+\]/)[0];
+  const label = t || m;
+  const r = allowRestore ? values[key] : null;
+  return r ? `<span class="tok restored" title="${label} · ${r.level === "FULL" ? "전체" : "일부"} 복원">${esc(r.value).replace(/\*/g, "&#42;")}</span>` : `<span class="tok">${label}</span>`;
+});
+const br = s => s.replace(/\n/g, "<br>");
+const pick = a => a[Math.floor(Math.random() * a.length)];
+
+// 어흥이 말하기: 한 글자씩 타이핑하며 입을 움직임 (이름표는 한 번에)
+let talkId = 0;
+function say(text, mood = "", speed = 38){
+  const id = ++talkId;
+  stage.className = "stage talking " + mood;
+  const parts = text.split(/(<[A-Z_]+_[0-9a-f]{8}>|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?)/);
+  let html = "", pi = 0, ci = 0;
+  return new Promise(done => {
+    (function step(){
+      if (id !== talkId) return done();
+      if (pi >= parts.length){
+        speech.innerHTML = html;
+        stage.className = "stage " + mood;
+        return done();
+      }
+      const p = parts[pi];
+      if (/^(?:<[A-Z_]+_[0-9a-f]{8}>|\[D\d+_[PV]\d+\](?:\((?:인물|전화번호|이메일|주소|주민등록번호|계좌번호|카드번호)\))?)$/.test(p)){ html += chips(p); pi++; }
+      else if (ci < p.length){ html += esc(p[ci++]).replace("\n", "<br>"); }
+      else { pi++; ci = 0; }
+      speech.innerHTML = html + '<span class="caret"></span>';
+      setTimeout(step, speed);
+    })();
+  });
+}
+function think(text){ talkId++; stage.className = "stage thinking"; speech.innerHTML = esc(text); }
+
+function row(who, html){
+  const r = document.createElement("div");
+  r.className = "row " + who;
+  r.innerHTML = `<div class="bubble">${html}</div>`;
+  log.appendChild(r); log.scrollTop = log.scrollHeight;
+  return r;
+}
+
+// 오른쪽 채팅에 넣을 답변 (LLM 답변은 그대로 표시)
+function answerHtml(res){
+  shown = res.restored || {};
+  const docShown = res.document_restored || shown;
+  const tm = res.timing || {};
+  const timingText = Number.isFinite(tm.total_seconds) ? `처리 시간 ${tm.total_seconds.toFixed(1)}초 (검색 ${(tm.retrieval_seconds || 0).toFixed(1)}초 · 답변 ${(tm.answer_seconds || 0).toFixed(1)}초)` : '';
+  const restoreNote = res.restore_status === 'RESTORE_NOT_RELEASED' ? '<div class="meta">복원 검증을 통과하지 못해 개인정보는 가명 상태로 표시합니다.</div>' : '';
+  const docs = res.docs || [], qt = new Set(res.query_tokens || []);
+  const list = docs.map((d, i) => {
+    const hit = (d.tokens || []).some(t => qt.has(t));
+    const canShow = !res.synthetic_preview || (res.restored_documents || []).includes(d.doc_id);
+    const targets = (d.target_aliases || []).map(t => chips(t, canShow, docShown)).join(" · ");
+    const docText = canShow && res.synthetic_preview ? d.masked_text.replace("[가명처리 문서]", "[권한에 따라 복원된 문서]") : d.masked_text;
+    return `<div class="doc"><b>${i + 1}. ${esc(d.doc_id)}</b>${typeof d.score === "number" ? " · 점수 " + d.score.toFixed(3) : ""} ${hit ? '<span class="key">🔑 이름표 일치</span>' : ""}${targets ? `<div class="key">검색 대상: ${targets}</div>` : ""}<pre>${chips(docText, canShow, docShown)}</pre></div>`;
+  }).join("");
+  const tokens = [...qt].map(t => chips(t)).join(" ") || "표시된 문서별 검색 대상을 확인하세요.";
+  const body = res.answer ? br(chips(res.answer.trim()).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")) : "LLM 키가 없어서 답변 대신 찾은 자료만 보여드려요.";
+  return `<span class="who">🦁 어흥이</span>${body}${restoreNote}${timingText ? `<div class="meta">${esc(timingText)}</div>` : ""}
+    <span class="tail">💡 주황색 이름표는 개인정보를 숨긴 표시예요.${Object.keys(shown).length ? " 초록색은 권한에 따라 원래 값(전체 또는 일부)을 보여 준 거예요." : ""}</span>
+    <details><summary>어흥이가 찾은 자료 보기 (${docs.length}건)</summary>
+      <div class="meta">가명처리된 질문: ${chips(res.masked_query, !res.synthetic_preview)}</div>
+      <div class="meta">질문 속 이름표: ${tokens}</div>${list}</details>`;
+}
+
+// 왼쪽 말풍선용 한두 문장
+function shortLine(res){
+  const a = (res.answer || "").replace(/\*\*/g, "").trim();
+  if (/답할 수 없|찾을 수 없|확인되지 않|없습니다/.test(a.slice(0, 80)) && !(res.docs || []).length) return null;
+  const first = a.split(/(?<=[.!?。])\s+|\n/).find(s => s.trim()) || "";
+  return first.length > 70 ? first.slice(0, 68) + "…" : first;
+}
+
+let conversationId = newConversationId();
+async function ask(text){
+  text = text.trim(); if (!text || send.disabled) return;
+  row("me", esc(text)); q.value = ""; send.disabled = true;
+  if(window.V7_HISTORY_ENABLED){rememberActive();historyControls(true)}
+  think(pick(WAIT));
+  try {
+    const r = await fetch("/api/chat", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({query:text, k:Number(document.getElementById("k").value), conversation_id:conversationId})});
+    const res = await r.json();
+    if (res.error){ await say("어흥? " + friendly(res.error), "sad"); return; }
+    row("bot", answerHtml(res));
+    const cantAnswer = /답할 수 없|답변드리기 어렵|찾을 수 없/.test(res.answer || "");
+    if (String(res.v7_status||"").startsWith("CLARIFY_")){
+      await say("어흥! 오른쪽에서 확인할 내용을 안내해 드렸어요.", "happy");
+    } else if (!(res.docs || []).length || cantAnswer){
+      await say("어흥… 관련 기록을 잘 못 찾았어요. 다르게 물어봐 줄래요?", "sad");
+    } else {
+      const line = shortLine(res);
+      await say(`${pick(FOUND)}\n${line || "오른쪽에 정리해 뒀어요!"}`, "happy");
+    }
+  } catch (e) {
+    await say("어흥… 서버에 연결하지 못했어요. 터미널에서 uvicorn이 켜져 있는지 봐 주세요!", "sad");
+  } finally { if(window.V7_HISTORY_ENABLED){await historyAfterTurn();historyControls(false)} send.disabled = false; q.focus(); }
+}
+
+document.getElementById("f").addEventListener("submit", e => { e.preventDefault(); ask(q.value); });
+const ex = document.getElementById("examples");
+EXAMPLES.forEach(s => { const b = document.createElement("button"); b.type = "button"; b.textContent = s; b.onclick = () => ask(s); ex.appendChild(b); });
+
+row("bot", `<span class="who">🦁 어흥이</span>궁금한 상담 기록을 물어보면 찾아드릴게요.<br>이름이나 전화번호 같은 개인정보는 이름표로 바꿔서 숨긴 다음에 찾아요!`);
+say("어흥! 안녕하세요,\n저는 아기 사자 어흥이예요.\n궁금한 기록을 물어봐 주세요!");
+
+fetch("/api/info").then(r => r.json()).then(i => {
+  document.getElementById("info").textContent = `검색 ${i.search_mode} · 임베딩 ${i.embed_model} · LLM ${i.llm_model}`;
+}).catch(() => {});
+
+// ── 로그인한 직원 정보 · 로그아웃 (로그아웃하면 로그인 화면 /login 으로 이동) ──
+const SCOPE = {OWN: "본인 담당 문서", TEAM: "소속 팀 문서", NONE: "검색 불가"};
+let staffCsrf = "";
+async function loadMe(){
+  let r;
+  try { r = await fetch("/api/me", {cache: "no-store"}); } catch { return null; }
+  if (!r.ok){ location.replace("/login"); return null; }       // 세션 만료 → 로그인 화면
+  const me = await r.json();
+  if (me.must_change_password){ location.replace("/login"); return null; }  // 첫 비밀번호 변경 전
+  staffCsrf = me.csrf;
+  document.getElementById("adminLink").hidden = !me.can_manage_users;
+  const team = [me.team_id, me.position_code].filter(Boolean).join(" ") || "팀 미지정";
+  document.getElementById("me").textContent = `👤 ${me.login_id} · ${team} · 검색: ${me.synthetic_admin_preview ? "전체 합성 READY 문서 (테스트 전용)" : (SCOPE[me.search_scope] || me.search_scope)}`;
+  return me;
+}
+// 서버 오류 문구를 직원이 이해하기 쉬운 말로 바꿉니다.
+function friendly(err){
+  if (/다시 로그인|계정 상태/.test(err)){ setTimeout(() => location.replace("/login"), 1500); return "로그인 시간이 끝났어요. 다시 로그인 화면으로 갈게요."; }
+  if (/확정 문서가 없/.test(err)) return "아직 내가 볼 수 있는 문서가 없어요. 관리자에게 문서 권한을 요청해 주세요.";
+  return err;
+}
+document.getElementById("logout").onclick = async () => {
+  try {
+    if (!staffCsrf) await loadMe();
+    await fetch("/api/logout", {method: "POST", headers: {"X-CSRF-Token": staffCsrf}});
+  } catch {}
+  if(window.V7_HISTORY_ENABLED){try{sessionStorage.removeItem(HISTORY_KEY)}catch{} log.replaceChildren();shown={}}
+  location.replace("/login");
+};
+if(window.V7_HISTORY_ENABLED)send.disabled=true;
+loadMe().then(async me=>{try{await initHistory(me)}finally{if(me)send.disabled=false}});
+window.addEventListener("pageshow",e=>{if(window.V7_HISTORY_ENABLED&&e.persisted)location.reload()});
+</script>
+</body>
+</html>
