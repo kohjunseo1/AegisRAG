@@ -25,24 +25,36 @@ def load_runtime(a):
     from .v7_context_validated import ContextValidatedOnepass
     import psycopg
     env=dotenv_values(Path.cwd()/'.env');require(Path.cwd().name=='privacy-rag-e2e' and config.DB_HOST==env.get('DB_HOST')=='127.0.0.1' and config.DB_PORT==5545 and env.get('DB_PORT')=='5545' and config.DB_NAME==env.get('POSTGRES_DB')=='aegisrag_v7_e2e' and config.DATA_VERSION=='v1' and config.EMBED_DIM==1024,'DB_TARGET_GUARD');key=bytes.fromhex(config.HMAC_KEY);require(len(key)==32 and config.HMAC_KEY==env.get('HMAC_KEY'),'KEY_GUARD')
-    from . import v7_reer_eval as V
-    require(V.sha(a.documents)==V.DOC_SHA,'DOCUMENT_HASH')
-    detected,dk,ready=V.read_detected(a.documents);require(dk==key,'READY_SCOPE')
     from .v7_review_registry import committed_snapshot
-    base_snapshot=json.loads(a.snapshot.read_text())
-    def connect():return psycopg.connect(host='127.0.0.1',port=5545,dbname='aegisrag_v7_e2e',user='migration_user',password=env['MIGRATION_PASSWORD'],connect_timeout=5)
-    def guard(cur):
-        cur.execute('SELECT version_num FROM public.alembic_version');require(cur.fetchall()==[('0008',)],'MIGRATION_GUARD');cur.execute("SELECT status FROM auth.data_version WHERE version='v1'");require(cur.fetchall()==[('BUILDING',)],'NOT_BUILDING')
+    rebuild=getattr(a,"rebuild_db",False)
+    if rebuild:
+        from . import v7_rebuild_runtime as RB
+        def connect():return RB.connect(env)
+        def guard(cur):RB.guard(cur)
+    else:
+        from . import v7_reer_eval as V
+        require(V.sha(a.documents)==V.DOC_SHA,'DOCUMENT_HASH')
+        detected,dk,ready=V.read_detected(a.documents);require(dk==key,'READY_SCOPE')
+        base_snapshot=json.loads(a.snapshot.read_text())
+        def connect():return psycopg.connect(host='127.0.0.1',port=5545,dbname='aegisrag_v7_e2e',user='migration_user',password=env['MIGRATION_PASSWORD'],connect_timeout=5)
+        def guard(cur):
+            cur.execute('SELECT version_num FROM public.alembic_version');require(cur.fetchall()==[('0008',)],'MIGRATION_GUARD');cur.execute("SELECT status FROM auth.data_version WHERE version='v1'");require(cur.fetchall()==[('BUILDING',)],'NOT_BUILDING')
     def read(cur):
         cur.execute("SELECT c.chunk_id,c.doc_id,c.chunk_idx,c.masked_text,c.tokens FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id WHERE d.privacy_status='READY' ORDER BY c.doc_id,c.chunk_idx");return cur.fetchall()
     with connect() as conn,conn.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         guard(cur)
+        if rebuild:
+            base_snapshot,embedding_meta,source_sha=RB.read_base(cur,a.documents,key)
+            detected,ready=RB.read_detected(cur,a.documents,key)
         cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
         require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
         snap=committed_snapshot(cur,base_snapshot,detected,key,ready)
         registry=Registry(snap,detected,key,ready,allow_append_preflight=True)
-        status_counts=review_audit(cur,ready)
+        if not rebuild:status_counts=review_audit(cur,ready)
+        else:
+            cur.execute("SELECT privacy_status,count(*) FROM rag.document_info GROUP BY privacy_status")
+            emit("V7_REBUILD_RUNTIME_SCOPE",status_counts=dict(cur.fetchall()),registry_ready_docs=len(ready))
         rows=read(cur);allowed={r[1] for r in rows};require(allowed==set(ready),"A187_READY_SCOPE")
         ts=sorted({t for r in rows for t in r[4] if not t.startswith('region_v1_')})
         cur.execute('SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)',(ts,))
@@ -67,12 +79,20 @@ def load_runtime(a):
     from kiwipiepy import Kiwi
     t0=time.perf_counter();kiwi=Kiwi(num_workers=1);lex=Lexical({d:kiwi_terms(kiwi,corpus.plain[d]) for d in dids});lex_init=time.perf_counter()-t0
     t0=time.perf_counter();dense=Dense(a.batch,a.threads);dense_init=time.perf_counter()-t0
-    t0=time.perf_counter();dv,doc_cache_hit=cached_vectors(dense,[corpus.plain[d] for d in dids],'document',a.embedding_cache);doc_embedding=time.perf_counter()-t0
     t0=time.perf_counter();passages=[];indices={}
     for d in dids:
         views=passage_views(corpus.text[d],mapping)
         indices[d]=list(range(len(passages),len(passages)+len(views)));passages.extend(views)
-    pv,passage_cache_hit=cached_vectors(dense,[v[0] for v in passages],"passage",a.embedding_cache);passage_init=time.perf_counter()-t0
+    if rebuild:
+        with connect() as conn,conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            require(RB.read_base(cur,a.documents,key,source_sha=source_sha)==(base_snapshot,embedding_meta,source_sha),"REBUILD_RUNTIME_BASE_DRIFT")
+            cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+            require(dict(cur.fetchall())==ready and read(cur)==rows,"REBUILD_RUNTIME_SCOPE_DRIFT")
+            dv,pv=RB.load_vectors(cur,embedding_meta,dense,dids,corpus,passages,indices)
+    else:
+        dv,_=cached_vectors(dense,[corpus.plain[d] for d in dids],"document",a.embedding_cache)
+        pv,_=cached_vectors(dense,[v[0] for v in passages],"passage",a.embedding_cache)
     ce=LocalCE(a.batch,a.threads)
     from .v7_evidence_gate_lab import occurrence_index
     ordered=[(d,raw,sorted(es,key=lambda e:(e["start"],e["end"]))) for d,raw,es in detected]
@@ -84,6 +104,8 @@ def load_runtime(a):
         with connect() as conn,conn.cursor() as cur:
             cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             guard(cur)
+            if rebuild:
+                require(RB.read_base(cur,a.documents,key,source_sha=source_sha)==(base_snapshot,embedding_meta,source_sha),"REBUILD_RUNTIME_BASE_DRIFT")
             cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
             require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
             require(committed_snapshot(cur,base_snapshot,detected,key,ready)==snap,"DB_REGISTRY_DRIFT")
@@ -374,13 +396,21 @@ def main():
     p.add_argument("--snapshot",type=Path,default=Path.home()/"aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json")
     p.add_argument("--documents",type=Path,default=Path.home()/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
     p.add_argument("--model-dir",type=Path);p.add_argument("--embedding-cache",type=Path,default=Path.home()/"aegis_private_audit/e2e_runtime/embedding_cache")
-    p.add_argument("--send-synthetic",action="store_true");a=p.parse_args()
+    p.add_argument("--send-synthetic",action="store_true")
+    p.add_argument("--rebuild-db",action="store_true",help="Read-only 5546 DB and stored BGE vectors; no corpus inference")
+    p.add_argument("--startup-only",action="store_true",help="Verify startup and exit without answering")
+    a=p.parse_args()
     self_test()
     if a.self_test:return
     require(1<=a.threads<=8 and 1<=a.batch<=16,"LAB_ARGS")
     os.umask(0o077)
     require(a.embedding_cache.resolve().is_relative_to((Path.home()/"aegis_private_audit").resolve()),"CACHE_SCOPE")
     rt=load_runtime(a)
+    rt["verify_current"]()
+    emit("V7_FINAL_RUNTIME_STARTUP_OK",db="aegisrag_v7_rebuild" if a.rebuild_db else "aegisrag_v7_e2e",
+         docs=len(rt["ready"]),document_vectors=len(rt["dv"]),passage_vectors=len(rt["pv"]),
+         stored_vectors=a.rebuild_db,db_writes=False)
+    if a.startup_only:return
     call=None
     if a.send_synthetic:
         import requests
