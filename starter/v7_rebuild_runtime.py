@@ -33,12 +33,21 @@ def read_detected(cur,documents,key):
     """Recover actual stored typed offsets from READY rows; ignore source labels."""
     from .v7_rebuild_sources import read_sources
     raw={d:r["text"] for d,r in read_sources(cur,documents,key).items()}
-    cur.execute("SELECT document_id,source_hash,privacy_status FROM rag.document_info")
+    cur.execute("SELECT document_id,source_hash,privacy_status,privacy_reason FROM rag.document_info")
     states=cur.fetchall()
-    require(len(states)==len(raw) and set(raw)=={d for d,_,_ in states},"REBUILD_RUNTIME_DOC_SCOPE")
+    ids={d for d,_,_,_ in states}
+    require(len(states)==len(ids) and set(raw)<=ids,"REBUILD_RUNTIME_DOC_SCOPE")
+    # Supplemental hard-blocked documents intentionally have metadata only.
+    # No original text is loaded, no review override, and no search scope.
+    missing=ids-set(raw)
+    require(all(status=="BLOCKED" and isinstance(reason,str) and reason.startswith("supplemental_blocked:")
+                for d,_,status,reason in states if d in missing),"REBUILD_RUNTIME_DOC_SCOPE")
     from .v7_rebuild_store import sha
-    require(all(sha(raw[d].encode())==h for d,h,_ in states),"REBUILD_RUNTIME_DOC_HASH")
-    ready={d:h for d,h,status in states if status=="READY"}
+    require(all(sha(raw[d].encode())==h for d,h,_,_ in states if d in raw),"REBUILD_RUNTIME_DOC_HASH")
+    for table in ("rag.v7_embedding","vault.v7_f2_score"):
+        cur.execute("SELECT count(*) FROM "+table+" t JOIN rag.document_info d ON d.document_id=t.doc_id WHERE d.privacy_status<>'READY'")
+        require(cur.fetchone()[0]==0,"REBUILD_RUNTIME_NONREADY_STORAGE")
+    ready={d:h for d,h,status,_ in states if status=="READY"}
     require(bool(ready),"REBUILD_RUNTIME_NO_READY")
     spans=defaultdict(dict)
     def add(d,lab,a,b,token):

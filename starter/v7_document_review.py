@@ -166,17 +166,13 @@ def subtract_protection(protected,excluded):
 
 
 
-def approved_clear_offsets(text,jobs,records,aliases,rendered,excluded):
-    """Translate only explicitly adjudicated, unchanged raw ranges into the
-    final alias view. No global text whitelist or permission to send externally.
-    """
+def unchanged_ranges(text,jobs,records,aliases,rendered):
+    """Exact raw-to-alias unchanged segments; replacement interiors are never mappable."""
     typed={(r["start"],r["end"]):r["view_token"] for r in records}
     pieces=[];ranges=[];cursor=pos=0
     def gap(a,b):
         nonlocal pos
-        for x in excluded:
-            lo=max(a,x["start"]);hi=min(b,x["end"])
-            if lo<hi:ranges.append((pos+lo-a,pos+hi-a))
+        if a<b:ranges.append((a,b,pos,pos+b-a))
         pieces.append(text[a:b]);pos+=b-a
     for job in jobs:
         a,b=job["start"],job["end"];gap(cursor,a)
@@ -191,7 +187,30 @@ def approved_clear_offsets(text,jobs,records,aliases,rendered,excluded):
     return ranges
 
 
-def prepare_document(doc,row,typed,extra,detector,key,*,excluded=(),original_protection=None):
+def approved_clear_offsets(text,jobs,records,aliases,rendered,excluded):
+    ranges=[]
+    for a,b,lo,hi in unchanged_ranges(text,jobs,records,aliases,rendered):
+        for x in excluded:
+            start,end=max(a,x["start"]),min(b,x["end"])
+            if start<end:ranges.append((lo+start-a,lo+end-a))
+    return ranges
+
+
+def residual_raw_offsets(text,jobs,records,aliases,rendered,spans):
+    ranges=unchanged_ranges(text,jobs,records,aliases,rendered)
+    result=[]
+    for a,b in spans:
+        matches=[dict(start=x+a-lo,end=x+b-lo)
+                 for x,y,lo,hi in ranges if lo<=a<b<=hi]
+        if len(matches)!=1:return []
+        r=matches[0]
+        if text[r["start"]:r["end"]]!=rendered[a:b] or not text[r["start"]:r["end"]].strip():return []
+        result.append(r)
+    return safe_spans(result,len(text))
+
+
+
+def prepare_document(doc,row,typed,extra,detector,key,*,excluded=(),original_protection=None,residual_review=None):
     text=row["text"]
     if original_protection is None:_,protected,_=detector_protection(text,detector)
     else:protected=safe_spans(original_protection,len(text))
@@ -244,6 +263,8 @@ def prepare_document(doc,row,typed,extra,detector,key,*,excluded=(),original_pro
         # local ingestion. Any new, overlapping, or unmapped detection fails.
         # The normal chat external-egress scan still runs independently.
         ok=bool(spans) and all(any(x<=a<b<=y for x,y in cleared) for a,b in spans)
+    if not ok and residual_review is not None and rep["reason"]=="PROTECTION_SPANS" and not rep.get("unmapped"):
+        residual_review.extend(residual_raw_offsets(text,p.replacement_intervals,records,aliases,alias_text,spans))
     need(ok,"REVIEW_RESIDUAL_RESCAN_"+rep["reason"])
     return docs,chunks,mapping,mentions
 
@@ -578,6 +599,14 @@ def self_test():
     try:review_choices(text,typed,masks,events,{})
     except RuntimeError:pass
     else:raise AssertionError("REVIEW_INCOMPLETE")
+    jobs=[dict(start=0,end=3,kind="hmac")]
+    records=[dict(start=0,end=3,view_token="t")]
+    aliases={"t":("[D1_P1]","인물")}
+    rendered="[D1_P1](인물) 업무 접수"
+    assert residual_raw_offsets(text,jobs,records,aliases,rendered,[(12,14)])==[dict(start=4,end=6)]
+    assert residual_raw_offsets(text,jobs,records,aliases,rendered,[(0,2)])==[]
+    assert residual_raw_offsets(text,jobs,records,aliases,rendered,[(10,14)])==[]
+    assert residual_raw_offsets(text,jobs,records,aliases,rendered,[(12,14),(0,1)])==[]
     print("V7_DOCUMENT_REVIEW_SELF_TEST_PASS",flush=True)
 
 

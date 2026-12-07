@@ -64,7 +64,24 @@ def preload():
         text=raw[doc]["text"];rev=hashlib.sha256(text.encode()).hexdigest()
         k=(doc,rev)
         t0=time.perf_counter();hit=k in cache
-        if not hit:cache[k]=detector_protection(text,det)
+        if not hit:
+            typed,masks,events=detector_protection(text,det)
+            with connect(env) as c,c.cursor() as cur:
+                cur.execute("SET TRANSACTION READ ONLY");guard(cur)
+                cur.execute("SELECT privacy_reason FROM rag.document_info WHERE document_id=%s AND privacy_status='REVIEW_REQUIRED' AND source_hash=%s",(doc,rev))
+                reasons=cur.fetchall()
+            require(len(reasons)==1,"APPEND_NOT_PENDING")
+            if reasons[0][0]=="supplemental_residual_review":
+                from .v7_document_review import prepare_document,review_items
+                extra=[]
+                try:prepare_document(doc,raw[doc],typed,[],det,key,original_protection=masks,residual_review=extra)
+                except RuntimeError as exc:
+                    require(str(exc)=="REVIEW_RESIDUAL_RESCAN_PROTECTION_SPANS" and bool(extra),"RESIDUAL_REVIEW_NOT_REPRODUCIBLE")
+                else:raise RuntimeError("RESIDUAL_REVIEW_NOT_REPRODUCIBLE")
+                masks=masks+extra;events=events+extra
+                require(bool(review_items(text,typed,masks,events)),"RESIDUAL_REVIEW_EMPTY")
+                emit("V7_REBUILD_RESIDUAL_REVIEW_REPRODUCED",doc_id=doc,raw_spans=len(extra))
+            cache[k]=(typed,masks,events)
         cache.move_to_end(k)
         while len(cache)>128:cache.popitem(last=False)
         emit("V7_REBUILD_REVIEW_DETECTION",doc_id=doc,cache_hit=hit,seconds=round(time.perf_counter()-t0,4))
@@ -123,7 +140,11 @@ def detail(request,doc):
             raise HTTPException(409,"APPEND_NOT_PENDING")
         text=ctx["raw"][doc]["text"]
         require(hashlib.sha256(text.encode()).hexdigest()==r[0],"REVIEW_SOURCE_DRIFT")
-        typed,masks,events=ctx["detect"](doc)
+        try:typed,masks,events=ctx["detect"](doc)
+        except RuntimeError as exc:
+            import re
+            code=str(exc) if re.fullmatch(r"[A-Z0-9_]{1,100}",str(exc)) else "REVIEW_DETECTION_FAILED"
+            raise HTTPException(409,code) from None
         items=review_items(text,typed,masks,events)
         # Record the same existing view action on the target, without raw data.
         from psycopg.types.json import Jsonb

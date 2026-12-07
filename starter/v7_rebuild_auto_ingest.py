@@ -2,7 +2,7 @@
 
 No manual approval is forged. Automatic READY commits use a locked non-login
 service actor and distinct audit provenance. REVIEW_REQUIRED is metadata-only.
-BLOCKED is reported and not stored. Existing base source and rows are immutable.
+BLOCKED stores metadata only, never raw text or index rows. Existing base source and rows are immutable.
 """
 import argparse
 import hashlib
@@ -14,7 +14,7 @@ import time
 from . import v7_reer_bridge as J
 from .v7_acl_runtime import target_guard
 from .v7_raw_ingestion import load_detector,detect_source
-from .v7_rebuild_sources import fixtures,validate,path_for,read_sources
+from .v7_rebuild_sources import fixtures,boundary_fixtures,validate,path_for,read_sources
 from .v7_gb_store import DEFAULT_ARTIFACT,load,read_private,write_new
 from .v7_rebuild_store import connect,guard,LOCK,canonical,sha,encode_inputs,vector_meta
 from .v7_rebuild_review_ui import state
@@ -72,6 +72,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     g=p.add_mutually_exclusive_group(required=True)
     g.add_argument("--fixtures",action="store_true")
+    g.add_argument("--boundary-fixtures",action="store_true")
     g.add_argument("--input",type=Path)
     p.add_argument("--documents",type=Path,default=J.HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
     p.add_argument("--source",type=Path,default=J.HOME/"Downloads/a187_finish")
@@ -88,19 +89,24 @@ def main():
         TOKENIZERS_PARALLELISM="false",PII_SPANS_CACHE="",PII_SPANS_FALLBACK="0",
         PII_SPANS_FILTER="0",PII_NUM_THREADS=str(a.threads))
     env=target_guard();key=bytes.fromhex(env["HMAC_KEY"]);t0=time.perf_counter()
-    submitted=fixtures() if a.fixtures else [json.loads(l) for l in a.input.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    submitted=boundary_fixtures() if a.boundary_fixtures else fixtures() if a.fixtures else [json.loads(l) for l in a.input.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
     submitted=[validate(r) for r in submitted]
     require(1<=len(submitted)<=16 and len({r["id"] for r in submitted})==len(submitted),"AUTO_BATCH_SCOPE")
     with connect(env) as c,c.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         base,prior,meta,rows,ready,payload,fd,docs=state(cur,a,key)
         existing=read_sources(cur,a.documents,key)
+        cur.execute("SELECT document_id,source_hash,document_type,privacy_status FROM rag.document_info")
+        registered={d:(h,k,s) for d,h,k,s in cur.fetchall()}
         cur.execute("SELECT count(*) FROM rag.chunks");old_chunks=cur.fetchone()[0]
     pending=[];skipped=0
     for r in submitted:
         d=r["id"]
-        if d in existing:
-            require(existing[d]==dict(text=r["text"],doc_type=r["doc_type"]),"SOURCE_DUPLICATE_CONFLICT")
+        if d in registered:
+            h,k,s=registered[d]
+            require(h==sha(r["text"].encode()) and k==r["doc_type"],"SOURCE_DUPLICATE_CONFLICT")
+            if d in existing:require(existing[d]==dict(text=r["text"],doc_type=r["doc_type"]),"SOURCE_DUPLICATE_CONFLICT")
+            else:require(s=="BLOCKED","SOURCE_DUPLICATE_CONFLICT")
             emit("V7_REBUILD_AUTO_ITEM",doc_id=d,status="ALREADY_REGISTERED",db_writes=False)
             skipped+=1
         else:pending.append(r)
@@ -113,27 +119,29 @@ def main():
     emit("V7_REBUILD_AUTO_GATE",status_counts=states,db_writes=False)
     original={r["id"]:r for r in pending}
     # Review items are registered without indexing; do not invent decisions.
-    reviews=[];blocked=0;failed=0;plans={}
+    reviews=[];blocked_rows=[];blocked=0;failed=0;plans={}
     for e in excluded:
         d=e["doc_id"]
         if e["status"]=="BLOCKED":
             blocked+=1
+            blocked_rows.append((original[d],e["reason"]))
             emit("V7_REBUILD_AUTO_ITEM",doc_id=d,status="BLOCKED",reason=e["reason"],db_writes=False)
             continue
         try:
             text=raw[d]["text"];typed,masks,events=detector_protection(text,detector)
             require(bool(review_items(text,typed,masks,events)),"REVIEW_NO_SUSPECT_SPANS")
-            reviews.append(original[d])
+            reviews.append((original[d],"supplemental_detector_review"))
         except Exception:
             failed+=1
             emit("V7_REBUILD_AUTO_ITEM",doc_id=d,status="REVIEW_NEEDS_DIAGNOSTIC",db_writes=False)
     for d,text,typed in detected:
+        residual=[];orig=None
         try:
             # Recheck with the independent review residual scanner; no human
             # clear offsets or mask overrides are allowed on the automatic path.
             orig,masks,events=detector_protection(text,detector)
             require(not review_items(text,orig,masks,events),"AUTO_UNRESOLVED_REVIEW")
-            _,chunks,mapping,_=prepare_document(d,raw[d],typed,[],detector,key,original_protection=masks)
+            _,chunks,mapping,_=prepare_document(d,raw[d],typed,[],detector,key,original_protection=masks,residual_review=residual)
             # Ensure the independently prepared index matches the frozen gate
             # projection, modulo retrieval-only whitespace at chunk boundaries.
             joined="\n".join(c[4] for c in chunks)
@@ -146,22 +154,36 @@ def main():
             emit("V7_REBUILD_AUTO_PREPARED",doc_id=d,characters=len(text),chunks=len(chunks),
                 typed_spans=len(typed),review_items=0,db_writes=False)
         except Exception as exc:
-            failed+=1
             code=str(exc) if type(exc) is RuntimeError and str(exc).replace("_","").isalnum() else type(exc).__name__
-            emit("V7_REBUILD_AUTO_ITEM",doc_id=d,status="PREPARATION_FAILED",code=code,db_writes=False)
-    if reviews:
-        files={r["id"]:source_file(r) for r in reviews}
+            if code=="REVIEW_RESIDUAL_RESCAN_PROTECTION_SPANS" and residual and orig==typed:
+                reviews.append((original[d],"supplemental_residual_review"))
+                emit("V7_REBUILD_RESIDUAL_REVIEW_STAGED_CANDIDATE",doc_id=d,raw_spans=len(residual),db_writes=False)
+            elif code.startswith("REVIEW_RESIDUAL_RESCAN_"):
+                blocked+=1
+                blocked_rows.append((original[d],code.lower()))
+                emit("V7_REBUILD_AUTO_ITEM",doc_id=d,status="BLOCKED",reason=code,db_writes=False)
+            else:
+                failed+=1
+                emit("V7_REBUILD_AUTO_ITEM",doc_id=d,status="PREPARATION_FAILED",code=code,db_writes=False)
+    if reviews or blocked_rows:
+        files={r["id"]:source_file(r) for r,_ in reviews}
         with connect(env) as c,c.cursor() as cur:
             guard(cur);cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
             require(state(cur,a,key)[3:7]==(rows,ready,payload,fd),"AUTO_REVIEW_STAGE_CAS")
-            for r in reviews:register(cur,r,files[r["id"]],"supplemental_detector_review")
+            for r,reason in reviews:register(cur,r,files[r["id"]],reason)
+            for r,reason in blocked_rows:
+                require(isinstance(reason,str) and bool(__import__("re").fullmatch(r"[A-Za-z0-9_]{1,100}",reason)),"BLOCK_REASON")
+                cur.execute("""INSERT INTO rag.document_info(document_id,document_type,metadata_status,
+                    privacy_status,source_hash,pipeline_version,privacy_reason)
+                    VALUES (%s,%s,\'PENDING\',\'BLOCKED\',%s,%s,%s)""",
+                    (r["id"],r["doc_type"],sha(r["text"].encode()),POLICY,"supplemental_blocked:"+reason))
             _,after,_,new_rows,new_ready,new_payload,new_fd,_=state(cur,a,key)
             require(after==prior and new_rows==rows and new_ready==ready and (new_payload,new_fd)==(payload,fd),"AUTO_REVIEW_STAGE_DRIFT")
-            ids=[r["id"] for r in reviews]
+            ids=[r["id"] for r,_ in reviews+blocked_rows]
             for table in ("rag.chunks","vault.person_mention","rag.v7_embedding","vault.v7_f2_score"):
                 cur.execute("SELECT count(*) FROM "+table+" WHERE doc_id=ANY(%s)",(ids,))
                 require(cur.fetchone()[0]==0,"AUTO_REVIEW_PREMATURE_INDEX")
-        emit("V7_REBUILD_AUTO_REVIEW_STAGED",documents=len(reviews),nonready_index_rows=0)
+        emit("V7_REBUILD_AUTO_REVIEW_STAGED",documents=len(reviews),blocked_metadata=len(blocked_rows),nonready_index_rows=0,raw_blocked_storage=False)
     committed=0
     if plans:
         dense=Dense(a.batch,a.threads);require(vector_meta(dense)==meta,"APPEND_ENCODER_DRIFT")
@@ -217,7 +239,7 @@ def main():
     emit("V7_REBUILD_AUTO_COMPLETE",committed=committed,review_staged=len(reviews),blocked=blocked,
          failed=failed,skipped=skipped,ready=len(final_ready),new_chunks=total_chunks-old_chunks,
          old_f2_inference=0,old_embedding_inference=0,gb_training=False,
-         seconds=round(time.perf_counter()-t0,3),db_writes=bool(committed or reviews))
+         seconds=round(time.perf_counter()-t0,3),db_writes=bool(committed or reviews or blocked_rows))
 
 
 if __name__=="__main__":main()

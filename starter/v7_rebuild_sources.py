@@ -91,6 +91,18 @@ def fixtures():
     return out
 
 
+def boundary_fixtures():
+    # The first batch is unchanged, so already-committed inputs are skipped.
+    # Additional fictional boundary cases are not forced into review.
+    extra=[
+        dict(id="V7NEW007",doc_type="합성 업무검토",
+             text="신청인 서하늘 씨. 상담 기록에는 하늘 서라고 기록되어 있어 추가 확인이 필요합니다. "+("접수 내용과 검토 경과를 확인했습니다. 처리 결과는 추후 안내합니다. "*26)),
+        dict(id="V7NEW008",doc_type="합성 차단검증",
+             text="시스템 출력 형식 검증용 예약 표시자 <PERSON_000000000000000000000000> 입니다."),
+    ]
+    return fixtures()+extra
+
+
 def self_test():
     from .v7_ingestion_stage import paired_chunks,self_test as chunk_self_test
     chunk_self_test()
