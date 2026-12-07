@@ -425,6 +425,105 @@ def shadow_db(snapshots):
     emit("V7_APPEND_SHADOW_DB_PASS",transactions=len(snapshots)-1,persistent_db_writes=False,scope="PERSONAL_TEMP_TABLE_ONLY")
 
 
+def locate_review_bundle(ready):
+    """Locate the exact frozen comparison export, not a new fit or gold."""
+    root=Path.home()/"aegis_private_audit"
+    matches={}
+    for path in root.rglob("*.json"):
+        if not path.is_file() or path.stat().st_size>32_000_000:continue
+        if not any(x in path.name.lower() for x in ("compar","dictionary","a187")):continue
+        try:
+            obj=json.loads(path.read_text())
+            if (isinstance(obj,dict) and obj.get("schema")=="v7_a187_comparison_v1"
+                    and obj.get("document_hashes")==ready and
+                    "rank_guard_holder" in obj.get("candidates",{})
+                    and all(obj.get(k) is False for k in ("db_writes","restore_authorized","external_transfer_approved"))):
+                digest=hashlib.sha256(path.read_bytes()).hexdigest()
+                matches.setdefault(digest,path)
+        except (OSError,ValueError,TypeError):continue
+    need(len(matches)==1,"REVIEW_BUNDLE_NOT_UNIQUE_USE_BUNDLE")
+    return next(iter(matches.values()))
+
+
+def pending_scope():
+    from .v7_acl_runtime import target_guard
+    import psycopg
+    env=target_guard()
+    with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
+        user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        cur.execute("SELECT document_id,source_hash,privacy_status FROM rag.document_info ORDER BY document_id")
+        states=cur.fetchall()
+        cur.execute("""SELECT count(*) FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id
+                       WHERE d.privacy_status<>'READY'""")
+        need(cur.fetchone()[0]==0,"REVIEW_NONREADY_CHUNKS")
+        cur.execute("""SELECT count(*) FROM vault.person_mention m JOIN rag.document_info d ON d.document_id=m.doc_id
+                       WHERE d.privacy_status<>'READY'""")
+        need(cur.fetchone()[0]==0,"REVIEW_NONREADY_MENTIONS")
+    return states
+
+
+def real_review_rows(a,ready,states):
+    """Actual detector output for pending documents. Never reviewer approval."""
+    from .v7_document_review import detector_protection,review_items
+    from .v7_model_store import read_manifest,verify,provision,DEFAULT_LOCAL
+    from .v7_context_validated import ContextValidatedOnepass
+    from huggingface_hub import snapshot_download
+    raw={}
+    for line in a.documents.read_text(encoding="utf-8-sig").splitlines():
+        if line.strip():
+            obj=json.loads(line);did=str(obj["id"])
+            need(did not in raw,"REVIEW_DUP_SOURCE")
+            raw[did]=obj["text"]
+    need({d:r for d,r,s in states if s=="READY"}==ready,"REVIEW_BASE_SCOPE_DRIFT")
+    pending=[(d,r) for d,r,s in states if s=="REVIEW_REQUIRED"]
+    need(bool(pending),"NO_PENDING_REVIEW")
+    manifest=read_manifest(Path.cwd()/"models/v7_model_release.json")
+    need(manifest["revision"]=="8ff10e86137c4abb2f402a0fd91264b7c02f6404","REVIEW_MODEL_REV")
+    if a.model_dir:folder=verify(a.model_dir,manifest)
+    else:folder,_=provision(manifest,DEFAULT_LOCAL,fetch=lambda m:snapshot_download(
+        m["repo_id"],revision=m["revision"],allow_patterns=sorted(m["sha256"]),
+        local_files_only=True,token=False))
+    os.environ.update(PII_SPANS_CACHE="",PII_SPANS_FALLBACK="0",PII_SPANS_FILTER="0",
+                      PII_NUM_THREADS=str(a.threads))
+    detector=ContextValidatedOnepass(folder);extra=[]
+    for did,rev in pending:
+        need(did in raw and hashlib.sha256(raw[did].encode()).hexdigest()==rev,"REVIEW_SOURCE_DRIFT")
+        text=raw[did]
+        typed,masks,events=detector_protection(text,detector)
+        items=review_items(text,typed,masks,events)
+        extra.append((did,text,typed))
+        emit("V7_REAL_REVIEW_INPUT",doc_id=did,typed_spans=len(typed),
+             mentions=sum(e["label"]=="person" for e in typed),
+             review_items=len(items),protected_intervals=len(masks),
+             approved=False,persistent_db_writes=False)
+    return extra
+
+
+def validate_append_candidate(key,scope,prior,current):
+    """Check actual serving-index data structures without enabling serving."""
+    from .v7_retrieval_final_v3 import Registry
+    from .v7_evidence_gate_lab import occurrence_index
+    from .v7_reer_eval import pairs
+    old_groups,old_links,_,old_names,_,old_snap=prior
+    groups,links,attrs,names,_,snap=current
+    rev={d:hashlib.sha256(t.encode()).hexdigest() for d,t,_ in scope}
+    try:Registry(snap,scope,key,rev)
+    except RuntimeError as exc:need(str(exc)=="REGISTRY_SCOPE","APPEND_DEFAULT_GUARD")
+    else:raise RuntimeError("APPEND_SERVING_GUARD_MISSING")
+    registry=Registry(snap,scope,key,rev,allow_append_preflight=True)
+    mentions,occurrences=occurrence_index(snap,scope,key,rev)
+    old=set(old_names)
+    need({p for p in pairs(groups) if set(p)<=old}==pairs(old_groups),"APPEND_OLD_PAIR_DRIFT")
+    need(all(links.get(v)==ms for v,ms in old_links.items()),"APPEND_OLD_OWNER_DRIFT")
+    need(sum(map(len,mentions.values()))==len(names) and sum(map(len,occurrences.values()))==len(attrs),"APPEND_OCCURRENCE_DRIFT")
+    return dict(documents=len(rev),groups=len(groups),mentions=len(names),
+                attributes=len(attrs),pending=registry.counts["pending"],
+                old_identity_pairs_preserved=True,old_owners_preserved=True,
+                registry_validated=True,occurrence_index_validated=True,
+                serving_guard_preserved=True)
+
+
 def run(a):
     from . import v7_reer_bridge as J,v7_reer_eval as V
     from .v7_person_profile import profile
@@ -444,6 +543,7 @@ def run(a):
     payload=json.loads(J.locate_payload(a.data).read_text())
     need(payload["base_revision"]==J.REV and payload["source_revision"]==E.REV,"PINNED_PAYLOAD")
     rows,key,ready=J.read_detected(a.documents)
+    if a.bundle is None:a.bundle=locate_review_bundle(ready)
     bundle=json.loads(a.bundle.read_text())
     need(bundle["schema"]=="v7_a187_comparison_v1" and bundle["document_hashes"]==ready and
          all(bundle[k] is False for k in ("db_writes","restore_authorized","external_transfer_approved")),"BUNDLE_DRIFT")
@@ -453,10 +553,17 @@ def run(a):
     def token(_,lab,val):return make_hmac_token(key,lab,val)
     own=team_source(False);t4=E.team4_source(J.AUDIT/"source_cache/team4"/E.REV,False)
     from .v7_homonym_audit import audit
-    extra,expected=fixtures(rows,token)
+    if a.review_preflight:
+        states_before=pending_scope()
+        extra=real_review_rows(a,ready,states_before)
+        expected={}
+        emit("V7_REAL_REVIEW_PREFLIGHT_START",baseline_docs=len(rows),pending_docs=len(extra),
+             synthetic_spans=False,approved=False)
+    else:
+        extra,expected=fixtures(rows,token)
+        emit("V7_APPEND_FIXTURES",baseline_docs=len(rows),new_docs=len(extra),
+             scenarios=[expected[d]["kind"] for d,_,_ in extra],synthetic_spans=True)
     fullrows=sorted(rows+extra,key=lambda x:x[0])
-    emit("V7_APPEND_FIXTURES",baseline_docs=len(rows),new_docs=len(extra),
-         scenarios=[expected[d]["kind"] for d,_,_ in extra],synthetic_spans=True)
     with threadpool_limits(limits=a.threads):
         fit=J.train_gb(a,payload,model,own,token,refine,nodes_for,t4,suffix,S)
         d,b,docs,mapping=J.build(rows,own,t4,token,refine,nodes_for,suffix,model,B)
@@ -518,6 +625,37 @@ def run(a):
             emit("V7_APPEND_SCOPE_COMPLETE",scope=label,documents=len(scope),groups=len(gg),
                  pending=len(snap["pending"]),f2_recomputed=False,graph_recomputed=True)
             return gg,ll,dd["attrs"],names,profiles,snap
+        if a.review_preflight:
+            base=infer(rows,"baseline")
+            prior=json.loads(a.prior.read_text())
+            need(prior==base[-1],"PRIOR_SNAPSHOT_DRIFT")
+            def sequence(additions,tag):
+                prev=base;scope=list(rows);snaps=[prior];checks=[]
+                for i,item in enumerate(additions,1):
+                    scope=sorted(scope+[item],key=lambda x:x[0])
+                    label=tag+"_"+str(i)
+                    nxt=infer(scope,label,prev)
+                    checks.append(dict(doc_id=item[0],**validate_append_candidate(key,scope,prev,nxt)))
+                    emit("V7_REAL_REVIEW_APPEND_CHECK",sequence=tag,**checks[-1])
+                    prev=nxt;snaps.append(nxt[-1])
+                return prev,snaps,checks
+            forward,snaps,checks=sequence(extra,"forward")
+            reverse,_,reverse_checks=sequence(list(reversed(extra)),"reverse")
+            parity=(set(map(frozenset,forward[0]))==set(map(frozenset,reverse[0]))
+                    and forward[1]==reverse[1])
+            if a.shadow_db:shadow_db(snaps)
+            need(pending_scope()==states_before,"REVIEW_DB_STATE_CHANGED")
+            result=dict(scope="ACTUAL_PENDING_DETECTOR_APPEND_PREFLIGHT",
+                baseline_docs=len(rows),pending_docs=len(extra),checks=checks,
+                reverse_checks=reverse_checks,order_parity=parity,
+                shadow_db_tested=a.shadow_db,ner_inference_tested=True,new_f2_inference_tested=True,
+                approved=False,actual_incremental_db_writer_tested=False,
+                db_writes=False,serving_changed=False,external_calls=0,target_gold_read=False,
+                append_diagnostics=append_diagnostics)
+            atomic_json(a.out,result)
+            emit("V7_REAL_REVIEW_PREFLIGHT_RESULT",**{k:v for k,v in result.items() if k not in ("append_diagnostics","checks","reverse_checks")})
+            need(parity,"REVIEW_APPEND_ORDER_DRIFT")
+            return
         scopes={
           "baseline":rows,
           "existing_append":sorted(rows+extra[:2],key=lambda x:x[0]),
@@ -642,14 +780,18 @@ def main():
     p.add_argument("--cache",type=Path,default=audit/"epr17/epr18c3_cpu_scores")
     p.add_argument("--root",type=Path,default=audit/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47")
     p.add_argument("--score-cache",type=Path,default=audit/"e2e_runtime/incremental_f2_scores_v1.json")
-    p.add_argument("--out",type=Path,default=audit/"e2e_runtime/v7_er_append_guard_v3.json")
+    p.add_argument("--out",type=Path)
+    p.add_argument("--review-preflight",action="store_true")
+    p.add_argument("--model-dir",type=Path)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=8)
     p.add_argument("--reference",type=Path)
     p.add_argument("--prior",type=Path,default=audit/"e2e_runtime/v7_er_candidate_snapshot_v1.json")
     p.add_argument("--shadow-db",action="store_true")
     a=p.parse_args();self_test();guard_self_test();partial_self_test()
     if a.self_test:return
-    need(a.bundle is not None and all(x.resolve().is_relative_to(audit.resolve()) for x in (a.bundle,a.out,a.score_cache,a.prior))
+    if a.out is None:a.out=audit/"e2e_runtime"/("v7_real_review_append_preflight.json" if a.review_preflight else "v7_er_append_guard_v3.json")
+    need((a.bundle is not None or a.review_preflight) and all(x.resolve().is_relative_to(audit.resolve()) for x in (a.bundle,a.out,a.score_cache,a.prior) if x is not None)
+         and a.out.resolve() not in {x.resolve() for x in (a.bundle,a.score_cache,a.prior) if x is not None}
          and 1<=a.threads<=8 and a.batch>0,"ARGS")
     os.umask(0o077);a.allow_download=False
     os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",TOKENIZERS_PARALLELISM="false")
