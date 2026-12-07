@@ -91,7 +91,7 @@ def load_relation_policies(a):
     return validate_locked_policies(json.loads((a.checkpoint/"policies.json").read_text()))
 
 
-def infer_registry(a,rows,key,*,fit=None):
+def infer_registry(a,rows,key,*,fit=None,on_f2=None):
     import benchmark_a187_finish as Z
     import benchmark_a187_scope as S
     from tools.benchmark_s2_ownership_o4 import refine,nodes_for
@@ -117,6 +117,8 @@ def infer_registry(a,rows,key,*,fit=None):
         need(len(probs)==len(mapping) and all(len(probs[i])==len(ms) and
              all(0<=x<=1 for x in probs[i]) for i,(_,ms,_) in mapping.items()),"RAW_F2_OUTPUT")
         emit("V7_RAW_F2_COMPLETE",relation_rows=len(mapping))
+        if on_f2 is not None:
+            on_f2(docs,mapping,probs)
         if not d["nodes"]:return snapshot(key,rev,[],([],{},{}),([],{},{}))
         ranked=B.fill(d,mapping,probs)
         n,ps,fs=C.design(d,b,suffix,"confidence")
