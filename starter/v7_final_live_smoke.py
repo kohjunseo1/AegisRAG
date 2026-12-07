@@ -18,6 +18,30 @@ from .v7_evidence_gate_lab import gate_query
 from .v7_ranking import suffix
 from .v7_grounded_response import extractive_response, protect_generated
 
+def registry_audit_stamp(cur,base,ready):
+    """Exact committed-chain inputs, fingerprinted in PostgreSQL.
+    Use only AFTER validating the whole chain in the same snapshot.
+    This is a drift check, never a replacement for initial validation.
+    """
+    from .v7_review_registry import source_index,APPROVAL,AUTO_ACTION,AUTO_PREFIX
+    extra=set(ready)-set(source_index(base))
+    if not extra:return ()
+    cur.execute("SELECT document_id,privacy_reason FROM rag.document_info WHERE document_id=ANY(%s) AND privacy_status='READY' ORDER BY document_id",(sorted(extra),))
+    reasons=cur.fetchall()
+    require({d for d,_ in reasons}==extra and len(reasons)==len(extra),"DB_REGISTRY_DRIFT")
+    wanted={}
+    for doc,reason in reasons:
+        require(isinstance(reason,str) and re.fullmatch(r"(?:manual_review_validated|auto_gate_validated):[0-9]+",reason),"DB_REGISTRY_DRIFT")
+        log_id=int(reason.split(":")[-1])
+        require(log_id not in wanted,"DB_REGISTRY_DRIFT")
+        wanted[log_id]=AUTO_ACTION if reason.startswith(AUTO_PREFIX) else APPROVAL
+    cur.execute("""SELECT log_id,action,encode(sha256(convert_to(after_value::text,'UTF8')),'hex')
+        FROM auth.permission_change_log WHERE log_id=ANY(%s) ORDER BY log_id""",(sorted(wanted),))
+    audits=cur.fetchall()
+    require(len(audits)==len(wanted) and all(wanted.get(i)==a and isinstance(h,str) and len(h)==64 for i,a,h in audits),"DB_REGISTRY_DRIFT")
+    return tuple(reasons),tuple(audits)
+
+
 def load_runtime(a):
     from dotenv import dotenv_values
     from . import config
@@ -50,6 +74,7 @@ def load_runtime(a):
         cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
         require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
         snap=committed_snapshot(cur,base_snapshot,detected,key,ready)
+        chain_stamp=registry_audit_stamp(cur,base_snapshot,ready) if rebuild else None
         registry=Registry(snap,detected,key,ready,allow_append_preflight=True)
         if not rebuild:status_counts=review_audit(cur,ready)
         else:
@@ -108,7 +133,9 @@ def load_runtime(a):
                 require(RB.read_base(cur,a.documents,key,source_sha=source_sha)==(base_snapshot,embedding_meta,source_sha),"REBUILD_RUNTIME_BASE_DRIFT")
             cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
             require(dict(cur.fetchall())==ready,"DB_READY_DRIFT")
-            require(committed_snapshot(cur,base_snapshot,detected,key,ready)==snap,"DB_REGISTRY_DRIFT")
+            if rebuild:
+                require(registry_audit_stamp(cur,base_snapshot,ready)==chain_stamp,"DB_REGISTRY_DRIFT")
+            else:require(committed_snapshot(cur,base_snapshot,detected,key,ready)==snap,"DB_REGISTRY_DRIFT")
             require(read(cur)==rows,"DB_CHUNK_DRIFT")
             cur.execute('SELECT token,label,normalized FROM vault.token_map WHERE token=ANY(%s)',(ts,))
             require({t:(l,n) for t,l,n in cur.fetchall()}==mapping,"DB_MAPPING_DRIFT")
@@ -320,7 +347,10 @@ def query_packet(text,rt):
     payload["query_placeholders"]=[dict(alias=v,label=l) for v,l in qmeta.values()]
     payload=A.graph_payload(payload,mentions,attrs,registry,decision,qmeta)
     phase("evidence_and_payload")
-    return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings)
+    # Shadow diagnostics only: do not affect selection or disclosure decisions.
+    relevance_preview=[dict(document_id=d,dense=round(ds[d],6),bm25=round(kl.get(d,0.),6),
+        ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
+    return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview)
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified
@@ -444,6 +474,7 @@ def main():
     rt=load_runtime(a)
     rt["verify_current"]()
     emit("V7_FINAL_RUNTIME_STARTUP_OK",db="aegisrag_v7_rebuild" if a.rebuild_db else "aegisrag_v7_e2e",
+         registry_drift_check="validated_chain_sha256" if a.rebuild_db else "full_chain",
          docs=len(rt["ready"]),document_vectors=len(rt["dv"]),passage_vectors=len(rt["pv"]),
          stored_vectors=a.rebuild_db,db_writes=False)
     if a.startup_only:return
@@ -471,6 +502,7 @@ def main():
             retrieval=time.perf_counter()-t
             t_answer=time.perf_counter();out=answer_packet(payload,aliases,call)
             t_verify=time.perf_counter();rt["verify_current"]()
+            emit("V7_FINAL_RELEVANCE_SHADOW",route=diag["route"],candidates=diag.get("relevance_preview",[]),policy_changed=False)
             emit("V7_FINAL_QUERY_TIMING",route=diag["route"],ce_pairs=diag.get("ce_pairs",0),
                 phase_seconds=diag.get("phase_seconds",{}),answer_seconds=round(t_verify-t_answer,4),
                 db_postcheck_seconds=round(time.perf_counter()-t_verify,4),

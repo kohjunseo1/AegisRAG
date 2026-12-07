@@ -50,6 +50,18 @@ def main():
             print("V7_F2_SCORE_SOURCE_BEGIN",flush=True)
             print(inspect.getsource(S.B.score),flush=True)
             print("V7_F2_SCORE_SOURCE_END",flush=True)
+            import train_epr16f as T
+            print("V7_F2_PREPARE_SOURCE_BEGIN",flush=True)
+            seen=set();queue=[T.prepare]
+            while queue:
+                fn=queue.pop(0)
+                if fn.__name__ in seen:continue
+                seen.add(fn.__name__)
+                print(inspect.getsource(fn),flush=True)
+                for name in fn.__code__.co_names:
+                    obj=fn.__globals__.get(name)
+                    if inspect.isfunction(obj) and obj.__module__==T.__name__ and obj.__name__ not in seen:queue.append(obj)
+            print("V7_F2_PREPARE_SOURCE_END",flush=True)
         return
     t0=time.perf_counter()
     env=target_guard();key=bytes.fromhex(env["HMAC_KEY"])
@@ -74,7 +86,11 @@ def main():
         detected=actual_map.get(d)
         exact=detected is not None and span_set(detected[1])==span_set(es)
         if exact:accepted.append((d,t,detected[1]))
-        else:mismatches+=1
+        else:
+            mismatches+=1
+            predicted=span_set(detected[1]) if detected is not None else set()
+            emit("V7_REBUILD_IDENTITY_NER_DIFF",doc_id=d,
+                 missing=sorted(span_set(es)-predicted),extra=sorted(predicted-span_set(es)),raw_values_logged=False)
         emit("V7_REBUILD_IDENTITY_NER_CASE",doc_id=d,kind=expected[d]["kind"],
              exact_typed_spans=exact,gate_ready=detected is not None,
              expected_spans=len(es),detected_spans=len(detected[1]) if detected else None)
