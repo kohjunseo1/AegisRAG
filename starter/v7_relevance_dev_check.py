@@ -60,6 +60,8 @@ def main():
     p.add_argument("--queries",type=Path,default=root/"holdout_retrieval_queries.jsonl")
     p.add_argument("--gold",type=Path,default=root/"holdout_retrieval_queries_gold.jsonl")
     p.add_argument("--reference",type=Path,help="Previous Final V3 JSON evaluation report (optional)")
+    p.add_argument("--name-ab",action="store_true",help="Compare name-route CE depth and original 185-document scope")
+    p.add_argument("--snapshot",type=Path,default=Path.home()/"aegis_private_audit/e2e_runtime/v7_er_candidate_snapshot_v1.json")
     p.add_argument("--model-dir",type=Path)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=4)
     a=p.parse_args();a.rebuild_db=True
@@ -73,9 +75,21 @@ def main():
         r=json.loads(line);v=[r[k] for k in ("query","question","text") if isinstance(r.get(k),str)]
         require(v and len(set(v))==1,"QUERY_FORMAT");qs.append((r["qid"],v[0]))
     require(len(qs)==len({q for q,_ in qs})==88,"QUERY_COUNT")
-    results={};neg={}
+    results={};neg={};variants={};scope185=None
+    if a.name_ab:
+        from .v7_review_registry import source_index
+        old_scope=set(source_index(json.loads(a.snapshot.read_text())))
+        require(len(old_scope)==185 and old_scope<=original,"LEGACY_SCOPE")
+        scope185=scoped_runtime(rt,old_scope)
+        variants={"NAME_CE12":{},"NAME_SCOPE185":{}}
     for i,(q,text) in enumerate(qs,1):
         _,_,diag=query_packet(text,rt);results[q]=diag
+        if a.name_ab:
+            for mode,variant in variants.items():
+                if diag["route"]=="name":
+                    test=dict(rt,name_k_override=12) if mode=="NAME_CE12" else scope185
+                    _,_,v=query_packet(text,test);variant[q]=v
+                else:variant[q]=diag
         if i%10==0 or i==len(qs):emit("V7_RELEVANCE_DEV_PROGRESS",done=i,total=len(qs))
     for i,text in enumerate(NEGATIVES,1):
         _,_,diag=query_packet(text,rt);neg[str(i)]=diag
@@ -88,6 +102,15 @@ def main():
         r=json.loads(line);require(r["qid"] not in gold,"DUP_GOLD");gold[r["qid"]]=set(r["relevant_doc_ids"])
     require(set(gold)==set(results) and all(g<=original for g in gold.values()),"GOLD_SCOPE")
     baseline=metrics(results,gold,set())
+    for mode,variant in variants.items():
+        lost=[];gained=[];names=[q for q,d in results.items() if d["route"]=="name"]
+        for q in names:
+            old=results[q].get("ranked_ids",[]);new=variant[q].get("ranked_ids",[])
+            b=bool(old and old[0] in gold[q]);n=bool(new and new[0] in gold[q])
+            if b and not n:lost.append(q)
+            if n and not b:gained.append(q)
+            if old[:1]!=new[:1]:emit("V7_NAME_AB_CHANGE",mode=mode,qid=q,baseline_top3=old[:3],variant_top3=new[:3],gold_ids=sorted(gold[q]),baseline_state=results[q].get("registry_state"),variant_state=variant[q].get("registry_state"),baseline_prefix=results[q].get("ce_prefix"),variant_prefix=variant[q].get("ce_prefix"))
+        emit("V7_NAME_AB_RESULT",mode=mode,name_queries=len(names),rank=metrics(variant,gold,set(),"ranked_ids"),selected=metrics(variant,gold,set()),lost_hit1=lost,gained_hit1=gained,ce_pairs=sum(variant[q].get("ce_pairs",0) for q in names),baseline_ce_pairs=sum(results[q].get("ce_pairs",0) for q in names),registry_scope="current_augmented",production_enabled=False)
     emit("V7_RELEVANCE_DEV_BASELINE",**baseline,queries=len(qs),retrieval_documents=len(original),
          corpus_scope="original_187",registry_scope="current_augmented",holdout2_accessed=False)
     rank=metrics(results,gold,set(),"ranked_ids")

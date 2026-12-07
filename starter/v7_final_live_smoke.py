@@ -257,6 +257,13 @@ def invalid_input(text):
         re.fullmatch(r"[\\/]+\s*[A-Za-z][A-Za-z0-9_-]*\s*[\\/]*",text.strip()))
 
 
+def relevance_rejected(route,signals):
+    """Conservative development-calibrated no-answer gate. Not an ACL or PII gate."""
+    return bool(route=="semantic" and signals and not signals["condition_present"]
+        and signals["max_dense"]<.4 and signals["max_ce"] is not None
+        and signals["max_ce"]< -10.0)
+
+
 def query_packet(text,rt):
     if invalid_input(text):
         return dict(question="[INVALID_QUERY]",identity_state="INVALID_QUERY",
@@ -298,7 +305,9 @@ def query_packet(text,rt):
     req,ns,exact,rs,route=corpus.conditions(manifest,names,regs);sem=fusion([(dr,2),(kr,1)],20);base,_=condition_ranks(sem,ns,req,rs,exact)
     cond=lambda d:(cov(d,req),cov(d,rs),cov(d,ns));expected=(len(req),len(rs),len(ns))
     state,person_docs=registry.select(names,manifest,allowed)
-    k=adaptive_k(base,cond,route,state);can_ce=route in ("name","semantic","mixed") and bool(qp_)
+    k=adaptive_k(base,cond,route,state)
+    if route=="name" and rt.get("name_k_override") is not None:k=rt["name_k_override"]
+    can_ce=route in ("name","semantic","mixed") and bool(qp_)
     use_passage=route in ("name","mixed") and can_ce
     n=ce.pairs;logits={};ce_seconds=0.0
     phase("candidate_generation")
@@ -319,6 +328,15 @@ def query_packet(text,rt):
             ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,corpus.plain[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
         result=rank_with_ce(base,prefix,logits,cond)
         result,_=registry_ranks(result,sem,person_docs,req,ns,rs,exact)
+    signals=dict(max_dense=max(ds.values(),default=-1.),max_bm25=max(kl.values(),default=0.),
+        max_ce=max(logits.values()) if logits else None,condition_present=bool(req or ns or rs or manifest or names or regs),
+        ce_scored=len(logits))
+    if rt.get("relevance_gate",False) and relevance_rejected(route,signals):
+        phase("rerank_and_selection");timings["cross_encoder_subset"]=round(ce_seconds,4)
+        return dict(question="[NO_RELEVANT_EVIDENCE]",identity_state="NO_RELEVANT_EVIDENCE",
+            query_placeholders=[],documents=[]),set(),dict(route=route,candidate_count=0,reserve_count=0,
+            ce_pairs=ce.pairs-n,phase_seconds=timings,ranked_ids=[],selected_ids=[],
+            relevance_signals=signals,relevance_rejected=True)
     chosen,prov=provisional_selection(result,ds,cond,expected,route)
     if route=="semantic" and not prov:
         rejected=clear_gap(chosen,ds,.02)
@@ -351,9 +369,8 @@ def query_packet(text,rt):
     relevance_preview=[dict(document_id=d,dense=round(ds[d],6),bm25=round(kl.get(d,0.),6),
         ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
     return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview,
-        ranked_ids=list(result),selected_ids=list(chosen),relevance_signals=dict(max_dense=max(ds.values(),default=-1.),
-        max_bm25=max(kl.values(),default=0.),max_ce=max(logits.values()) if logits else None,
-        condition_present=bool(req or ns or rs),ce_scored=len(logits)))
+        ranked_ids=list(result),selected_ids=list(chosen),relevance_signals=signals,
+        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix))
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified
@@ -373,6 +390,9 @@ def normalize_display(payload,out):
 
 def answer_packet(payload,aliases,call=None):
     reason=None;out=None
+    if payload["identity_state"]=="NO_RELEVANT_EVIDENCE":
+        return normalize_display(payload,dict(answer="현재 조회 가능한 업무 문서에서 질문과 관련된 근거를 찾지 못했습니다.",
+            source_ids=[],used_document_ids=[],status="NO_RELEVANT_EVIDENCE",reason="RELEVANCE_GATE",restore_authorized=False))
     if payload["identity_state"]=="INVALID_QUERY":
         return normalize_display(payload,dict(answer="조회할 업무 내용을 질문해 주세요.",
             source_ids=[],used_document_ids=[],status="INVALID_QUERY",reason="INVALID_QUERY",restore_authorized=False))
@@ -426,6 +446,13 @@ def answer_packet(payload,aliases,call=None):
     return normalize_display(payload,out)
 
 def self_test():
+    s=dict(max_dense=.32,max_ce=-10.8,condition_present=False)
+    require(relevance_rejected("semantic",s) and not relevance_rejected("name",s)
+        and not relevance_rejected("semantic",dict(s,condition_present=True))
+        and not relevance_rejected("semantic",dict(s,max_ce=None)),"RELEVANCE_GATE_TEST")
+    def no_provider(_):raise AssertionError("REJECTED_QUERY_PROVIDER_CALL")
+    no=answer_packet(dict(question="[NO_RELEVANT_EVIDENCE]",identity_state="NO_RELEVANT_EVIDENCE",query_placeholders=[],documents=[]),set(),no_provider)
+    require(not no["display_source_ids"] and not no["candidates"] and no["status"]=="NO_RELEVANT_EVIDENCE","RELEVANCE_EMPTY_TEST")
     require(all(command_exit(x) for x in ("/exit",r"\exit","\\exit\\","/EXIT/","/ exit",r"\ exit \ ", "/   EXIT /")),"CLI_EXIT_TEST")
     require(all(invalid_input(x) for x in ("","  ","?!","/help","\\exit\\")),"INVALID_INPUT_TEST")
     require(not any(invalid_input(x) for x in ("김가나","2026","AI","카드 결제","010-0000-0000")),"VALID_SHORT_QUERY_TEST")
@@ -468,6 +495,7 @@ def main():
     p.add_argument("--send-synthetic",action="store_true")
     p.add_argument("--rebuild-db",action="store_true",help="Read-only 5546 DB and stored BGE vectors; no corpus inference")
     p.add_argument("--startup-only",action="store_true",help="Verify startup and exit without answering")
+    p.add_argument("--relevance-gate",action="store_true",help="Opt-in candidate relevance rejection in local smoke only")
     a=p.parse_args()
     self_test()
     if a.self_test:return
@@ -475,6 +503,7 @@ def main():
     os.umask(0o077)
     require(a.embedding_cache.resolve().is_relative_to((Path.home()/"aegis_private_audit").resolve()),"CACHE_SCOPE")
     rt=load_runtime(a)
+    rt["relevance_gate"]=a.relevance_gate
     rt["verify_current"]()
     emit("V7_FINAL_RUNTIME_STARTUP_OK",db="aegisrag_v7_rebuild" if a.rebuild_db else "aegisrag_v7_e2e",
          registry_drift_check="validated_chain_sha256" if a.rebuild_db else "full_chain",
@@ -505,7 +534,7 @@ def main():
             retrieval=time.perf_counter()-t
             t_answer=time.perf_counter();out=answer_packet(payload,aliases,call)
             t_verify=time.perf_counter();rt["verify_current"]()
-            emit("V7_FINAL_RELEVANCE_SHADOW",route=diag["route"],candidates=diag.get("relevance_preview",[]),policy_changed=False)
+            emit("V7_FINAL_RELEVANCE_SHADOW",route=diag["route"],candidates=diag.get("relevance_preview",[]),policy_changed=a.relevance_gate,rejected=diag.get("relevance_rejected",False))
             emit("V7_FINAL_QUERY_TIMING",route=diag["route"],ce_pairs=diag.get("ce_pairs",0),
                 phase_seconds=diag.get("phase_seconds",{}),answer_seconds=round(t_verify-t_answer,4),
                 db_postcheck_seconds=round(time.perf_counter()-t_verify,4),

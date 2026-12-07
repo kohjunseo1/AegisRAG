@@ -26,6 +26,7 @@ from .v7_ranking import require,emit
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--email-boundary",action="store_true",help="Use candidate boundary expansion on synthetic identity fixtures only")
     p.add_argument("--f2-parity",action="store_true",help="Compare frozen legacy and inference-only F2 on identical new inputs")
     p.add_argument("--inspect-f2",action="store_true",help="Print local inference function source only, no data or database access")
     p.add_argument("--documents",type=Path,default=J.HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
@@ -79,6 +80,15 @@ def main():
     raw={d:dict(text=t,doc_type="합성 인물 증분 검증") for d,t,_ in extra}
     t1=time.perf_counter()
     detector=load_detector(a)
+    if a.email_boundary:
+        from .v7_email_boundary import repair, self_test
+        self_test()
+        underlying=detector
+        class Candidate:
+            def detect(self,text):
+                typed,meta=underlying.detect(text)
+                return repair(text,typed,meta)
+        detector=Candidate()
     actual,_,excluded,states=detect_source(raw,detector,key)
     del detector
     def span_set(es):return {(e["label"],e["start"],e["end"]) for e in es}

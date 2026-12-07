@@ -1,0 +1,63 @@
+"""Conservative email boundary candidate, not enabled in the frozen detector.
+
+Expand only a partially detected typed email inside a valid common ASCII
+dot-atom address and DNS-style domain. Do not add unanchored regex-only
+entities, shrink spans, merge different types, or clear review events.
+Internationalized/quoted addresses are outside this candidate's coverage.
+"""
+import re
+from .v7_validated import cover,require
+from .v7_frozen import validate_spans
+
+ATOM=r"[A-Za-z0-9!#$%&'*+/=?^_\x60{|}~-]+"
+LOCAL=ATOM+r"(?:\."+ATOM+r")*"
+DOMAIN_LABEL=r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+EMAIL=re.compile(r"(?<![A-Za-z0-9.!#$%&'*+/=?^_\x60{|}~@-])(?P<local>"+LOCAL+r")@(?P<domain>(?:"+DOMAIN_LABEL+r"\.)+[A-Za-z]{2,63})(?![A-Za-z0-9_@-]|\.[A-Za-z0-9-])")
+def overlap(a,b,e):return a<e["end"] and e["start"]<b
+
+def union(intervals):
+    out=[]
+    for a,b in sorted((e["start"],e["end"]) for e in intervals):
+        if out and a<=out[-1]["end"]:out[-1]["end"]=max(b,out[-1]["end"])
+        else:out.append(dict(start=a,end=b))
+    return out
+
+def repair(text,typed,meta):
+    result=[dict(e) for e in typed];masks=list(meta["mask_intervals"]);audit=list(meta["audit_events"])
+    for m in EMAIL.finditer(text):
+        a,b=m.span()
+        if len(m["local"])>64 or b-a>254:continue
+        hits=[i for i,e in enumerate(result) if overlap(a,b,e)]
+        if len(hits)!=1:continue
+        i=hits[0];e=result[i]
+        if e["label"]!="email" or not (a<=e["start"]<e["end"]<=b) or (a,b)==(e["start"],e["end"]):continue
+        # Do not change an unresolved classification or an independently typed conflict.
+        if any(overlap(a,b,x) and x.get("label") not in ("email",None)
+               for key in ("raw_spans","review_events","uncertainty_candidates")
+               for x in meta.get(key,[])):continue
+        result[i]=dict(label="email",start=a,end=b)
+        masks.append(dict(start=a,end=b))
+        audit.append(dict(label="email",start=a,end=b,previous_start=e["start"],previous_end=e["end"],
+                          source="email_boundary_candidate_v1",action="expanded_typed_boundary"))
+    result=validate_spans(text,result);masks=union(masks)
+    require(all(not x or y for x,y in zip(cover(meta["mask_intervals"],len(text)),cover(masks,len(text)))),"EMAIL_PROTECTION_REGRESSION")
+    return result,dict(meta,entities=result,mask_intervals=masks,audit_events=audit)
+
+def self_test():
+    samples=["a.b+tag@sub.example.com","alpha-beta@work.example.invalid","abc_12@dept.example.co.kr","ops@xn--test.example"]
+    for address in samples:
+        text="이메일: "+address+" 입니다."
+        a=text.index(address);b=a+len(address)
+        e=dict(label="email",start=a,end=b-2)
+        meta=dict(mask_intervals=[e],audit_events=[],raw_spans=[e],review_events=[],uncertainty_candidates=[])
+        got,m=repair(text,[e],meta)
+        assert got==[dict(label="email",start=a,end=b)]
+        assert m["mask_intervals"]==[dict(start=a,end=b)]
+        assert repair(text,[],dict(meta,mask_intervals=[]))[0]==[]
+        assert repair(text,[dict(e,label="person")],meta)[0]==[dict(e,label="person")]
+        conflict=dict(label="phone_number",start=b-2,end=b)
+        assert repair(text,[e,conflict],meta)[0]==[e,conflict]
+        assert repair(text,got,m)[0]==got
+    print("V7_EMAIL_BOUNDARY_SELF_TEST_PASS",flush=True)
+
+if __name__=="__main__":self_test()
