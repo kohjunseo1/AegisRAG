@@ -108,7 +108,7 @@ def review_rows(a,summary,ready):
     return result
 
 
-def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False):
+def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_only=False,precomputed=None):
     import json
     import hashlib
     from threadpoolctl import threadpool_limits
@@ -158,13 +158,19 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False):
         _,_,edocs,emp=build(extra)
         emit("V7_REBUILD_APPEND_F2_START",new_documents=len(extra),
              new_relation_rows=len(emp),reused_relation_rows=len(records))
-        probs=B.score(a,payload,edocs) if edocs else []
-        new_records=record_rows(key,edocs,emp,probs)
+        if precomputed is None:
+            probs=B.score(a,payload,edocs) if edocs else []
+            new_records=record_rows(key,edocs,emp,probs)
+        else:
+            new_records=precomputed
+            validate_rows(key,new_records,edocs,emp)
+            emit("V7_REBUILD_APPEND_BATCH_SCORES_REUSED",relation_rows=len(new_records),f2_model_inference=0)
         require(not {tuple(r["occurrence"]) for r in records}&
                     {tuple(r["occurrence"]) for r in new_records},"APPEND_F2_COLLISION")
         combined=records+new_records
         emit("V7_REBUILD_APPEND_F2_COMPLETE",new_relation_rows=len(new_records),
              old_f2_inference=0,gb_training=False)
+        if score_only:return new_records
         initial=prior_tuple(base,rows,key)
         def sequence(items,tag):
             previous=initial;scope=list(rows)

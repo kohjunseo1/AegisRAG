@@ -160,14 +160,38 @@ class Approval(BaseModel):
     confirmed:bool=False
 
 
-def build_approval_backend(a,env,key):
+def build_approval_backend(a,env,key,*,shared_detector=None,detect_document=None,with_batch=False):
     """Shared 5546 writer. No HTTP routes or authentication implementation."""
     lock=RLock();raw=read_source(a.documents);models={}
+    if shared_detector is not None:models["detector"]=shared_detector
     def detector():
         if "detector" not in models:models["detector"]=load_detector(a)
         return models["detector"]
 
-    def approve(body,actor,revalidate=lambda:None):
+    def prepare(body):
+        doc=body.doc_id
+        require(body.confirmed and doc in raw,"APPEND_NOT_PENDING")
+        row=raw[doc];text=row["text"];rev=hashlib.sha256(text.encode()).hexdigest()
+        require(rev==body.source_hash,"APPEND_SOURCE_DRIFT")
+        det=detector()
+        orig,masks,events=detect_document(doc) if detect_document is not None else detector_protection(text,det)
+        typed,excluded=review_choices(text,orig,masks,events,body.choices)
+        _,initial,mapping,_=prepare_document(doc,row,typed,[],det,key,excluded=excluded,original_protection=masks)
+        return row,text,rev,typed,excluded,initial,mapping
+
+    def vector_inputs(doc,chunks,mapping):
+        mp={t:(l,n) for t,(l,n,_) in mapping.items()}
+        masked="\n".join(c[4] for c in sorted(chunks,key=lambda c:c[2]))
+        return [(doc,"document",0,plain(masked))]+[(doc,"passage",i,t)
+            for i,(t,_) in enumerate(passage_views(masked,mp))]
+
+    def encoder(meta):
+        if "dense" not in models:models["dense"]=Dense(a.batch,a.threads)
+        dense=models["dense"]
+        require(vector_meta(dense)==meta,"APPEND_ENCODER_DRIFT")
+        return dense
+
+    def approve(body,actor,revalidate=lambda:None,*,prepared=None,precomputed=None,batch_vectors=None):
         if not body.confirmed:raise HTTPException(400,"원문 전체 검토 확인이 필요합니다.")
         doc=body.doc_id
         try:
@@ -179,12 +203,8 @@ def build_approval_backend(a,env,key):
                     current=auth_row(cur,actor[0])
                     require(permitted(current) and current[:2]==(actor[1],actor[2]),"APPEND_ADMIN_PERMISSION")
                 require(doc in raw and any(d==doc and s=="REVIEW_REQUIRED" and h==body.source_hash for d,s,h,_ in docs),"APPEND_NOT_PENDING")
-                row=raw[doc];text=row["text"];rev=hashlib.sha256(text.encode()).hexdigest()
+                row,text,rev,typed,excluded,initial,_=prepared if prepared is not None else prepare(body)
                 require(rev==body.source_hash,"APPEND_SOURCE_DRIFT")
-                det=detector()
-                orig,masks,events=detector_protection(text,det)
-                typed,excluded=review_choices(text,orig,masks,events,body.choices)
-                _,initial,_,_=prepare_document(doc,row,typed,[],det,key,excluded=excluded)
                 with tempfile.TemporaryDirectory(prefix="v7-actual-review-") as td:
                     J.install_imports(a.source,Path(td))
                     import benchmark_a187_scope as S
@@ -195,17 +215,16 @@ def build_approval_backend(a,env,key):
                     fp=payload["meta"]["state_fingerprint"]
                     require(payload["meta"]==identity(a,S,base,fp),"APPEND_F2_META_DRIFT")
                     snap,new_records=rehearse(a,key,S,Z,fit,prior,rows,ready,payload["records"],
-                        [(doc,text,typed)],single=True)
+                        [(doc,text,typed)],single=True,precomputed=precomputed)
                 validate_transition(prior,snap,sorted(rows+[(doc,text,typed)]),key,doc)
                 chunks,mapping,mentions,_=storage_plan(doc,row,typed,initial,snap,key)
-                mp={t:(l,n) for t,(l,n,_) in mapping.items()}
-                masked="\n".join(c[4] for c in sorted(chunks,key=lambda c:c[2]))
-                inputs=[(doc,"document",0,plain(masked))]
-                inputs.extend((doc,"passage",i,t) for i,(t,_) in enumerate(passage_views(masked,mp)))
-                if "dense" not in models:models["dense"]=Dense(a.batch,a.threads)
-                dense=models["dense"]
-                require(vector_meta(dense)==meta,"APPEND_ENCODER_DRIFT")
-                vectors=encode_inputs(dense,inputs,chunks)
+                inputs=vector_inputs(doc,chunks,mapping)
+                dense=encoder(meta)
+                if batch_vectors is None:vectors=encode_inputs(dense,inputs,chunks)
+                else:
+                    require(all(t in batch_vectors for _,_,_,t in inputs)
+                            and all(plain(c[4]) in batch_vectors for c in chunks),"APPEND_BATCH_VECTOR_INPUT_DRIFT")
+                    vectors=batch_vectors
                 revalidate()
                 with connect(env) as c,c.cursor() as cur:
                     guard(cur);cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
@@ -226,7 +245,60 @@ def build_approval_backend(a,env,key):
             code=str(e) if type(e) is RuntimeError and re.fullmatch(r"[A-Z0-9_]{1,100}",str(e)) else "REVIEW_TRANSACTION_FAILED"
             emit("V7_REBUILD_REVIEW_FAILED",code=code,error_type=type(e).__name__)
             raise HTTPException(409,code) from None
-    return approve
+    def approve_batch(bodies,actor,revalidate=lambda:None):
+        import re
+        def failure(doc,e):
+            raw_code=e.detail if isinstance(e,HTTPException) else str(e)
+            code=raw_code if isinstance(raw_code,str) and re.fullmatch(r"[A-Z0-9_]{1,100}",raw_code) else "REVIEW_TRANSACTION_FAILED"
+            emit("V7_REBUILD_REVIEW_BATCH_ITEM_FAILED",doc_id=doc,code=code)
+            return dict(doc_id=doc,indexed=False,error=code)
+        with lock:
+            require(1<=len(bodies)<=16 and len({b.doc_id for b in bodies})==len(bodies),"APPEND_BATCH_SCOPE")
+            start=time.perf_counter();prepared={};results={}
+            with connect(env) as c,c.cursor() as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                base,prior,meta,rows,ready,payload,_,docs=state(cur,a,key)
+                current=auth_row(cur,actor[0])
+                require(permitted(current) and current[:2]==(actor[1],actor[2]),"APPEND_ADMIN_PERMISSION")
+            for b in bodies:
+                try:
+                    require(any(d==b.doc_id and s=="REVIEW_REQUIRED" and h==b.source_hash for d,s,h,_ in docs),"APPEND_NOT_PENDING")
+                    prepared[b.doc_id]=prepare(b)
+                except Exception as e:results[b.doc_id]=failure(b.doc_id,e)
+            eligible=[b for b in bodies if b.doc_id in prepared]
+            if eligible:
+                try:
+                    revalidate()
+                    extra=[(b.doc_id,prepared[b.doc_id][1],prepared[b.doc_id][3]) for b in eligible]
+                    with tempfile.TemporaryDirectory(prefix="v7-review-batch-") as td:
+                        J.install_imports(a.source,Path(td))
+                        import benchmark_a187_scope as S
+                        import benchmark_a187_finish as Z
+                        fit=load(a,key,S)
+                        require(payload["meta"]==identity(a,S,base,payload["meta"]["state_fingerprint"]),"APPEND_F2_META_DRIFT")
+                        records=rehearse(a,key,S,Z,fit,prior,rows,ready,payload["records"],extra,score_only=True)
+                    all_inputs=[];all_chunks=[]
+                    for b in eligible:
+                        initial=prepared[b.doc_id][5];mapping=prepared[b.doc_id][6]
+                        all_inputs.extend(vector_inputs(b.doc_id,initial,mapping));all_chunks.extend(initial)
+                    vectors=encode_inputs(encoder(meta),all_inputs,all_chunks)
+                    emit("V7_REBUILD_REVIEW_BATCH_PREPARED",documents=len(eligible),f2_rows=len(records),
+                         unique_embedding_inputs=len(vectors),f2_batches_invoked=1,
+                         seconds=round(time.perf_counter()-start,3))
+                except Exception as e:
+                    for b in eligible:results[b.doc_id]=failure(b.doc_id,e)
+                    eligible=[]
+                for b in eligible:
+                    try:
+                        doc_records=[r for r in records if r["occurrence"][0]==b.doc_id]
+                        results[b.doc_id]=approve(b,actor,revalidate=revalidate,prepared=prepared[b.doc_id],
+                            precomputed=doc_records,batch_vectors=vectors)
+                    except Exception as e:results[b.doc_id]=failure(b.doc_id,e)
+            emit("V7_REBUILD_REVIEW_BATCH_COMPLETE",documents=len(bodies),
+                 committed=sum(bool(r.get("indexed")) for r in results.values()),seconds=round(time.perf_counter()-start,3),
+                 commit_mode="sequential_per_document",old_f2_inference=0,old_embedding_inference=0)
+            return [results[b.doc_id] for b in bodies]
+    return (approve,approve_batch) if with_batch else approve
 
 
 def make_app(a,env,key):

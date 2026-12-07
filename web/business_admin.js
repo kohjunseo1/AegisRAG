@@ -430,7 +430,7 @@ const V7_REVIEW_ERRORS={
 };
 async function bindV7Detect(){
   const root=$('dList');if(!root)return;
-  let tab="pending",rows=[],busy=false;
+  let tab="pending",rows=[],busy=false,batchSupported=false;
   const drafts=new Map(),opened=new Set(),chosen=new Set(),results=new Map();
   const alive=()=>root.isConnected;
   const bulk=$('dBulk');bulk.hidden=false;$('dTiles').replaceChildren();$('dExport').hidden=true;
@@ -495,7 +495,7 @@ async function bindV7Detect(){
     }
     drawText();panel.append(wrap);
     const status=node("p","", "color:#92501f;font-size:13px");status.setAttribute("role","status");
-    let savedSelection=null;
+    let savedSelection=d.savedSelection||null;
     function getSelectionOffsets(){
       const sel=window.getSelection();if(!sel||sel.rangeCount!==1||sel.isCollapsed)return null;
       const r=sel.getRangeAt(0);
@@ -504,30 +504,42 @@ async function bindV7Detect(){
       const start=Array.from(lead.toString()).length,end=start+Array.from(r.toString()).length;
       return {start,end};
     }
-    function paintSelection(){
-      const offsets=getSelectionOffsets(),sel=window.getSelection();
-      overlay.replaceChildren();
-      if(!offsets||!sel||!sel.rangeCount)return;
-      savedSelection=offsets;
-      const r=sel.getRangeAt(0),bounds=wrap.getBoundingClientRect(),clip=pre.getBoundingClientRect();
+    function rangeFromOffsets(offsets){
+      if(!offsets)return null;
+      const walker=document.createTreeWalker(pre,NodeFilter.SHOW_TEXT);let n,pos=0,a=null,b=null;
+      while((n=walker.nextNode())){
+        const cp=Array.from(n.data),end=pos+cp.length;
+        if(!a&&offsets.start>=pos&&offsets.start<=end)a=[n,cp.slice(0,offsets.start-pos).join("").length];
+        if(!b&&offsets.end>=pos&&offsets.end<=end)b=[n,cp.slice(0,offsets.end-pos).join("").length];
+        pos=end;
+      }
+      if(!a||!b)return null;const range=document.createRange();range.setStart(...a);range.setEnd(...b);return range;
+    }
+    function clearSelection(){savedSelection=null;d.savedSelection=null;overlay.replaceChildren()}
+    function paintSelection(capture=false){
+      if(capture){const offsets=getSelectionOffsets();if(offsets){savedSelection=offsets;d.savedSelection=offsets}}
+      overlay.replaceChildren();const r=rangeFromOffsets(savedSelection);
+      if(!r||r.collapsed)return;
+      const bounds=wrap.getBoundingClientRect(),clip=pre.getBoundingClientRect();
       for(const rect of r.getClientRects()){
         const l=Math.max(clip.left+1,rect.left),t=Math.max(clip.top+1,rect.top),
               right=Math.min(clip.right-1,rect.right),bottom=Math.min(clip.bottom-1,rect.bottom);
         if(right<=l||bottom<=t)continue;
         overlay.append(node("div",undefined,"position:absolute;left:"+(l-bounds.left-1)+"px;top:"+(t-bounds.top-1)+"px;width:"+(right-l+2)+"px;height:"+(bottom-t+2)+"px;border:1.5px dashed #1d568b;border-radius:3px;background:rgba(49,128,205,.12);box-sizing:border-box"));
       }
-      status.textContent="선택한 범위: "+chars.slice(offsets.start,offsets.end).join("")+" · 아래에서 선택 범위 적용을 눌러 주세요.";
+      status.textContent="선택한 범위: "+chars.slice(savedSelection.start,savedSelection.end).join("")+" · 아래에서 선택 범위 적용을 눌러 주세요.";
     }
-    pre.addEventListener("pointerdown",()=>{savedSelection=null;overlay.replaceChildren()});
-    pre.addEventListener("pointermove",e=>{if(e.buttons&1)requestAnimationFrame(paintSelection)});
-    pre.addEventListener("mouseup",()=>paintSelection());
-    pre.addEventListener("keyup",()=>paintSelection());
+    pre.addEventListener("pointerdown",()=>{clearSelection();status.textContent=""});
+    pre.addEventListener("pointermove",e=>{if(e.buttons&1)requestAnimationFrame(()=>paintSelection(true))});
+    pre.addEventListener("mouseup",()=>paintSelection(true));
+    pre.addEventListener("keyup",()=>paintSelection(true));
     pre.addEventListener("scroll",()=>paintSelection());
+    requestAnimationFrame(()=>paintSelection());
     function updateReady(){
       if(ready(d))chosen.add(id);else chosen.delete(id);
       const cb=card.querySelector('input[type="checkbox"]');if(cb){cb.disabled=busy||!ready(d);cb.checked=chosen.has(id)}
       const heading=card.querySelector("[data-review-heading]");if(heading)heading.textContent=heading.dataset.prefix+(ready(d)?"검토 완료 · 적재 대기":"검토 대기");
-      drawText();overlay.replaceChildren();savedSelection=null;bulkState();
+      drawText();paintSelection();bulkState();
     }
     for(const i of d.items){
       const c=d.choices[i.id];
@@ -543,22 +555,39 @@ async function bindV7Detect(){
       const apply=node("button","선택 범위 적용");apply.type="button";apply.className="ghostBtn";apply.disabled=busy;apply.onmousedown=e=>e.preventDefault();
       apply.onclick=()=>{const r=getSelectionOffsets()||savedSelection;if(!r||r.start>=i.end||r.end<=i.start||!chars.slice(r.start,r.end).join("").trim()){status.textContent="본문에서 해당 의심 부분과 겹치는 정확한 범위를 먼저 드래그해 주세요.";return}
         if(d.items.some(j=>j.id!==i.id&&((r.start<j.end&&j.start<r.end)||(r.start<d.choices[j.id].end&&d.choices[j.id].start<r.end)))){status.textContent="다른 의심 항목과 겹치는 범위는 지정할 수 없습니다.";return}
-        c.start=r.start;c.end=r.end;if(["NOT_PII","MASK"].includes(c.label)){c.label="";select.value=""}show();status.textContent="범위를 수정했습니다. 제외된 부분과 유형을 확인해 주세요.";updateReady()};
-      const reset=node("button","원래 범위");reset.type="button";reset.className="ghostBtn";reset.disabled=busy;reset.onclick=()=>{c.start=i.start;c.end=i.end;show();updateReady()};
+        c.start=r.start;c.end=r.end;if(["NOT_PII","MASK"].includes(c.label)&&(r.start!==i.start||r.end!==i.end)){c.label="";select.value=""}clearSelection();show();status.textContent="범위를 수정했습니다. 제외된 부분과 유형을 확인해 주세요.";updateReady()};
+      const reset=node("button","원래 범위");reset.type="button";reset.className="ghostBtn";reset.disabled=busy;reset.onclick=()=>{c.start=i.start;c.end=i.end;clearSelection();show();updateReady()};
       block.append(select,apply,reset);panel.append(block);
     }
     if(!d.items.length)panel.append(node("p","표시할 의심 부분이 없습니다. 자동 적재하지 않습니다."));
     panel.append(status);card.append(panel);
   }
-  async function refresh(){const data=await liveApi("/api/v7-review");if(!alive())return;rows=data.items||[];for(const r of rows){if(r.privacy_status==="READY"){chosen.delete(r.document_id);drafts.delete(r.document_id);opened.delete(r.document_id)}}render()}
+  async function refresh(){const data=await liveApi("/api/v7-review");if(!alive())return;rows=data.items||[];batchSupported=data.batch_supported===true;for(const r of rows){if(r.privacy_status==="READY"){chosen.delete(r.document_id);drafts.delete(r.document_id);opened.delete(r.document_id)}}render()}
   bulk.onclick=async()=>{
     if(busy)return;const ids=[...chosen].filter(id=>ready(drafts.get(id))&&rows.some(r=>r.document_id===id&&r.privacy_status==="REVIEW_REQUIRED"));if(!ids.length)return;
     if(!window.confirm("선택한 "+ids.length+"건의 검토 결과를 확정하고 자동 적재할까요?"))return;
     busy=true;render();let ok=0,failed=0;
-    for(let n=0;n<ids.length;n++){
-      const id=ids[n],d=drafts.get(id);if(alive())$('dNote').textContent=(n+1)+"/"+ids.length+" · "+id+" 가명처리 및 적재 중…";
-      try{const res=await liveApi("/api/v7-review/approve",{doc_id:id,source_hash:d.source_hash,choices:d.choices,confirmed:true});if(!res.indexed||res.privacy_status!=="READY")throw Error("적재 완료를 확인하지 못했습니다.");ok++;results.set(id,"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY";}
-      catch(e){failed++;results.set(id,errorText(e))}
+    function record(id,res){
+      if(res.indexed&&res.privacy_status==="READY"){ok++;results.set(id,"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY"}
+      else{failed++;results.set(id,errorText(new Error(res.error||"적재 완료를 확인하지 못했습니다.")))}
+    }
+    const payload=id=>{const d=drafts.get(id);return {doc_id:id,source_hash:d.source_hash,choices:d.choices,confirmed:true}};
+    if(batchSupported&&ids.length>1){
+      for(let n=0;n<ids.length;n+=16){
+        const part=ids.slice(n,n+16);
+        if(alive())$('dNote').textContent=(n+1)+"~"+(n+part.length)+"/"+ids.length+" · 일괄 추론 및 순차 저장 중…";
+        try{
+          const res=await liveApi("/api/v7-review/batch",{documents:part.map(payload)});
+          const by=new Map((res.results||[]).map(x=>[x.doc_id,x]));
+          for(const id of part)record(id,by.get(id)||{error:"적재 결과 누락 · 새로고침하여 확인하세요."});
+        }catch(e){for(const id of part)record(id,{error:errorText(e)+" · 새로고침하여 상태를 확인하세요."})}
+      }
+    }else{
+      for(let n=0;n<ids.length;n++){
+        const id=ids[n];if(alive())$('dNote').textContent=(n+1)+"/"+ids.length+" · "+id+" 가명처리 및 적재 중…";
+        try{record(id,await liveApi("/api/v7-review/approve",payload(id)))}
+        catch(e){record(id,{error:errorText(e)})}
+      }
     }
     busy=false;if(alive()){tab="all";try{await refresh()}catch(e){render()}$('dNote').textContent="일괄 처리 완료 · 성공 "+ok+"건 · 실패 "+failed+"건. 실패 문서는 검토 대기로 남아 있습니다.";toast("적재 완료 "+ok+"건 / 실패 "+failed+"건")}
   };

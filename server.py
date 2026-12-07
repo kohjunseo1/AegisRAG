@@ -257,7 +257,7 @@ async def business_headers(request, call_next):
     import psycopg
     if V7_SYNTHETIC_UI and (request.client is None or request.client.host not in ('127.0.0.1','::1')):
         return JSONResponse({'detail':'로컬 합성 테스트 전용입니다.'},status_code=403)
-    if V7_REBUILD_REVIEW and request.method not in ('GET','HEAD') and request.url.path not in ('/api/login','/api/logout','/api/v7-review/approve','/api/chat'):
+    if V7_REBUILD_REVIEW and request.method not in ('GET','HEAD') and request.url.path not in ('/api/login','/api/logout','/api/v7-review/approve','/api/v7-review/batch','/api/chat'):
         return JSONResponse({'detail':'5546 리뷰 검증 모드에서는 다른 관리 변경을 실행하지 않습니다.'},status_code=403)
     try:
         response = await call_next(request)

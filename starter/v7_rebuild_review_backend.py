@@ -5,6 +5,8 @@ Only document review reads/writes target 5546. No new frontend or login UI.
 """
 import hashlib
 import os
+import time
+from collections import OrderedDict
 from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
@@ -50,8 +52,22 @@ def preload():
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         state(cur,a,key)
         require(permitted(auth_row(cur,"businessadmin")),"REBUILD_ADMIN_REQUIRED_RUN_IMPORT_ADMINS")
-    _CONTEXT=dict(a=a,env=env,key=key,raw=read_source(a.documents),detector=None,
-                  approve=build_approval_backend(a,env,key))
+    t=time.perf_counter()
+    det=load_detector(a)
+    raw=read_source(a.documents);cache=OrderedDict()
+    def detect(doc):
+        from .v7_document_review import detector_protection
+        text=raw[doc]["text"];rev=hashlib.sha256(text.encode()).hexdigest()
+        k=(doc,rev)
+        t0=time.perf_counter();hit=k in cache
+        if not hit:cache[k]=detector_protection(text,det)
+        cache.move_to_end(k)
+        while len(cache)>128:cache.popitem(last=False)
+        emit("V7_REBUILD_REVIEW_DETECTION",doc_id=doc,cache_hit=hit,seconds=round(time.perf_counter()-t0,4))
+        return cache[k]
+    approve,batch=build_approval_backend(a,env,key,shared_detector=det,detect_document=detect,with_batch=True)
+    _CONTEXT=dict(a=a,env=env,key=key,raw=raw,detect=detect,approve=approve,batch=batch,cache=cache)
+    emit("V7_REBUILD_REVIEW_PRELOAD",ner_seconds=round(time.perf_counter()-t,3),cache_capacity=128)
     emit("V7_REBUILD_EXISTING_REVIEW_READY",db=DB,port=PORT,existing_ui=True,existing_login=True,
          review_only=True,db_writes=False)
 
@@ -87,12 +103,12 @@ def inventory(request):
         with connect(ctx["env"]) as c:
             c.row_factory=dict_row
             c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            return {"items":review_inventory(c)}
+            return {"items":review_inventory(c),"batch_supported":True}
 
 
 def detail(request,doc):
     from .v7_document_review import detector_protection,review_items
-    ctx=context()
+    ctx=context();t0=time.perf_counter()
     with _LOCK:
         who=actor(request,ctx)
         with connect(ctx["env"]) as c,c.cursor() as cur:
@@ -103,8 +119,7 @@ def detail(request,doc):
             raise HTTPException(409,"APPEND_NOT_PENDING")
         text=ctx["raw"][doc]["text"]
         require(hashlib.sha256(text.encode()).hexdigest()==r[0],"REVIEW_SOURCE_DRIFT")
-        if ctx["detector"] is None:ctx["detector"]=load_detector(ctx["a"])
-        typed,masks,events=detector_protection(text,ctx["detector"])
+        typed,masks,events=ctx["detect"](doc)
         items=review_items(text,typed,masks,events)
         # Record the same existing view action on the target, without raw data.
         from psycopg.types.json import Jsonb
@@ -116,6 +131,7 @@ def detail(request,doc):
             cur.execute("""INSERT INTO auth.permission_change_log(actor_user_id,target_role_code,action,reason,after_value)
                 VALUES (%s,'ADMIN','V7_DOCUMENT_REVIEW_VIEW','격리 합성 문서 검토',%s)""",
                 (who[1],Jsonb(dict(doc_id=doc,source_hash=r[0]))))
+        emit("V7_REBUILD_REVIEW_DETAIL",doc_id=doc,seconds=round(time.perf_counter()-t0,4),review_items=len(items))
         return dict(doc_id=doc,source_hash=r[0],text=text,items=items)
 
 
@@ -125,4 +141,23 @@ def approve(request,body):
         who=actor(request,ctx)
         def revalidate():
             require(actor(request,ctx)==who,"APPEND_AUTH_CHANGED")
-        return ctx["approve"](body,who,revalidate=revalidate)
+        result=ctx["approve"](body,who,revalidate=revalidate)
+        ctx["cache"].pop((body.doc_id,body.source_hash),None)
+        return result
+
+
+def approve_batch(request,documents):
+    ctx=context()
+    with _LOCK:
+        who=actor(request,ctx)
+        def revalidate():require(actor(request,ctx)==who,"APPEND_AUTH_CHANGED")
+        try:results=ctx["batch"](documents,who,revalidate=revalidate)
+        except Exception as e:
+            import re
+            code=str(e) if type(e) is RuntimeError and re.fullmatch(r"[A-Z0-9_]{1,100}",str(e)) else "REVIEW_TRANSACTION_FAILED"
+            raise HTTPException(409,code) from None
+        for result in results:
+            if result.get("indexed"):
+                for k in list(ctx["cache"]):
+                    if k[0]==result["doc_id"]:ctx["cache"].pop(k,None)
+        return {"results":results}

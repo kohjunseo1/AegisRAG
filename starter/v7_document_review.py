@@ -191,8 +191,10 @@ def approved_clear_offsets(text,jobs,records,aliases,rendered,excluded):
     return ranges
 
 
-def prepare_document(doc,row,typed,extra,detector,key,*,excluded=()):
-    text=row["text"];_,protected,_=detector_protection(text,detector)
+def prepare_document(doc,row,typed,extra,detector,key,*,excluded=(),original_protection=None):
+    text=row["text"]
+    if original_protection is None:_,protected,_=detector_protection(text,detector)
+    else:protected=safe_spans(original_protection,len(text))
     typed=safe_spans(typed,len(text),typed=True);extra=safe_spans(extra,len(text))
     # Explicit reviewer decisions only; independent residual scan still applies.
     all_masks=subtract_protection(protected,excluded)+extra+typed
@@ -300,6 +302,17 @@ class Approve(BaseModel):
     source_hash:str=Field(min_length=64,max_length=64)
     choices:dict[str,str | dict]
     confirmed:bool=False
+
+
+class BatchApprove(BaseModel):
+    documents:list[Approve]=Field(min_length=1,max_length=16)
+
+
+@router.post("/api/v7-review/batch")
+def approve_batch(body:BatchApprove,request:Request):
+    from . import v7_rebuild_review_backend as rb
+    if not rb.enabled():raise HTTPException(409,"REBUILD_BATCH_NOT_ENABLED")
+    return rb.approve_batch(request,body.documents)
 
 
 @router.post("/api/v7-review/approve")
