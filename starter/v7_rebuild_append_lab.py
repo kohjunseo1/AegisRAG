@@ -108,7 +108,7 @@ def review_rows(a,summary,ready):
     return result
 
 
-def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_only=False,precomputed=None):
+def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_only=False,precomputed=None,forward_only=False):
     import json
     import hashlib
     from threadpoolctl import threadpool_limits
@@ -191,6 +191,7 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
         if single:
             require(len(extra)==1,"APPEND_SINGLE_SCOPE")
             return forward[-1],new_records
+        if forward_only:return forward[-1],new_records
         reverse=sequence(list(reversed(extra)),"reverse")
     parity=(set(map(frozenset,forward[0]))==set(map(frozenset,reverse[0]))
             and forward[1]==reverse[1]
