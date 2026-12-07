@@ -123,6 +123,8 @@ def main():
     p.add_argument("--full-negatives",action="store_true")
     p.add_argument("--expect-v2",action="store_true",help="Require candidate answer policy in HTTP diagnostics")
     p.add_argument("--fact-probes",action="store_true",help="Add six development fact and partial-answer probes")
+    p.add_argument("--expect-v3",action="store_true")
+    p.add_argument("--quick",action="store_true",help="Nine independent regression probes plus five connected turns")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E and 0<=a.interval<=30,"QUALITY_FLAGS")
     allq=[]
@@ -134,7 +136,11 @@ def main():
     sample=[allq[i*(len(allq)-1)//(a.positive_count-1)] for i in range(a.positive_count)]
     neg=list(enumerate(NEGATIVES,1)) if a.full_negatives else [(i,NEGATIVES[i-1]) for i in (1,3,8,12,13,14,15,16)]
     plan=[(q,t,"positive") for q,t in sample]+[(f"N{i:02d}",t,"social" if i in (13,14) else "negative") for i,t in neg]+[(f"H{i:02d}",t,"hard_review") for i,t in enumerate(HARD,1)]
-    if a.fact_probes:plan.extend((q,t,"fact_probe") for q,t,_ in FACT_PROBES)
+    if a.fact_probes or a.quick:plan.extend((q,t,"fact_probe") for q,t,_ in FACT_PROBES)
+    if a.quick:
+        want={"Q001","Q024","Q072","Q088","F01","F04","F05","H02","H06"}
+        plan=[x for x in plan if x[0] in want]
+        require({x[0] for x in plan}==want,"QUICK_SCOPE")
     os.umask(0o077);AUDIT.mkdir(parents=True,exist_ok=True)
     require(not AUDIT.is_symlink() and AUDIT.stat().st_uid==os.getuid(),"QUALITY_PRIVATE_DIR")
     run=AUDIT/("run_"+time.strftime("%Y%m%d_%H%M%S")+"_"+secrets.token_hex(3));run.mkdir(mode=0o700)
@@ -196,9 +202,14 @@ def main():
         response_median_seconds=statistics.median(times) if times else None,
         factual_accuracy_verified=False,hard_negatives_adjudicated=False,holdout2_accessed=False,
         document_db_writes=False,synthetic_history_and_restore_audits_possible=True)
-    if a.expect_v2:
-        require(any(x["diagnostics"].get("policy")=="evidence_lines_v1" for x in results) and not any(x["diagnostics"].get("policy")=="baseline" for x in results),"QUALITY_POLICY_MISMATCH")
-    summary["answer_policy"]="evidence_lines_v1" if a.expect_v2 else "unspecified"
+    expected="evidence_lines_v2" if a.expect_v3 else "evidence_lines_v1" if a.expect_v2 else None
+    if expected:
+        policies={x["diagnostics"].get("policy") for x in results if x["diagnostics"].get("policy")}
+        require(policies=={expected},"QUALITY_POLICY_MISMATCH")
+    summary["answer_policy"]=expected or "unspecified"
+    summary["quick"]=a.quick
+    summary["rejection_reasons"]=dict(Counter(x["diagnostics"].get("reason") for x in results if x["status"]=="ANSWER_UNAVAILABLE"))
+    summary["retrieval_source_metrics"]=dict(gold_pairs=sum(len(gold[x["case"]]) for x in pos), retrieved_gold_pairs=sum(len(set(x["diagnostics"].get("retrieval_ids",[]))&gold[x["case"]]) for x in pos),retrieval_ids_available=sum("retrieval_ids" in x["diagnostics"] for x in pos))
     refs=reference_docs(set().union(*(gold[x["case"]] for x in pos)))
     write_private(run/"report.json",json.dumps(dict(summary=summary,rows=results,masked_reference_docs=refs),ensure_ascii=False,indent=2)+"\n")
     write_private(run/"report.md",markdown(results,summary,refs))
