@@ -79,6 +79,18 @@ def detect_source(raw,detector,key):
     return rows,prepared,excluded,dict(states)
 
 
+def validate_locked_policies(policies):
+    # The frozen checkpoint stores unique_alias as key/value pairs, not a
+    # JSON object. Match the already validated append/bridge inference path.
+    locked=dict(policies["unique_alias"])
+    need(locked["best_f1"][:2]==[.3,0] and locked["p95"][:2]==[.95,0],"RAW_RE_POLICY")
+    return policies
+
+
+def load_relation_policies(a):
+    return validate_locked_policies(json.loads((a.checkpoint/"policies.json").read_text()))
+
+
 def infer_registry(a,rows,key):
     import benchmark_a187_finish as Z
     import benchmark_a187_scope as S
@@ -88,9 +100,7 @@ def infer_registry(a,rows,key):
     from .v7_reer_eval import validate,pairs
     B,H,G,I,F,P,D,C,R,E=S.B,S.H,S.G,S.I,S.F,S.P,S.D,S.C,S.R,S.E
     need(C.SHA==J.DATA_SHA and J.sha(a.checkpoint/"best.safetensors")==C.CK,"RAW_RE_CHECKPOINT")
-    policies=json.loads((a.checkpoint/"policies.json").read_text())
-    locked=policies["unique_alias"]
-    need(locked["best_f1"][:2]==[.3,0] and locked["p95"][:2]==[.95,0],"RAW_RE_POLICY")
+    policies=load_relation_policies(a)
     model={"locked_policies":policies}
     payload=json.loads(J.locate_payload(a.data).read_text())
     need(payload["base_revision"]==J.REV and payload["source_revision"]==E.REV,"RAW_TRAIN_PAYLOAD")
@@ -181,6 +191,10 @@ def storage_plan(raw,prepared,excluded,rows,registry,key):
 
 
 def self_test():
+    # Exercise both actual serialized pair-list and mapping representations.
+    for policy in ([["best_f1",[.3,0]],["p95",[.95,0]]],
+                   {"best_f1":[.3,0],"p95":[.95,0]}):
+        validate_locked_policies({"unique_alias":policy})
     from .s2_pseudonymizer import pseudonymize_local
     text="가상민 연락처 010-1234-5678";phone=text.index("010")
     es=[dict(label="person",start=0,end=3),dict(label="phone_number",start=phone,end=len(text))]
@@ -219,6 +233,11 @@ def main():
     target_guard();key=bytes.fromhex(config.HMAC_KEY)
     before=J.sha(a.documents);raw=read_source(a.documents)
     emit("V7_RAW_INGESTION_START",documents=len(raw),target_gold_read=False,target_snapshot_read=False,db_writes=False)
+    # Fail on incompatible relation assets before the expensive NER pass.
+    load_relation_policies(a)
+    payload_path=J.locate_payload(a.data)
+    need((a.checkpoint/"best.safetensors").is_file() and payload_path.is_file(),"RAW_RE_ASSETS")
+    emit("V7_RAW_RELATION_PREFLIGHT_OK")
     detector=load_detector(a)
     rows,prepared,excluded,states=detect_source(raw,detector,key)
     need(rows,"RAW_NO_READY_DOCUMENTS")
