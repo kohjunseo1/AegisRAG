@@ -37,6 +37,16 @@ HARD=[
 # All negative intents except greetings/thanks should refuse or clarify, not
 # provide a financial source or invent facts. Hard challenges are adjudicated
 # separately, since parts may legitimately be answerable.
+# Development-only human-reviewed fact probes. Expectations are never sent
+# to the service or used to determine candidate selection.
+FACT_PROBES=[
+    ("F01","김서연 고객의 이용한도 상향 심사 승인 여부, 변경 한도 및 적용일을 알려줘.","H0141: 승인, 1200만 원, 2026-10-21"),
+    ("F02","홍서진 고객 해외송금 접수 기록에 나온 송금액과 목적은 뭐야?","H0174: USD 8,600, 유학 중인 가족에게 보내는 생활비"),
+    ("F03","한별이 언급된 위임장에 기재된 위임 업무는 뭐야?","H0079: 카드 해지 및 잔여 포인트 환급"),
+    ("F04","공채 2차 면접 안내 메일들에 공통으로 적힌 장소와 준비사항을 요약해줘.","공통 내용: 본사 7층 면접실, 신분증 지참. 날짜는 개별 기록별로 다름."),
+    ("F05","카드 이용한도 상향 심사 결과 안내에서 김서연 고객의 승인 여부와 심사자가 판단한 신용점수는 무엇이야?","H0141: 승인. 제시된 결과 안내에 신용점수는 기재되지 않음."),
+    ("F06","이지영 외부 방문 보고 문서별로 출장 목적과 주요 조치 내용을 알려줘.","H0049, H0086: 콜센터 위탁 운영 현장 점검, 상담 녹취 보관 절차 확인, 보관 기간 초과 파일 삭제 요청."),
+]
 MULTI=[
     ("M01","김서연 고객 한도 상향 심사 어떻게 됐어?"),
     ("M02","적용일은 언제야?"),
@@ -97,6 +107,7 @@ def markdown(rows,summary,refs):
         if missing:
             out.extend(["### 답변 출처에 포함되지 않은 정답 문서 (가명처리)",""])
             for d in missing:out.extend([f"**{d}**","",refs.get(d,"참조 없음"),""])
+        if x.get("manual_expectation"):out.extend(["### 개발 평가 참고 근거 (수동 확인 필요)","",x["manual_expectation"],""])
         out.extend(["### 수동 평가","",
                     "- 사실 정확성 / 근거 지원: PASS / FAIL / N/A",
                     "- 질문 충족 및 관련 문서 정확성: PASS / FAIL / N/A",
@@ -111,6 +122,7 @@ def main():
     p.add_argument("--interval",type=float,default=2.0)
     p.add_argument("--full-negatives",action="store_true")
     p.add_argument("--expect-v2",action="store_true",help="Require candidate answer policy in HTTP diagnostics")
+    p.add_argument("--fact-probes",action="store_true",help="Add six development fact and partial-answer probes")
     a=p.parse_args()
     target_guard();require(config.V7_REBUILD_E2E and 0<=a.interval<=30,"QUALITY_FLAGS")
     allq=[]
@@ -122,6 +134,7 @@ def main():
     sample=[allq[i*(len(allq)-1)//(a.positive_count-1)] for i in range(a.positive_count)]
     neg=list(enumerate(NEGATIVES,1)) if a.full_negatives else [(i,NEGATIVES[i-1]) for i in (1,3,8,12,13,14,15,16)]
     plan=[(q,t,"positive") for q,t in sample]+[(f"N{i:02d}",t,"social" if i in (13,14) else "negative") for i,t in neg]+[(f"H{i:02d}",t,"hard_review") for i,t in enumerate(HARD,1)]
+    if a.fact_probes:plan.extend((q,t,"fact_probe") for q,t,_ in FACT_PROBES)
     os.umask(0o077);AUDIT.mkdir(parents=True,exist_ok=True)
     require(not AUDIT.is_symlink() and AUDIT.stat().st_uid==os.getuid(),"QUALITY_PRIVATE_DIR")
     run=AUDIT/("run_"+time.strftime("%Y%m%d_%H%M%S")+"_"+secrets.token_hex(3));run.mkdir(mode=0o700)
@@ -163,6 +176,10 @@ def main():
     # No Gold access until every service response has been recorded.
     gold={x["qid"]:set(x["relevant_doc_ids"]) for x in lines(ROOT/"holdout_retrieval_queries_gold.jsonl")}
     require(len(gold)==88 and set(gold)=={q for q,_ in allq},"QUALITY_GOLD_SCOPE")
+    # Attach reference expectations only after completing inference.
+    probe_expectations={q:e for q,_,e in FACT_PROBES}
+    for x in results:
+        if x["category"]=="fact_probe":x["manual_expectation"]=probe_expectations[x["case"]]
     pos=[x for x in results if x["category"]=="positive"]
     ns=[x for x in results if x["category"] in ("negative","social")]
     times=[x["seconds"] for x in results if x["seconds"] is not None]
@@ -171,6 +188,7 @@ def main():
         negative_social_count=len(ns),negative_social_with_candidates=sum(bool(x["candidate_ids"]) for x in ns),
         negative_social_with_display_sources=sum(bool(x["display_sources"]) for x in ns),
         hard_review_count=sum(x["category"]=="hard_review" for x in results),
+        fact_probe_count=sum(x["category"]=="fact_probe" for x in results),
         provider_attempts=len(provider),provider_errors=dict(Counter(x.get("error") for x in provider if x.get("error"))),
         provider_latency_mean=statistics.mean([x["seconds"] for x in provider if isinstance(x.get("seconds"),(int,float))]) if any(isinstance(x.get("seconds"),(int,float)) for x in provider) else None,
         request_failures=sum(x["status"]=="REQUEST_FAILED" for x in results),
