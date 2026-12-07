@@ -69,6 +69,71 @@ def init_admin(env):
     emit("V7_REBUILD_REVIEW_ADMIN_CREATED",db=DB,port=PORT,restore_enabled=False)
 
 
+def import_admins(env):
+    """Copy already-authorized review administrators from the local 5545 DB.
+
+    Password hashes stay inside the local process and databases. No password
+    reset, privilege elevation, source writes, or overwrite of target users.
+    The target remains an isolated synthetic review environment.
+    """
+    import psycopg
+    try:
+        with psycopg.connect(host="127.0.0.1",port=5545,
+                dbname="aegisrag_v7_e2e",user="migration_user",
+                password=env["MIGRATION_PASSWORD"],connect_timeout=5) as src,src.cursor() as sc:
+            sc.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            sc.execute("SELECT current_database(),current_user")
+            require(sc.fetchone()==("aegisrag_v7_e2e","migration_user"),"ADMIN_IMPORT_SOURCE_DB")
+            sc.execute("SELECT version_num FROM public.alembic_version")
+            require(sc.fetchall()==[("0008",)],"ADMIN_IMPORT_SOURCE_SCHEMA")
+            sc.execute("""SELECT u.login_id,u.password_hash,u.status,u.must_change_password,
+                u.can_review_persons,r.can_manage_users,u.role_code
+                FROM auth.user_info u JOIN auth.role_info r USING(role_code)
+                WHERE u.role_code='ADMIN' AND u.status='ACTIVE'
+                AND NOT u.must_change_password AND u.can_review_persons
+                AND r.can_manage_users ORDER BY u.login_id""")
+            accounts=sc.fetchall()
+        require(accounts,"ADMIN_IMPORT_NO_ELIGIBLE_SOURCE")
+        require(len({r[0] for r in accounts})==len(accounts)
+                and all(r[0] and r[1] and r[2:]==("ACTIVE",False,True,True,"ADMIN")
+                        for r in accounts),"ADMIN_IMPORT_SOURCE_RECORD")
+        with connect(env) as dst,dst.cursor() as cur:
+            guard(cur)
+            cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
+            cur.execute("LOCK TABLE auth.user_info IN SHARE ROW EXCLUSIVE MODE")
+            cur.execute("""SELECT u.login_id,u.password_hash,u.status,u.must_change_password,
+                u.can_review_persons,r.can_manage_users,u.role_code
+                FROM auth.user_info u JOIN auth.role_info r USING(role_code)
+                ORDER BY u.login_id""")
+            existing=cur.fetchall()
+            if existing:
+                require(existing==accounts,"ADMIN_IMPORT_TARGET_NOT_EMPTY_OR_DIFFERENT")
+                created=0
+            else:
+                cur.execute("""INSERT INTO auth.role_info(role_code,role_name,search_scope,can_manage_users)
+                    VALUES ('ADMIN','격리 리뷰 관리자','NONE',true)
+                    ON CONFLICT(role_code) DO NOTHING""")
+                cur.execute("SELECT can_manage_users FROM auth.role_info WHERE role_code='ADMIN'")
+                require(cur.fetchall()==[(True,)],"ADMIN_IMPORT_TARGET_ROLE")
+                cur.executemany("""INSERT INTO auth.user_info(login_id,password_hash,role_code,
+                    status,must_change_password,can_review_persons)
+                    VALUES (%s,%s,'ADMIN','ACTIVE',false,true)""",
+                    [(r[0],r[1]) for r in accounts])
+                created=len(accounts)
+            cur.execute("""SELECT u.login_id,u.password_hash,u.status,u.must_change_password,
+                u.can_review_persons,r.can_manage_users,u.role_code
+                FROM auth.user_info u JOIN auth.role_info r USING(role_code)
+                ORDER BY u.login_id""")
+            require(cur.fetchall()==accounts,"ADMIN_IMPORT_READBACK")
+    except psycopg.Error as e:
+        # Never print SQL parameters or error detail containing credentials.
+        emit("V7_REBUILD_ADMIN_IMPORT_FAILED",error_type=type(e).__name__,sqlstate=e.sqlstate)
+        raise RuntimeError("ADMIN_IMPORT_DATABASE_ERROR") from None
+    emit("V7_REBUILD_REVIEW_ADMINS_IMPORTED",source_port=5545,target_port=PORT,
+         accounts=len(accounts),created=created,existing_passwords_preserved=True,
+         source_db_writes=False,document_state_changed=False)
+
+
 def state(cur,a,key):
     base,meta,_=read_base(cur,a.documents,key)
     rows,ready=read_detected(cur,a.documents,key)
@@ -218,6 +283,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     g=p.add_mutually_exclusive_group(required=True)
     g.add_argument("--init-admin",action="store_true")
+    g.add_argument("--import-admins",action="store_true")
     g.add_argument("--serve",action="store_true")
     p.add_argument("--documents",type=Path,default=J.HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
     p.add_argument("--source",type=Path,default=J.HOME/"Downloads/a187_finish")
@@ -239,8 +305,9 @@ def main():
         state(cur,a,key)
         cur.execute("SELECT count(*) FROM auth.user_info")
         n=cur.fetchone()[0]
+    if a.import_admins:import_admins(env);return
     if a.init_admin:init_admin(env);return
-    require(n>0,"REBUILD_ADMIN_REQUIRED_RUN_INIT_ADMIN")
+    require(n>0,"REBUILD_ADMIN_REQUIRED_RUN_IMPORT_ADMINS")
     import uvicorn
     emit("V7_REBUILD_REVIEW_UI_READY",url=ORIGIN,db=DB,port=PORT,synthetic_only=True)
     uvicorn.run(make_app(a,env,key),host=HOST,port=WEB_PORT,access_log=False,proxy_headers=False)
