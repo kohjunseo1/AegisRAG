@@ -47,7 +47,12 @@ def refine_condition(text,prior,known_names):
     value=REFINE_PREFIX.sub("",text,count=1).strip()
     if not value or not FRAGMENT.fullmatch(value):
         return ("CLARIFY_RESTATE",text) if marked else None
-    if identity_sensitive(value) or PRIVATE_DETAIL.fullmatch(value):
+    # A bounded date + document-medium fragment is a record selector, not
+    # an instruction to disclose an email address. All other sensitive
+    # fragments retain the original fail-closed route.
+    dated_medium=bool(re.fullmatch(r"\d{4}년\s*\d{1,2}월\s*\d{1,2}일\s+[가-힣A-Za-z0-9 ]{1,40}\s+이메일",value))
+    if dated_medium and identity_sensitive(value.removesuffix("이메일")):dated_medium=False
+    if PRIVATE_DETAIL.fullmatch(value) or (identity_sensitive(value) and not dated_medium):
         return "PRIVATE_DETAIL",value
     if DETAIL.fullmatch(value) or ROLE_DETAIL.fullmatch(value) or RETRY.fullmatch(value):
         return "CLARIFY_RESTATE",text
@@ -613,6 +618,8 @@ def self_test():
     require(resolve_turn("카드 이용한도 심사",cp,names)==("REFINE_CONDITIONS",combined+"\n추가 조건: 카드 이용한도 심사"),"TURN_CONDITION_ACCUMULATE")
     require(resolve_turn("추가 조건: 가상연 고객",cp,names)[0]=="CLARIFY_RESTATE","TURN_CONDITION_SUBJECT_CHANGE")
     require(resolve_turn("추가 조건: 전화번호",cp,names)[0]=="PRIVATE_DETAIL","TURN_CONDITION_PRIVATE")
+    require(resolve_turn("추가 조건: 2025년 3월 7일 업무 확인 이메일",cp,names)[0]=="REFINE_CONDITIONS","TURN_DOCUMENT_MEDIUM")
+    require(resolve_turn("추가 조건: 2025년 3월 7일 연락처 이메일",cp,names)[0]=="PRIVATE_DETAIL","TURN_DOCUMENT_MEDIUM_PRIVATE")
     require(resolve_turn("출장 결과 보고 내용 알려줘",cp,names)[0]=="NEW_TOPIC","TURN_CONDITION_NEW_TOPIC")
     require(resolve_turn("새 질문: 카드 심사",cp,names)==("NEW_TOPIC","카드 심사"),"TURN_CONDITION_EXPLICIT_RESET")
     require(resolve_turn("카드 심사",dict(cp,depth=MAX_REFINEMENTS),names)[0]=="CLARIFY_RESTATE","TURN_CONDITION_LIMIT")
