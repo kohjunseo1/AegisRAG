@@ -41,11 +41,13 @@ def main():
     out.mkdir(mode=0o700)
     records=[];checks=[];singles=[];multi=[];request_failures=0
     def save():
-        H.jsonout(out/"report.json",dict(search_commit=manifest["code_commit"],client_commit=H.command("git","rev-parse","HEAD"),
+        tmp=out/"report.tmp"
+        tmp.write_text(json.dumps(dict(search_commit=manifest["code_commit"],client_commit=H.command("git","rev-parse","HEAD"),
             selected_on_existing_gold=True,blind_benchmark=False,factual_accuracy_verified=False,
             restore_values_logged=False,checks=checks,single_cases=singles,multi_scenarios=multi,
             status_counts=dict(Counter(str(x["status"]) for x in records)),requests=len(records),
-            request_failures=request_failures))
+            request_failures=request_failures),ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+        os.replace(tmp,out/"report.json")
     def check(case,ok):
         checks.append(dict(case=case,passed=bool(ok)))
     def ask(s,case,text,cid,expected=None):
@@ -119,7 +121,7 @@ def main():
                         if other:
                             r,y=ask(admin,case+"-3","새 질문: "+other["question"],cid,set(gold[other["case"]]["relevant_doc_ids"])&ready);turns.append(r)
                             check(case+"_switch",bool(r.get("source_hit")) and y.get("conversation_mode")=="NEW_TOPIC")
-                            r,y=ask(admin,case+"-4","처음 질문의 그 문서의 내용을 요약해 주세요.",cid,src);turns.append(r)
+                            r,y=ask(admin,case+"-4","처음 질문의 처리 결과는?",cid,src);turns.append(r)
                             check(case+"_return",bool(displayed(y)) and displayed(y)<=src and y.get("conversation_mode")=="DETAIL")
                     else:
                         r,y=ask(admin,case+"-3","처리 결과는?",cid,src);turns.append(r)
