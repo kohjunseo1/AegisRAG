@@ -136,7 +136,7 @@ def retrieve(a,d):
             emit("H2_RETRIEVAL_PROGRESS",done=i,total=len(q),qid=r["qid"],selected=len(row["selected_doc_ids"]),error=row["error"])
     jsonout(d/"inference_frozen.json",dict(predictions_sha256=digest(d/"detection_predictions.jsonl"),
         retrieval_sha256=digest(d/"retrieval_run.jsonl"),queries_sha256=digest(d/"queries_only.jsonl"),
-        code_commit=command("git","rev-parse","HEAD"),rank_policy="adaptive_local_prior_CE4to8+relevance_gate" if os.getenv("AEGIS_V7_LOCAL_PRIOR_V4")=="1" else "CE4+relevance_gate",external_llm=False))
+        code_commit=command("git","rev-parse","HEAD"),rank_policy="v5_blended_local_prior_semantic_tail+relevance_gate" if os.getenv("AEGIS_V7_RETRIEVAL_V5")=="1" else "adaptive_local_prior_CE4to8+relevance_gate" if os.getenv("AEGIS_V7_LOCAL_PRIOR_V4")=="1" else "CE4+relevance_gate",external_llm=False))
     emit("H2_INFERENCE_FROZEN",queries=len(q))
 
 def span_set(row):

@@ -320,6 +320,7 @@ def query_packet(text,rt):
     can_ce=route in ("name","semantic","mixed") and bool(qp_)
     use_passage=route in ("name","mixed") and can_ce
     n=ce.pairs;logits={};ce_seconds=0.0;local_prior_applied=False
+    final_v5=os.getenv("AEGIS_V7_RETRIEVAL_V5")=="1"
     phase("candidate_generation")
     if use_passage:
         ps,views=best_passages(passage_scores,passages,indices,names)
@@ -331,7 +332,10 @@ def query_packet(text,rt):
                 ix=[i for i in indices[d] if any(n==v or suffix(v,n) for n in names for v in passages[i][1])]
                 if ix:
                     i=max(ix,key=lambda j:(float(passage_scores[j]),-j))
-                    ps[d]=float(passage_scores[i]);views[d]=passages[i][0]
+                    # A local name view may be useful for CE without erasing
+                    # the independent semantic recall signal of the document.
+                    if not final_v5:ps[d]=float(passage_scores[i])
+                    views[d]=passages[i][0]
         pr=ranked(dids,ps,{})
         sem2=fusion([(dr,1),(pr,1),(kr,1)],20)
         pbase,_=condition_ranks(sem2,ns,req,rs,exact)
@@ -344,6 +348,9 @@ def query_packet(text,rt):
         if len(prefix)>=2:
             ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,views[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
         result=rank_with_ce(prior,prefix,logits,cond)
+        if final_v5 and local_prior_applied and logits:
+            from .v7_retrieval_final_v5 import blended_name
+            result=blended_name(prior,prefix,logits,cond)
     else:
         prefix=base[:k] if can_ce else []
         if len(prefix)>=2 or (len(prefix)==1 and route=="semantic" and rt.get("relevance_gate",False)):
@@ -359,6 +366,9 @@ def query_packet(text,rt):
             query_placeholders=[],documents=[]),set(),dict(route=route,candidate_count=0,reserve_count=0,
             ce_pairs=ce.pairs-n,phase_seconds=timings,ranked_ids=[],selected_ids=[],
             relevance_signals=signals,relevance_rejected=True)
+    if final_v5 and route=="semantic" and not signals["condition_present"]:
+        from .v7_retrieval_final_v5 import semantic_tail
+        result=semantic_tail(result,dr,kr)
     chosen,prov=provisional_selection(result,ds,cond,expected,route)
     if route=="semantic" and not prov:
         rejected=clear_gap(chosen,ds,.02)

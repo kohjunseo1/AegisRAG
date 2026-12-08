@@ -13,6 +13,16 @@ def main():
     g=H.read_jsonl(origin/"gold"/H.FILES[2]);qids={x["qid"] for x in g}
     H.need(len(qids)==len(g)==155,"H2_COMPARE_GOLD")
     reports={};runs={}
+    def extra_metrics(triples):
+        n=len(triples);out={}
+        for k in (5,10,20,50):
+            found=0;rec=0.;oracle=0.;precision=0.
+            for g,r,avail in triples:
+                rel=set(g["relevant_doc_ids"]);neutral=set(g.get("neutral_doc_ids",[]))
+                rank=[v for v in r["ranked_doc_ids"] if v not in neutral][:k]
+                hits=len(rel&set(rank));found+=bool(hits);rec+=hits/len(rel);oracle+=min(k,len(rel&avail))/len(rel);precision+=hits/len(rank) if rank else 0.
+            out[str(k)]=dict(hit=found/n,recall=rec/n,oracle_ready_recall=oracle/n,precision=precision/n)
+        return out
     for name in a.runs:
         d=H.ROOT/name
         seal=json.loads((d/"inference_frozen.json").read_text())
@@ -23,14 +33,20 @@ def main():
         for t in triples:groups[t[0]["type"]].append(t)
         report=dict(retrieval=query_metrics(triples),by_type={k:query_metrics(v) for k,v in sorted(groups.items())},latency=latency(rows),
             errors=sum(bool(x["error"]) for x in rows),local_prior_applied=sum(x.get("local_prior_applied",False) for x in rows),
-            mean_selected=sum(len(x["selected_doc_ids"]) for x in rows)/len(rows))
+            mean_selected=sum(len(x["selected_doc_ids"]) for x in rows)/len(rows),
+            ranked_depth=extra_metrics(triples),semantic_ranked_depth=extra_metrics(groups["semantic_no_pii"]),
+            failures=[dict(qid=g["qid"],type=g["type"],ready_gold=len(set(g["relevant_doc_ids"])&ready),
+                route=x.get("route"),gate_reason=x.get("query_gate_reason"),
+                first_gold_rank=next((i for i,v in enumerate((v for v in x["ranked_doc_ids"] if v not in set(g.get("neutral_doc_ids",[]))),1) if v in set(g["relevant_doc_ids"])),None),
+                selected_gold=len(set(g["relevant_doc_ids"])&set(x["selected_doc_ids"])))
+                for g,x,_ in triples if not set(g["relevant_doc_ids"])&set([v for v in x["ranked_doc_ids"] if v not in set(g.get("neutral_doc_ids",[]))][:1])])
         runs[name]=r;reports[name]=report
     ceilings={}
     for typ in ["ALL"]+sorted({x["type"] for x in g}):
         subset=[x for x in g if typ=="ALL" or x["type"]==typ]
         rel=[set(x["relevant_doc_ids"]) for x in subset]
         ceilings[typ]=dict(n=len(rel),mean_gold_docs=sum(map(len,rel))/len(rel),
-            **{f"oracle_ready_recall_at_{k}":sum(min(k,len(v&ready))/len(v) for v in rel)/len(rel) for k in (1,5,10,20)})
+            **{f"oracle_ready_recall_at_{k}":sum(min(k,len(v&ready))/len(v) for v in rel)/len(rel) for k in (1,5,10,20,50)})
     first=a.runs[0];changes={}
     for name in a.runs[1:]:
         transitions=Counter();details=[]
