@@ -10,6 +10,7 @@
 """
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import shutil
@@ -135,8 +136,8 @@ def last_backup():
 
 
 def running_version(node):
-    from .operations import NODES, local_json
-    info = local_json(NODES[node], "/api/info")
+    from .operations import node_json
+    info = node_json(node, "/api/info", timeout=2)
     return (info or {}).get("data_version") if info else None
 
 
@@ -242,21 +243,34 @@ def _run(args, key, label, timeout=1800):
     return done.stdout
 
 
+def _source_args():
+    """새 버전 적재에 쓸 원문 파일. .env 의 DV_SOURCE_DATA (예: data/all_docs.jsonl), 없으면 적재 기본값.
+    화면의 '신규 문서 추가'로 넣은 문서는 원문을 저장하지 않아 여기에 포함되지 않습니다."""
+    source = (_env_file().get("DV_SOURCE_DATA") or "").strip()
+    if not source:
+        return [], []
+    path = (REPO / source) if not os.path.isabs(source) else Path(source)
+    if not path.is_file():
+        raise DataVersionUIError(f"적재 원문 파일(DV_SOURCE_DATA)을 찾지 못했습니다: {source}")
+    return ["--data", str(path)], ["--source", str(path)]
+
+
 def _run_build(version, key):
     dv = _dv()
     try:
+        ingest_src, pid_src = _source_args()
         build.set(step=1, message=f"{version} 스키마를 만들고 있습니다.")
         dv.create(version, key_env="서버 관리자 화면", key=key)
         _save_key(version, key)                      # 스키마를 만든 뒤에만 키를 보관 (만들기 실패 시 남기지 않음)
         audit("dv_build_create")
         build.set(step=2, message="새 키로 문서를 다시 적재하고 있습니다. 임베딩 때문에 몇 분 걸립니다.")
-        _run(["starter.ingest", "--data-version", version, "--key-env", BUILD_KEY_ENV, "--reset"], key, "적재")
+        _run(["starter.ingest", "--data-version", version, "--key-env", BUILD_KEY_ENV, "--reset", *ingest_src], key, "적재")
         build.set(step=3, message="새 토큰 기준으로 인물사전을 미리 계산하고 있습니다.")
-        out = _run(["starter.person_dictionary", "--data-version", version, "--key-env", BUILD_KEY_ENV], key, "인물사전 미리보기")
+        out = _run(["starter.person_dictionary", "--data-version", version, "--key-env", BUILD_KEY_ENV, *pid_src], key, "인물사전 미리보기")
         top = re.search(r"(?m)^\{\s*$", out)          # 진행 줄 다음, 줄 맨 앞의 '{' 부터가 최종 결과 JSON
         plan = json.loads(out[top.start():])["plan"]
         build.set(step=4, message="인물사전을 반영하고 있습니다.")
-        _run(["starter.person_dictionary", "--data-version", version, "--key-env", BUILD_KEY_ENV, "--apply", "--plan", plan],
+        _run(["starter.person_dictionary", "--data-version", version, "--key-env", BUILD_KEY_ENV, *pid_src, "--apply", "--plan", plan],
              key, "인물사전 반영")
         build.set(step=5, message="적재 건수와 키 짝을 확인하고 있습니다.")
         result = dv.ready(version, key_env="서버 관리자 화면", key=key)
@@ -271,7 +285,7 @@ def _run_build(version, key):
 
 # ---------------------------------------------------------------- 서버별 전환
 def switch(node, version):
-    from .operations import NODES, control, OperationError, managed_process
+    from .operations import NODES, control, OperationError, managed, is_cloud, settings
     if node not in NODES:
         raise DataVersionUIError("등록되지 않은 서버입니다.")
     engine = _engine()
@@ -284,11 +298,23 @@ def switch(node, version):
         raise DataVersionUIError(f"{version} 은 준비 완료 또는 사용 중인 버전이 아닙니다.")
     if version not in _keys():
         raise DataVersionUIError(f"{version} 의 키를 보관하고 있지 않습니다.")
-    if not managed_process(node):
+    if not managed(node):
         raise DataVersionUIError("관리 프로그램이 시작한 서버만 전환할 수 있습니다. 먼저 서버를 시작하세요.")
     previous = assignments().get(node)
-    if effective_version(node) == version:
+    previous_version = effective_version(node)
+    if previous_version == version:
         raise DataVersionUIError(f"이미 {version} 으로 지정된 서버입니다.")
+    remote = is_cloud()
+    if remote:
+        # 클라우드: 그 서버의 .env 에 DATA_VERSION·HMAC_KEY 를 쓰고 재시작합니다 (로컬은 프로세스 환경으로 넘김).
+        from . import cloud
+        old_key = _keys().get(previous_version) or (_env_file().get("HMAC_KEY") if previous_version == env_default_version() else None)
+        if not old_key:
+            raise DataVersionUIError(f"되돌릴 때 쓸 {previous_version} 의 키를 보관하고 있지 않아 전환하지 않았습니다.")
+        try:
+            cloud.set_remote_env(settings(), node, {"DATA_VERSION": version, "HMAC_KEY": _keys()[version]})
+        except cloud.CloudError as error:
+            raise DataVersionUIError(str(error)) from None
     _assign(node, version)
     try:
         control(node, "restart", node + ":restart")
@@ -296,9 +322,12 @@ def switch(node, version):
         # 새 버전으로 기동하지 못했으면 이전 지정으로 되돌리고 다시 시작합니다.
         _assign(node, previous)
         try:
-            if not managed_process(node):
+            if remote:
+                cloud.set_remote_env(settings(), node, {"DATA_VERSION": previous_version, "HMAC_KEY": old_key})
+                control(node, "restart", node + ":restart")
+            elif not managed(node):
                 control(node, "start", node + ":start")
-        except OperationError:
+        except (OperationError, Exception):
             pass
         audit("dv_switch", "failure")
         raise DataVersionUIError(f"{version} 으로 전환하지 못해 이전 설정으로 되돌렸습니다: {error}") from None

@@ -1676,7 +1676,7 @@ const empStatus = e => (e.official === "HR_VERIFIED" || linkedMember(e)?.identit
 const empRank = e => [e.position, e.title].filter(Boolean).join(" · ") || "직급 미확인";
 
 function teamFilterOptions(){
-  return `<option value="">모든 팀</option>${Object.entries(TEAMS).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join("")}<option value="NONE">팀 미확인</option>`;
+  return `<option value="">모든 팀</option>${Object.entries(TEAMS).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join("")}`;
 }
 
 function drawTeams(){
@@ -1766,7 +1766,7 @@ function drawEmpCard(){
 }
 
 function drawTeamList(){
-  const rows = [...Object.entries(TEAMS), ["", "팀 미확인"]].map(([id, name]) => {
+  const rows = Object.entries(TEAMS).map(([id, name]) => {
     const es = EMPLOYEES.filter(e => (e.team_id || "") === id), c = s => es.filter(e => empStatus(e) === s).length;
     return {id, name, doc: c("DOC_CONFIRMED") + c("OFFICIAL"), cand: c("EMPLOYEE_CANDIDATE"), unres: c("UNRESOLVED"),
             members: MEMBERS.filter(m => (m.team || "") === id).length, total: es.length};

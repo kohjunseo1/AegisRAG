@@ -335,3 +335,33 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def write_block_reason(engine=None):
+    """운영 중인 데이터에 문서를 더하는 작업(화면의 신규 문서 추가 등)을 지금 해도 되는지 봅니다.
+
+    막아야 하면 화면에 보여 줄 이유를, 괜찮으면 None 을 돌려줍니다.
+    - 새 버전을 만드는 중이거나 준비 완료(BUILDING·READY)인 버전이 있으면: 지금 버전에만 들어가 새 버전과 어긋남
+    - 사용 중(ACTIVE) 버전이 둘 이상이면: 서버마다 다른 버전을 쓰는 전환 중이라 한쪽 버전에만 들어감
+    - 이 서버의 버전이 사용 중이 아니면: 잘못된 설정
+    """
+    engine, own = _engine(engine)
+    try:
+        with engine.connect() as c:
+            rows = c.exec_driver_sql("SELECT version,status FROM auth.data_version").fetchall()
+    finally:
+        if own:
+            engine.dispose()
+    active = sorted(v for v, s in rows if s == "ACTIVE")
+    pending = sorted(v for v, s in rows if s in ("BUILDING", "READY"))
+    if pending:
+        return (f"키 교체용 데이터 버전({', '.join(pending)})을 준비 중이라 지금은 문서를 추가할 수 없습니다. "
+                "교체를 마친 뒤(또는 준비 중인 버전을 정리한 뒤) 추가하세요.")
+    if len(active) > 1:
+        return (f"서버마다 다른 데이터 버전({', '.join(active)})을 쓰는 전환 중이라 지금은 문서를 추가할 수 없습니다. "
+                "전환을 마친 뒤 추가하세요.")
+    if config.DATA_VERSION not in active:
+        return f"이 서버의 데이터 버전({config.DATA_VERSION})이 사용 중(ACTIVE)으로 등록되어 있지 않습니다. 서버 설정을 확인하세요."
+    return None
+
+

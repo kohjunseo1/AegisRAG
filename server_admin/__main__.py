@@ -222,9 +222,49 @@ def manager_ready():
             return response.status==200 and '<title>서버 관리자 · RAG 운영</title>' in body
     except (OSError,UnicodeError):return False
 
+CODE_DIRS=('server_admin','server_admin/web','starter')
+
+def newest_code_time():
+    """관리자 프로그램이 불러 쓰는 소스 중 가장 최근에 바뀐 시각 (git pull 로 받은 파일 포함)."""
+    newest=0.0
+    for folder in CODE_DIRS:
+        for path in (REPO/folder).glob('*'):
+            if path.suffix in ('.py','.html','.js','.css') and path.is_file():
+                newest=max(newest,path.stat().st_mtime)
+    return newest
+
+def stale_managers():
+    """9000 포트의 관리자 프로그램 중 소스가 바뀌기 전에 시작된 것. 화면 파일은 새로 읽지만 API 는 옛 코드라
+    새 메뉴가 'Not Found' 를 내므로 다시 시작해야 합니다. 관리자 프로그램(is_manager)만 대상으로 합니다."""
+    import psutil
+    newest=newest_code_time();found=[]
+    try:
+        for item in psutil.net_connections(kind='tcp'):
+            if item.status==psutil.CONN_LISTEN and item.laddr.port==9000 and item.pid:
+                process=psutil.Process(item.pid)
+                if is_manager(process) and process.create_time()<newest:found.append(process)
+    except psutil.Error:
+        return []
+    return found
+
 def ensure_manager():
     already=existing_manager()
     child=None
+    if already:
+        stale=stale_managers()
+        if stale:
+            import psutil
+            print('  관리자 프로그램 이후에 소스가 바뀌어 관리자 페이지를 다시 시작합니다. (챗봇·분산기·DB 는 그대로, 다시 로그인 필요)',flush=True)
+            for process in stale:
+                try:process.terminate()
+                except psutil.Error:pass
+            _,alive=psutil.wait_procs(stale,timeout=10)
+            for process in alive:
+                try:process.kill()
+                except psutil.Error:pass
+            deadline=time.monotonic()+10
+            while existing_manager() and time.monotonic()<deadline:time.sleep(.25)
+            already=existing_manager()
     if already:
         print('  실행 중인 관리자 페이지를 그대로 사용합니다.',flush=True)
     else:
@@ -292,6 +332,9 @@ def main():
     modes.add_argument('--start',action='store_true',help='DB 확인 후 관리자 실행')
     modes.add_argument('--setup',action='store_true',help='최초 관리자 계정 준비')
     modes.add_argument('--prepare-monitor',action='store_true',help='DB 버전 조회 계정 준비 (일회성 유지보수)')
+    modes.add_argument('--setup-cloud',action='store_true',help='클라우드 구성 등록 (loadbalancer 에서 실행, --node node1=IP --node node2=IP)')
+    parser.add_argument('--node',action='append',default=[],help='클라우드 챗봇 서버: node1=172.31.x.x')
+    parser.add_argument('--ssh-user',default='ubuntu')
     parser.add_argument('--port',type=int,default=9000)
     parser.add_argument('--no-browser',action='store_true')
     parser.add_argument('--username',default='serveradmin')
@@ -303,6 +346,12 @@ def main():
         if args.setup:
             from .security import setup_account
             setup_account(username=args.username,generate=args.generate,reset=args.reset)
+        elif args.setup_cloud:
+            from .operations import setup_cloud, OperationError
+            hosts=dict(item.split('=',1) for item in args.node if '=' in item)
+            try:config=setup_cloud(hosts,args.ssh_user)
+            except OperationError as exc:raise StartError(str(exc)) from None
+            print('클라우드 구성 등록 완료: '+', '.join(f"{n}={c['host']}:{c['port']}" for n,c in config['nodes'].items())+' · Nginx 설정 적용',flush=True)
         elif args.prepare_monitor:
             from .operations import bootstrap_monitor
             bootstrap_monitor()

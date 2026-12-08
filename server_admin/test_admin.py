@@ -82,9 +82,25 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(run.call_count, 1)
 
     def test_running_manager_is_reused(self):
-        with mock.patch.object(launcher, 'existing_manager', return_value=True), mock.patch.object(launcher, 'manager_ready', return_value=True), mock.patch.object(launcher.subprocess, 'Popen') as spawn:
+        with mock.patch.object(launcher, 'existing_manager', return_value=True), mock.patch.object(launcher, 'stale_managers', return_value=[]), mock.patch.object(launcher, 'manager_ready', return_value=True), mock.patch.object(launcher.subprocess, 'Popen') as spawn:
             self.assertTrue(launcher.ensure_manager())
         spawn.assert_not_called()
+
+    def test_manager_started_before_code_change_is_restarted(self):
+        old = mock.Mock()
+        states = iter([True, False, False, True])   # 처음엔 실행 중 → 종료 확인 → 새로 시작 후 준비됨
+        with mock.patch.object(launcher, 'existing_manager', side_effect=lambda: next(states)), \
+                mock.patch.object(launcher, 'stale_managers', return_value=[old]), \
+                mock.patch('psutil.wait_procs', return_value=([old], [])), \
+                mock.patch.object(launcher, 'manager_ready', return_value=True), \
+                mock.patch.object(launcher.subprocess, 'Popen') as spawn, \
+                mock.patch.object(launcher, 'state_dir', return_value=Path(tempfile.mkdtemp())):
+            self.assertFalse(launcher.ensure_manager())
+        old.terminate.assert_called_once()
+        spawn.assert_called_once()
+
+    def test_newest_code_time_sees_source_files(self):
+        self.assertGreater(launcher.newest_code_time(), 0)
 
     def test_remote_db_and_bad_port_are_refused(self):
         with tempfile.TemporaryDirectory() as directory:

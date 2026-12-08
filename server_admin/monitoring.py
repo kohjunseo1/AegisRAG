@@ -1,4 +1,4 @@
-"""분산기 요청 기록(requests.jsonl)을 모아 서버별 요청 수·오류·응답 시간과 데이터 버전 혼합 여부를 보여 줍니다."""
+"""분산기 요청 기록(로컬: requests.jsonl, 클라우드: Nginx JSON 기록)을 모아 서버별 요청 수·오류·응답 시간과 데이터 버전 혼합 여부를 보여 줍니다."""
 import json
 import time
 from collections import defaultdict
@@ -10,6 +10,14 @@ WINDOWS = (15, 60, 360, 1440)
 
 
 def _records(since):
+    from .operations import settings, is_cloud
+    try:
+        config = settings()
+    except Exception:
+        config = None
+    if config and is_cloud(config):
+        from . import cloud
+        return cloud.records(config, since)          # 클라우드: Nginx 요청 기록
     out = []
     for name in (REQUEST_LOG + '.previous', REQUEST_LOG):
         path = state_dir() / name

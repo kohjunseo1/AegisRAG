@@ -1,4 +1,8 @@
-"""로컬 챗봇 제어·분산·진행 상태·시스템 관측을 관리합니다."""
+"""챗봇 제어·분산·진행 상태·시스템 관측을 관리합니다.
+
+- 로컬(provider=local): 이 PC 의 두 프로세스(8001·8002)와 내장 분산기(8080)
+- 클라우드(provider=cloud): loadbalancer 의 Nginx 와 SSH 로 제어하는 챗봇 서버 두 대 (cloud.py)
+"""
 import contextlib
 import json
 import os
@@ -16,6 +20,7 @@ from datetime import datetime, timezone
 import psutil
 
 from .security import REPO, read_private, state_dir, write_private, audit, prepare_private_dir
+from . import cloud
 
 class Progress:
     class JobBusy(RuntimeError):
@@ -91,6 +96,13 @@ def settings():
                 "provider":"local", "load_balancer":"local", "proxy_token":secrets.token_urlsafe(32),
                 "nodes":{node:{"enabled":True,"weight":50} for node in NODES}})
         config=read_private("operations.json")
+        if config.get("provider")=='cloud':
+            try:cloud.validate(config,NODES)
+            except cloud.CloudError as exc:raise OperationError(str(exc)) from None
+            timeout=config.get('drain_timeout_seconds',DEFAULT_DRAIN_TIMEOUT)
+            if type(timeout) is not int or not MIN_DRAIN_TIMEOUT<=timeout<=MAX_DRAIN_TIMEOUT:
+                raise OperationError('재시작 대기 시간은 15~120초의 정수여야 합니다.')
+            return config
         if config.get("provider")!='local' or config.get("load_balancer")!='local':
             raise OperationError("현재 구성은 로컬 전용입니다. 클라우드 설정은 별도 백업본을 사용하세요.")
         if set(config.get("nodes",{}))!=set(NODES):
@@ -117,8 +129,27 @@ def local_json(port,path,token=None,timeout=1,data=None):
     except Exception:
         return None
 
+def is_cloud(config=None):
+    return (config or settings()).get('provider')=='cloud'
+
+def node_json(node,path,timeout=1,data=None):
+    """챗봇 서버 한 대에 HTTP 요청 (로컬: 127.0.0.1:포트, 클라우드: 내부 IP:포트)."""
+    config=settings()
+    if not is_cloud(config):
+        return local_json(NODES[node],path,timeout=timeout,data=data)
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+    try:
+        with opener.open(urllib.request.Request(cloud.base_url(config,node)+path),timeout=timeout) as response:
+            return json.loads(response.read(128*1024))
+    except Exception:
+        return None
+
 def healthy(node):
-    return local_json(NODES[node],"/api/info") is not None
+    return node_json(node,"/api/info",timeout=2) is not None
+
+def managed(node):
+    """관리자가 시작·중지할 수 있는 서버인지 (클라우드는 각 서버의 systemd 서비스라 항상 대상)."""
+    return True if is_cloud() else managed_process(node) is not None
 
 def registry():
     return read_private("processes.json") if (state_dir()/"processes.json").exists() else {}
@@ -153,6 +184,17 @@ def listening(port):
 
 def start_process(target):
     config=settings()
+    if is_cloud(config):
+        try:
+            if target=='proxy':
+                cloud.nginx('start');return
+            if healthy(target):return
+            cloud.service(config,target,'start')
+        except cloud.CloudError as exc:raise OperationError(str(exc)) from None
+        # 탐지 모델(V6 포함)을 올리느라 시작에 30초 안팎 걸립니다.
+        if not cloud.wait(lambda:healthy(target),120,2):
+            raise OperationError("기동 후 정상 응답을 확인하지 못했습니다. 그 서버의 journalctl -u rag-chat 기록을 확인하세요.")
+        return
     if managed_process(target):
         return
     port=PROXY_PORT if target=="proxy" else NODES[target]
@@ -181,6 +223,15 @@ def start_process(target):
     raise OperationError("기동 후 정상 응답을 확인하지 못했습니다. 실행 결과와 DB 연결을 확인하세요.")
 
 def stop_process(target):
+    config=settings()
+    if is_cloud(config):
+        try:
+            if target=='proxy':cloud.nginx('stop');return
+            cloud.service(config,target,'stop')
+        except cloud.CloudError as exc:raise OperationError(str(exc)) from None
+        if not cloud.wait(lambda:not healthy(target),30,1):
+            raise OperationError("서비스 종료를 확인하지 못했습니다.")
+        return
     process=managed_process(target)
     if not process:
         port=PROXY_PORT if target=="proxy" else NODES[target]
@@ -205,6 +256,12 @@ def stop_process(target):
 
 def proxy_status():
     config=settings()
+    if is_cloud(config):
+        nodes={}
+        for node in NODES:
+            info=node_json(node,'/__node/active')
+            nodes[node]={'active':info.get('active') if info else None,'requests':info.get('requests') if info else None}
+        return {"running":cloud.nginx_running(),"nodes":nodes,"provider":"nginx"}
     response=local_json(PROXY_PORT,"/__manager/status",config['proxy_token'])
     if response and response.get("kind")=="rag-local-proxy":
         return {"running":True,"nodes":response["nodes"],"provider":"local"}
@@ -223,6 +280,12 @@ def set_routing(node,*,enabled=None,weight=None):
             raise OperationError("다른 정상 서버가 없어 마지막 서버의 트래픽을 제외하지 않았습니다.")
     elif not healthy(node):
         raise OperationError("서버의 정상 응답을 확인한 뒤 트래픽을 복귀하세요.")
+    if is_cloud(config):
+        candidate=json.loads(json.dumps(config));candidate['nodes'][node]=updated
+        try:cloud.apply_nginx(candidate)
+        except cloud.CloudError as exc:raise OperationError(str(exc)) from None
+        write_private('operations.json',candidate)
+        return
     config['nodes'][node]=updated
     write_private('operations.json',config)
     if config['load_balancer']=='local' and proxy_status()['running']:
@@ -234,6 +297,18 @@ def drain(node):
     progress.update("excluding","새 요청을 다른 정상 서버로 보내고 있습니다.")
     if settings()['nodes'][node]['enabled']:
         set_routing(node,enabled=False)
+    if is_cloud():
+        # Nginx 에서 뺀 뒤, 그 서버가 처리 중인 요청 수(/__node/active)가 0 이 될 때까지 기다립니다.
+        limit=settings().get("drain_timeout_seconds",DEFAULT_DRAIN_TIMEOUT)
+        progress.update("waiting","처리 중인 요청이 끝나기를 기다리고 있습니다.",drain_limit_seconds=limit)
+        deadline=time.monotonic()+limit
+        while time.monotonic()<deadline:
+            info=node_json(node,'/__node/active')
+            if info is None:return            # 응답이 없으면 처리 중인 요청도 없음
+            progress.update(active_requests=info.get('active'))
+            if not info.get('active'):return
+            time.sleep(.5)
+        raise DrainDeferred("설정한 시간 안에 요청이 끝나지 않아 중지를 보류했습니다. 트래픽 제외 상태를 유지합니다.")
     balancer=proxy_status()
     if not balancer['running']:
         if listening(PROXY_PORT) and settings()['load_balancer']=='local':
@@ -274,6 +349,25 @@ def control(node,action,confirmation,weight=None):
         progress.finish('failed','작업을 완료하지 못했습니다. 실행 상태를 확인하세요.')
         raise OperationError('작업을 완료하지 못했습니다. 실행 상태를 확인하세요.') from None
 
+def setup_cloud(hosts,ssh_user,port=8000):
+    """클라우드 구성 등록: {'node1':'172.31.x.x','node2':...} 와 SSH 사용자. SSH·서비스 확인 → Nginx 적용 → 저장."""
+    if set(hosts)!=set(NODES):raise OperationError("node1·node2 주소를 모두 지정하세요.")
+    prepare_private_dir()
+    previous=read_private("operations.json") if (state_dir()/"operations.json").exists() else {}
+    old_nodes=previous.get('nodes',{}) if previous.get('provider')=='cloud' else {}
+    config={"provider":"cloud","load_balancer":"nginx","ssh_user":ssh_user,
+        "drain_timeout_seconds":previous.get('drain_timeout_seconds',DEFAULT_DRAIN_TIMEOUT),
+        "nodes":{node:{"host":hosts[node],"port":port,"enabled":old_nodes.get(node,{}).get('enabled',True),
+                       "weight":old_nodes.get(node,{}).get('weight',50)} for node in NODES}}
+    try:
+        cloud.validate(config,NODES)
+        for node in NODES:cloud.check_node(config,node)
+        cloud.apply_nginx(config)
+    except cloud.CloudError as exc:raise OperationError(str(exc)) from None
+    with CONFIG_LOCK:write_private("operations.json",config)
+    audit("cloud_setup")
+    return config
+
 def update_drain_timeout(seconds):
     if type(seconds) is not int or not MIN_DRAIN_TIMEOUT<=seconds<=MAX_DRAIN_TIMEOUT:
         raise OperationError('재시작 대기 시간은 15~120초의 정수로 입력하세요.')
@@ -298,8 +392,15 @@ def _control(node,action,confirmation,weight=None):
     with OPERATIONS_LOCK:
         try:
             if node=='proxy':
-                if action not in ('start','stop','restart') or settings()['load_balancer']!='local':
+                if action not in ('start','stop','restart') or settings()['load_balancer'] not in ('local','nginx'):
                     raise OperationError("분산기는 시작·중지·재시작만 지원합니다.")
+                if is_cloud():
+                    # Nginx 재시작은 처리 중인 연결을 끊지 않는 reload 로 합니다.
+                    progress.update('starting','Nginx 를 적용하고 있습니다.')
+                    try:cloud.nginx({'start':'start','stop':'stop','restart':'reload'}[action])
+                    except cloud.CloudError as exc:raise OperationError(str(exc)) from None
+                    audit(node+'_'+action)
+                    return {"ok":True,"message":"작업을 완료했습니다."}
                 # 분산기 자체 재시작은 순간적인 전체 접속 중단을 발생시킵니다.
                 if action in ('stop','restart'):
                     progress.update('stopping','분산기를 중지하고 있습니다.')
@@ -337,22 +438,24 @@ def operational_status():
     config=settings()
     balancer=proxy_status()
     nodes=[]
+    remote=is_cloud(config)
     for node,port in NODES.items():
         stats=balancer['nodes'].get(node,{})
         online=healthy(node)
-        managed=managed_process(node) is not None
-        item={"id":node,"name":"챗봇 서버 "+node[-1],"port":port,"healthy":online,"managed":managed,
+        controllable=managed(node)
+        address=f"{config['nodes'][node]['host']}:{config['nodes'][node]['port']}" if remote else f"127.0.0.1:{port}"
+        item={"id":node,"name":"챗봇 서버 "+node[-1],"port":port,"address":address,"healthy":online,"managed":controllable,
             **config['nodes'][node],"active":stats.get('active'),"requests":stats.get('requests'),
             }
         nodes.append(item)
-    return {"drain_timeout_seconds":config.get("drain_timeout_seconds",DEFAULT_DRAIN_TIMEOUT),"provider":config['provider'],"nodes":nodes,"load_balancer":{"running":balancer['running'],"provider":balancer['provider'],"port":PROXY_PORT,"managed":managed_process('proxy') is not None}}
+    return {"drain_timeout_seconds":config.get("drain_timeout_seconds",DEFAULT_DRAIN_TIMEOUT),"provider":config['provider'],"nodes":nodes,"load_balancer":{"running":balancer['running'],"provider":balancer['provider'],"port":80 if remote else PROXY_PORT,"managed":True if remote else managed_process('proxy') is not None}}
 
 STARTED = time.monotonic()
 
 def application_status():
     started=time.monotonic()
-    for port in NODES.values():
-        data=local_json(port,'/api/info')
+    for node in NODES:
+        data=node_json(node,'/api/info')
         if data is not None:
             return {'state':'ok','latency_ms':round((time.monotonic()-started)*1000),'search_mode':str(data.get('search_mode','—'))[:32]}
     return {'state':'unavailable'}
