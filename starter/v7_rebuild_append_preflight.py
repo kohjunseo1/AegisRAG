@@ -304,6 +304,18 @@ def self_test():
     except RuntimeError as e:require(str(e)=="F2_BATCH_OVERLAP","F2_BATCH_OVERLAP_TEST_ERROR")
     else:raise RuntimeError("F2_BATCH_DUPLICATE_ACCEPTED")
     emit("V7_F2_MULTI_BATCH_SELF_TEST_PASS")
+    deferred=record_rows(key,docs2,mapping2,[None],allow_deferred=True)
+    require(deferred_docs(deferred)=={"B"} and unseal(key,seal(key,deferred))==deferred,"F2_DEFERRED_SEAL")
+    mixed=records+deferred
+    require(validate_rows(key,mixed,joint_docs,{0:mapping[0],1:mapping2[0]},allow_deferred=True)==[[.7],None],"F2_DEFERRED_SCORE_ISOLATION")
+    for bad,code in ((deferred,"F2_DEFERRED_NOT_SCORED"),):
+        try:validate_rows(key,bad,docs2,mapping2)
+        except RuntimeError as e:require(str(e)==code,"F2_DEFERRED_DENY_CODE")
+        else:raise RuntimeError("F2_DEFERRED_AS_SCORE_ACCEPTED")
+    try:deferred_docs(deferred+[dict(deferred[0],probabilities=[.7])])
+    except RuntimeError as e:require(str(e)=="F2_DEFERRED_MIXED_DOCUMENT","F2_DEFERRED_MIXED_CODE")
+    else:raise RuntimeError("F2_DEFERRED_MIXED_ACCEPTED")
+    emit("V7_F2_DEFERRED_RECORD_SELF_TEST_PASS")
     bad=[dict(records[0],input_hmac="wrong")]
     try:validate_rows(key,bad,docs,mapping)
     except RuntimeError as e:require(str(e)=="F2_BASELINE_INPUT_DRIFT","F2_BASELINE_TEST_ERROR")
