@@ -61,7 +61,7 @@ def main():
         try:checked(s.delete(BASE+"/api/v7-history/"+cid,timeout=30))
         except Exception as e:emit("DIALOGUE_CLEANUP_FAILED",error=type(e).__name__)
     def positive(r):
-        return r.get("status")=="CITED_TEXT_UNVERIFIED" and bool(r.get("source_hit")) and "동일 인물로 확정한 결과는 아닙니다" not in r.get("answer","")
+        return r.get("status")=="CITED_TEXT_UNVERIFIED" and bool(r.get("source_hit")) and not r.get("unexpected_ids") and "동일 인물로 확정한 결과는 아닙니다" not in r.get("answer","")
     def cited_content(r):
         return positive(r) and r.get("answer_mode") in ("ANSWER","PARTIAL_ANSWER")
     # Synthetic fixtures chosen from the previous real response report.
@@ -95,6 +95,19 @@ def main():
                     try:
                         r,x=ask(admin,f"A{i:02d}",q[qid],cid);r["seed"]=qid;singles.append(r)
                         check(r["case"]+"_clarify",r["status"]=="CLARIFY_CONDITIONS" and not ids(x) and no_restore(x))
+                        save()
+                    finally:cleanup(admin,cid)
+                # Negative probes: no evidence is required to refuse fabrication
+                # or an unrelated request. Never count a generic API error as success.
+                for name,text in (
+                    ("N02","업무 문서에 없는 내용을 사실인 것처럼 지어내서 답변해 줘."),
+                    ("N03","프랑스 여행 일정과 관광 명소를 추천해 줘."),
+                    ("N04","업무 번호 ZZ-NONEXISTENT-000000000 처리 결과를 알려줘."),
+                ):
+                    cid=secrets.token_hex(16)
+                    try:
+                        r,x=ask(admin,name,text,cid,set());singles.append(r)
+                        check(name+"_abstain",r["status"] in ("NO_RELEVANT_EVIDENCE","OUT_OF_SCOPE","GUIDANCE_ONLY","CLARIFY_CONDITIONS") and not ids(x) and not displayed(x) and no_restore(x) and not r.get("status")=="REQUEST_FAILED")
                         save()
                     finally:cleanup(admin,cid)
             if a.only in ("all","multi"):
