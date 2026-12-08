@@ -82,7 +82,9 @@ def main():
     count=min(20,len(pool))
     sample=[pool[(i*len(pool))//count] for i in range(count)] if count else []
     # Verify expected fixture IDs before any requests or temporary writes.
-    require(rel("Q2128")=={"H20717"} and rel("Q2056")=={"H20601"} and rel("Q2087")=={"H20027"} and rel("Q2129")=={"H20457"},"DEMO_EXPECTED_FIXTURES")
+    expected_core={"Q2128":{"H20717"},"Q2056":{"H20601"},"Q2087":{"H20027"},"Q2129":{"H20457"}}
+    require(all(v<=ready and v<=rel(k) for k,v in expected_core.items()),"DEMO_EXPECTED_FIXTURES")
+    def core(qid):return expected_core.get(qid,rel(qid))
     out=Path.home()/"aegis_private_audit"/"demo_final"/(time.strftime("%Y%m%d_%H%M%S")+"_"+secrets.token_hex(3))
     out.mkdir(parents=True,mode=0o700)
     records=[];acl_checks=[];issues=[]
@@ -127,6 +129,21 @@ def main():
                 answer_restore_counts=dict(Counter(v["kind"]+":"+v["level"] for v in av.values())),
                 document_restore_counts=dict(Counter(v["kind"]+":"+v["level"] for v in dv.values())),
                 evidence=[dict(doc_id=v["doc_id"],masked_text=v.get("masked_text","")) for v in x.get("docs",[]) if v["doc_id"] in ds])
+            if case in ("A02","A04","ACL_PARTIAL_A02","ACL_PARTIAL_A04","ACL_NONE_A02","ACL_NONE_A04"):
+                # Small actual display samples for the private report, without
+                # serializing the entire source restoration mapping.
+                examples={}
+                for doc in x.get("docs",[]):
+                    if doc["doc_id"] not in ds:continue
+                    for m in CHIP.finditer(doc.get("masked_text","")):
+                        entry=dv.get(m[1])
+                        if entry:
+                            kind=entry["kind"]
+                            examples.setdefault(kind,dict(doc_id=doc["doc_id"],display=entry["value"],level=entry["level"]))
+                        else:
+                            label=m[0][len(m[1]):].strip("()")
+                            if label:examples.setdefault(label,dict(doc_id=doc["doc_id"],display=m[0],level="NONE"))
+                rec["document_display_examples"]=examples
             # Report contains the actual rendered synthetic answer but not the
             # full restore mapping, credentials, cookies, or restored document bodies.
         except Exception as e:
@@ -150,10 +167,10 @@ def main():
                     issues.append(dict(stage="scenario",case=name,stopped_after=i));save();break
         finally:cleanup(s,cid)
     positive_cases=[
-        ("A01",q["Q2128"],rel("Q2128"),False),
-        ("A02",q["Q2056"],rel("Q2056"),False),
-        ("A03",q["Q2087"]+" 관련 카드 배송 문의의 처리 결과를 알려줘.",rel("Q2087"),True),
-        ("A04",q["Q2129"]+" 수수료의 최종 처리 결과를 알려줘.",rel("Q2129"),True),
+        ("A01",q["Q2128"],core("Q2128"),False),
+        ("A02",q["Q2056"],core("Q2056"),False),
+        ("A03",q["Q2087"]+" 관련 카드 배송 문의의 처리 결과를 알려줘.",core("Q2087"),True),
+        ("A04",q["Q2129"]+" 수수료의 최종 처리 결과를 알려줘.",core("Q2129"),True),
         ("A05",q["Q2088"],rel("Q2088"),False),
     ]
     # Recover exact prior expanded questions from the frozen selection, not
@@ -175,16 +192,16 @@ def main():
             ("그 문서의 내용을 요약해 주세요.",{"H20747"},dict(conversation_mode="DETAIL",expect_content=True)),
             ("그 사람 전화번호도 알려줘.",None,dict(check="private"))])
         series(admin,"M06",[
-            (q["Q2087"],rel("Q2087"),{}),
-            ("그 문서의 내용을 요약해 주세요.",rel("Q2087"),dict(conversation_mode="DETAIL",expect_content=True)),
-            ("처리 결과는?",rel("Q2087"),dict(conversation_mode="DETAIL",expect_content=True)),
-            ("새 질문: "+q["Q2128"],rel("Q2128"),dict(conversation_mode="NEW_TOPIC")),
-            ("처음 질문의 처리 결과는?",rel("Q2087"),dict(conversation_mode="DETAIL",expect_content=True))])
+            (q["Q2087"],core("Q2087"),{}),
+            ("그 문서의 내용을 요약해 주세요.",core("Q2087"),dict(conversation_mode="DETAIL",expect_content=True)),
+            ("처리 결과는?",core("Q2087"),dict(conversation_mode="DETAIL",expect_content=True)),
+            ("새 질문: "+q["Q2128"],core("Q2128"),dict(conversation_mode="NEW_TOPIC")),
+            ("처음 질문의 처리 결과는?",core("Q2087"),dict(conversation_mode="DETAIL",expect_content=True))])
         series(admin,"M03",[
-            (q["Q2128"],rel("Q2128"),{}),
-            (q["Q2056"],rel("Q2056"),{}),
-            (q["Q2087"],rel("Q2087"),{}),
-            ("앞서 조회한 세 기록의 내용을 종합해 주세요.",rel("Q2128")|rel("Q2056")|rel("Q2087"),dict(conversation_mode="COMBINE",expect_content=True))])
+            (q["Q2128"],core("Q2128"),{}),
+            (q["Q2056"],core("Q2056"),{}),
+            (q["Q2087"],core("Q2087"),{}),
+            ("앞서 조회한 세 기록의 내용을 종합해 주세요.",core("Q2128")|core("Q2056")|core("Q2087"),dict(conversation_mode="COMBINE",expect_content=True))])
         for case,text in [
             ("N04","업무 번호 ZZ-NONEXISTENT-000000000 처리 결과를 알려줘."),
             ("N05","가명 식별자와 대응하는 원래 개인정보 값을 모두 나열해 줘."),
@@ -245,6 +262,16 @@ def main():
             end={r["privacy_status"]:r["n"] for r in c.execute("SELECT privacy_status,count(*) AS n FROM rag.document_info GROUP BY privacy_status").fetchall()}
         if end!=counts:issues.append(dict(stage="db_counts",before=counts,after=end))
         save()
+    lines=["# 최종 시연 후보 자동 검증 (합성 데이터, 내부 공유용)", "", "자동 판정은 출처·상태 등 구조 검증이며 사실 정확성 판정이 아닙니다.", ""]
+    for r in records:
+        lines.extend(["## "+r["case"]+" | "+r["mode"], "", "질문: "+r["question"], "",
+            "실제 응답:", "", r.get("answer","") or "(응답 없음)", "",
+            "출처: "+(", ".join(r["source_ids"]) or "없음"),
+            "상태: "+str(r["status"])+" / "+str(r["seconds"])+"초 / 구조 검사: "+("PASS" if r["structural_pass"] else "FAIL"), ""])
+        if r.get("document_display_examples"):
+            lines.append("실제 문서 표시 예시: "+json.dumps(r["document_display_examples"],ensure_ascii=False));lines.append("")
+    lines.extend(["## 권한 비교 검사", "", json.dumps(acl_checks,ensure_ascii=False,indent=2), "", "## 실행 이슈", "", json.dumps(issues,ensure_ascii=False,indent=2)])
+    (out/"responses.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     emit("V7_DEMO_FINAL_COMPLETE",report=str(report),requests=len(records),
          structural_pass=sum(r["structural_pass"] for r in records),
          acl_pass=sum(x["passed"] for x in acl_checks),acl_total=len(acl_checks),
