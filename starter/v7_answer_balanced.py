@@ -203,12 +203,33 @@ def bind_query_identifiers(text,docs,payload):
     return text,set(A.ALIAS.findall(text))&set(direct.values())
 
 
+def record_scoped_display_allowed(payload,docs):
+    """A cited occurrence in one refined record is not a global identity claim.
+    This exception does not bind query aliases, expand retrieval or grant ACL.
+    """
+    if (payload.get("identity_state")!="AMBIGUOUS_OR_PENDING_NAME"
+            or payload.get("record_scope") is not True
+            or payload.get("comparison_topics") or len(docs)!=1
+            or docs[0].get("partial_condition")):
+        return False
+    d=docs[0]
+    people={q["alias"] for q in payload.get("query_placeholders",[]) if q["label"]=="person"}
+    if not people:return False
+    matches=exact_matches(d,people)
+    groups={m.get("group") for m in matches}
+    if {m["query_alias"] for m in matches}!=people or len(groups)!=1 or None in groups:return False
+    # Require the exact matched occurrence to belong to the same source group.
+    return all(any(m["occurrence"] in g["mentions"] and m["group"]==g.get("group")
+                   for g in d["local_person_groups"]) for m in matches)
+
+
 def cited_answer_aliases(text,docs,payload):
     """Display eligibility, not ownership inference or a permission grant.
     The projected evidence contains only permitted source occurrences for
     generation. Never recover aliases from omitted rows, a raw query, or
     provisional/ambiguous evidence. Actual release is independently audited."""
-    if payload["identity_state"] in AMBIGUOUS+("DEFERRED","AMBIGUOUS_PARTIAL_NAME","INVALID_QUERY","NO_RELEVANT_EVIDENCE"):
+    if (payload["identity_state"] in AMBIGUOUS+("DEFERRED","AMBIGUOUS_PARTIAL_NAME","INVALID_QUERY","NO_RELEVANT_EVIDENCE")
+            and not record_scoped_display_allowed(payload,docs)):
         return set()
     from .v7_restore import KINDS
     supported=set()
@@ -499,6 +520,27 @@ def self_test():
             and not checked["suppress_answer_restore"],"BALANCED_CITED_FIELDS_FULL_VALIDATION")
     # A source-local name does not need a title, nor to be the query target.
     require("[[P2]]" in checked["answer"] and "[[A1]]" in checked["answer"],"BALANCED_CITED_CONTACT_NAME")
+    # Refined single-record facts may quote an exact source alias even
+    # while cross-document identity remains unresolved.
+    card_doc=dict(d,text="수신: [[P1]]\n대상 카드: [[A1]]\n처리: 취소 예정",
+        matching_occurrences=[dict(query_alias="[[Q1]]",occurrence="[[P1]]",match="EXACT_NAME_TOKEN",line_number=1,group="G1")],
+        local_person_groups=[dict(group="G1",mentions=["[[P1]]"])],
+        attributes=[dict(alias="[[A1]]",label="card_number")])
+    refined=dict(p,identity_state="AMBIGUOUS_OR_PENDING_NAME",record_scope=True,documents=[card_doc])
+    card_answer="대상 카드는 [[A1]]이며 취소 예정입니다."
+    obj=dict(kind="ANSWER",answer=card_answer,source_ids=["D1"])
+    v=validate(obj,refined,CleanDetector())
+    require(v["answer"]==card_answer and v["answer_restore_aliases"]==["[[A1]]"]
+            and not v["suppress_answer_restore"],"BALANCED_REFINED_RECORD_ALIAS")
+    require(not bind_query_identifiers("[[Q1]]",[card_doc],refined)[1],"BALANCED_REFINED_NO_QUERY_IDENTITY")
+    for bad in (dict(refined,record_scope=False),dict(refined,identity_state="MULTI_SUBJECT"),
+                dict(refined,comparison_topics=[{}]),dict(refined,identity_state="AMBIGUOUS_OR_UNOWNED_ANCHOR")):
+        require(not cited_answer_aliases(card_answer,[card_doc],bad),"BALANCED_REFINED_SCOPE_DENIED")
+    require(not cited_answer_aliases(card_answer,[card_doc,card_doc],refined),"BALANCED_REFINED_MULTI_RECORD_DENIED")
+    require(not cited_answer_aliases(card_answer,[dict(card_doc,partial_condition=True)],refined),"BALANCED_REFINED_PARTIAL_DENIED")
+    require(not cited_answer_aliases(card_answer,[dict(card_doc,matching_occurrences=[])],refined),"BALANCED_REFINED_MISSING_TARGET")
+    require(not cited_answer_aliases("[[A9]]",[card_doc],refined),"BALANCED_REFINED_UNKNOWN_ALIAS")
+    emit("V7_BALANCED_REFINED_RECORD_RESTORE_SELF_TEST_PASS")
     emit("V7_BALANCED_CITED_RESTORE_SELF_TEST_PASS")
     require(numeric_atoms("1,200만 원")==numeric_atoms("1200만 원"),"BALANCED_NUM_TEST")
     require(numeric_atoms("2026년 01월 03일")==numeric_atoms("2026년 1월 3일"),"BALANCED_DATE_TEST")

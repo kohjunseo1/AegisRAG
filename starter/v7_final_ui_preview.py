@@ -375,6 +375,17 @@ def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False,admin_
     released={};tokens=set();docs=set()
     if not document_view and out.get("suppress_answer_restore"):return released,tokens,docs
     evidence=set(out["display_source_ids"])
+    record_display=False
+    if not document_view and payload["identity_state"]=="AMBIGUOUS_OR_PENDING_NAME":
+        from .v7_answer_balanced import record_scoped_display_allowed
+        cited=set(out.get("source_ids",[]))
+        selected=[d for d in payload["documents"] if d["document_id"] in cited]
+        # Only validated source aliases, never candidate-only documents,
+        # excerpt-only results, or a guessed query-to-person binding.
+        record_display=(out.get("status")=="CITED_TEXT_UNVERIFIED"
+                        and len(cited)==1 and evidence==cited
+                        and bool(out.get("answer_restore_aliases"))
+                        and record_scoped_display_allowed(payload,selected))
     for d in payload["documents"]:
         did=d["document_id"]
         require(did in rt["allowed"],"RESTORE_DOC_SCOPE")
@@ -386,7 +397,7 @@ def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False,admin_
         require(ALIAS.sub(lambda m:source[m.group()],d["text"])==masked,"RESTORE_OCCURRENCE_TEXT")
         # Document text is an independently authorized record, not a claim
         # that every displayed record belongs to the requested person.
-        if not document_view and payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED"):
+        if not document_view and payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") and not record_display:
             continue
         for alias,token in source.items():
             if not document_view and "answer_restore_aliases" in out and alias not in out["answer_restore_aliases"]:continue
@@ -693,6 +704,27 @@ def self_test():
     vals,tokens,docs=restoration_plan(fixture,ambiguous,o,bindings,partial_levels,document_view=True)
     require(vals["[D1_P1]"]["value"]=="가*민" and vals["[D1_V1]"]["value"]=="010-****-5678" and docs=={"D"} and tokens=={pt,at},"RESTORE_AMBIGUOUS_DOC_ONLY")
     require(not restoration_plan(fixture,ambiguous,o,bindings,partial_levels)[0],"RESTORE_AMBIGUOUS_ANSWER_DENIED")
+    # Match generation's refined-record exception without granting a
+    # permission, changing identity state, or allowing unbound query aliases.
+    record_doc=dict(rp["documents"][0],
+        matching_occurrences=[dict(query_alias="[[Q1]]",occurrence="[[P1]]",match="EXACT_NAME_TOKEN",line_number=1,group="G1")],
+        local_person_groups=[dict(group="G1",mentions=["[[P1]]"])])
+    refined=dict(ambiguous,record_scope=True,documents=[record_doc])
+    card_token,card_norm=make_hmac_token(key,"card_number","4111111111111111")
+    record_doc=dict(record_doc,text="[[P1]] 대상 카드 [[A1]]",attributes=[dict(alias="[[A1]]",label="card_number")])
+    refined=dict(refined,documents=[record_doc])
+    card_rt=dict(fixture,mapping={pt:("person",pn),card_token:("card_number",card_norm)},
+                 corpus=SimpleNamespace(text={"D":pt+" 대상 카드 "+card_token}))
+    card_out=dict(o,answer="대상 카드 [[A1]]",answer_restore_aliases=["[[A1]]"],suppress_answer_restore=False)
+    card_bindings={};render(refined,card_out,{},local_bindings=card_bindings)
+    for policy,admin,expected in (({"card":"FULL"},True,card_norm),({"card":"PARTIAL"},False,"****-****-****-1111"),({},False,None)):
+        released=restoration_plan(card_rt,refined,card_out,card_bindings,policy,admin_full=admin)[0]
+        require((released.get("[D1_V1]") or {}).get("value")==expected and "[D1_P1]" not in released,"RESTORE_REFINED_CARD_POLICY")
+    for denied in (dict(refined,record_scope=False),dict(refined,identity_state="MULTI_SUBJECT"),
+                   dict(refined,documents=[dict(record_doc,partial_condition=True)]),
+                   dict(refined,documents=[dict(record_doc,matching_occurrences=[])])):
+        require(not restoration_plan(card_rt,denied,card_out,card_bindings,{"card":"FULL"},admin_full=True)[0],"RESTORE_REFINED_DENY")
+    emit("V7_REFINED_RECORD_ACL_SELF_TEST_PASS")
     candidate=dict(o,display_source_ids=[])
     require(not restoration_plan(fixture,rp,candidate,bindings,partial_levels)[0],"RESTORE_CANDIDATE_ANSWER_DENIED")
     require(restoration_plan(fixture,rp,candidate,bindings,partial_levels,document_view=True)[0]==vals,"RESTORE_CANDIDATE_DOC_ALLOWED")
