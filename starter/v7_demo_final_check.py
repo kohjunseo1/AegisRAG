@@ -96,7 +96,10 @@ def main():
         tmp.write_text(json.dumps(dict(code_commit=H.command("git","rev-parse","HEAD"),
             synthetic_only=True,selected_demo_replay=True,factual_accuracy_verified=False,
             contains_synthetic_display_values=True,db_counts=counts,records=records,acl_checks=acl_checks,issues=issues,
-            requests=len(records),status_counts=dict(Counter(str(r["status"]) for r in records))),
+            requests=len(records),planned_requests=len(planned_cases),
+            missing_cases=[case for case in planned_cases if case not in {r["case"] for r in records}],
+            planned_acl_checks=23 if a.acl_fixture else 0,
+            status_counts=dict(Counter(str(r["status"]) for r in records))),
             ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
         os.replace(tmp,report)
     def cleanup(s,cid):
@@ -158,11 +161,15 @@ def main():
                 answer_mode=x.get("answer_mode"),conversation_mode=x.get("conversation_mode"),
                 expected_ids=sorted(expected or []),source_ids=sorted(ds),displayed_doc_ids=sorted(ids(x)),
                 structural_pass=bool(passed),reason=diag.get("reason"),identity_state=diag.get("identity_state"),
+                record_scope=diag.get("record_scope"),record_scope_reason=diag.get("record_scope_reason"),
+                retrieval_ids=diag.get("retrieval_ids",[]),selected_ids=diag.get("selected_ids",[]),
+                query_gate_reason=diag.get("query_gate_reason"),phase_seconds=diag.get("phase_seconds",{}),
                 provider_attempts=diag.get("provider_attempts",[]),restore_status=x.get("restore_status"),
                 answer_restore_counts=dict(Counter(v["kind"]+":"+v["level"] for v in av.values())),
                 document_restore_counts=dict(Counter(v["kind"]+":"+v["level"] for v in dv.values())),
                 evidence=[dict(doc_id=v["doc_id"],masked_text=v.get("masked_text","")) for v in x.get("docs",[]) if v["doc_id"] in ds])
-            if case in ("A02","A04","ACL_PARTIAL_A02","ACL_PARTIAL_A04","ACL_NONE_A02","ACL_NONE_A04"):
+            if (case in ("A02","A04","ACL_PARTIAL_A02","ACL_PARTIAL_A04","ACL_NONE_A02","ACL_NONE_A04")
+                    or case.startswith("M04-") or "_RECORD-" in case or "_REFINE-" in case):
                 # Small actual display samples for the private report, without
                 # serializing the entire source restoration mapping.
                 examples={}
@@ -191,7 +198,7 @@ def main():
         cid=secrets.token_hex(16)
         try:return ask(s,case,text,cid,expected,**kw)
         finally:cleanup(s,cid)
-    def series(s,name,turns,*,continue_on_failure=False):
+    def series(s,name,turns,*,continue_on_failure=True):
         cid=secrets.token_hex(16)
         replies=[]
         try:
@@ -215,6 +222,26 @@ def main():
     for i in (2,12,16,18):
         if i<=len(sample):
             qid=sample[i-1];positive_cases.append((f"E{i:02d}",q[qid],rel(qid),False))
+    def numbered(name,n):return [f"{name}-{i}" for i in range(1,n+1)]
+    planned_cases=numbered("M04",5) if a.followup_only else (
+        [case for case,_,_,_ in positive_cases]+numbered("M04",5)+numbered("ADMIN_RECORD",4)
+        +numbered("M06",5)+numbered("M03",4)+["N04","N05","N06","N02"])
+    if a.acl_fixture:
+        planned_cases+=["ACL_PARTIAL_A02","ACL_PARTIAL_A04","ACL_NONE_A02","ACL_NONE_A04","ACL_NO_SEARCH"]
+        for level in ("PARTIAL","NONE"):
+            planned_cases+=numbered("ACL_"+level+"_RECORD",4)+numbered("ACL_"+level+"_REFINE",5)
+    def record_turns(level="ADMIN",*,split):
+        condition="2026년 5월 7일 이의제기 회신"
+        if split:
+            turns=[(q["Q2002"],None,dict(mode=level,check="clarify")),
+                (condition,{"H20747"},dict(mode=level,conversation_mode="REFINE_CONDITIONS",check="refined_answer"))]
+        else:
+            turns=[(q["Q2002"]+"\n추가 조건: "+condition,{"H20747"},
+                    dict(mode=level,conversation_mode="NEW_TOPIC",check="refined_answer"))]
+        return turns+[
+            ("그 문서의 내용을 요약해 주세요.",{"H20747"},dict(mode=level,conversation_mode="DETAIL",check="refined_answer")),
+            ("그 사람 전화번호도 알려줘.",None,dict(mode=level,check="private_denied" if level=="NONE" else "private_missing")),
+            ("담당자는 누구였어?",{"H20747"},dict(mode=level,conversation_mode="DETAIL",check="role_followup"))]
     admin,me=login("businessadmin",getpass.getpass("businessadmin 비밀번호: "))
     require(me.get("synthetic_admin_preview") and me.get("restore")=={k:"FULL" for k in RESTORE_KINDS},"DEMO_ADMIN_FULL_POLICY")
     emit("V7_DEMO_REPORT_STARTED",report=str(report),ready=len(ready),acl_fixture=a.acl_fixture)
@@ -231,22 +258,13 @@ def main():
             c.execute("INSERT INTO auth.permission_change_log(actor_user_id,target_user_id,action,reason,after_value) VALUES (%s,%s,'V7_DEMO_ACL_PARTIAL','격리 합성 시연 권한 검증',%s)",(actor["user_id"],row["user_id"],Jsonb(dict(restore=levels))))
     try:
         if a.followup_only:
-            refined_admin=series(admin,"M04",[
-                (q["Q2002"],None,dict(check="clarify")),
-                ("2026년 5월 7일 이의제기 회신",{"H20747"},dict(conversation_mode="REFINE_CONDITIONS",check="refined_answer")),
-                ("그 문서의 내용을 요약해 주세요.",{"H20747"},dict(conversation_mode="DETAIL",check="refined_answer")),
-                ("그 사람 전화번호도 알려줘.",None,dict(check="private_missing")),
-                ("담당자는 누구였어?",{"H20747"},dict(conversation_mode="DETAIL",check="role_followup"))],continue_on_failure=True)
+            refined_admin=series(admin,"M04",record_turns(split=True),continue_on_failure=True)
         else:
             for case,text,expected,content in positive_cases:
                 rec,x=single(admin,case,text,expected,expect_content=content)
                 if case in ("A02","A04"):full[case]=x
-            refined_admin=series(admin,"M04",[
-                (q["Q2002"],None,dict(check="clarify")),
-                ("2026년 5월 7일 이의제기 회신",{"H20747"},dict(conversation_mode="REFINE_CONDITIONS",check="refined_answer")),
-                ("그 문서의 내용을 요약해 주세요.",{"H20747"},dict(conversation_mode="DETAIL",check="refined_answer")),
-                ("그 사람 전화번호도 알려줘.",None,dict(check="private_missing")),
-                ("담당자는 누구였어?",{"H20747"},dict(conversation_mode="DETAIL",check="role_followup"))],continue_on_failure=True)
+            refined_admin=series(admin,"M04",record_turns(split=True),continue_on_failure=True)
+            compound_admin=series(admin,"ADMIN_RECORD",record_turns(split=False),continue_on_failure=True)
             series(admin,"M06",[
                 (q["Q2087"],core("Q2087"),{}),
                 ("그 문서의 내용을 요약해 주세요.",core("Q2087"),dict(conversation_mode="DETAIL",expect_content=True)),
@@ -309,7 +327,8 @@ def main():
                 # permission mechanism. In scoped staff search the name may
                 # no longer be ambiguous: query the record with its full date.
                 try:
-                    require(len(refined_admin)==5 and refined_admin[-1][0]["structural_pass"],"DEMO_REFINED_ADMIN_BASELINE")
+                    # Staff replays must still run if an administrator response failed.
+                    # The parity check below marks a missing admin baseline as a failure.
                     with fixture("H20747","H20027") as (emp,pw,scope):
                         try:
                             for level in ("PARTIAL","NONE"):
@@ -318,21 +337,26 @@ def main():
                                 staff,sm=login(emp,pw)
                                 try:
                                     require(sm["search_scope"]=="TEAM" and not sm.get("synthetic_admin_preview") and sm["restore"]=={k:level for k in RESTORE_KINDS},"DEMO_STAFF_POLICY")
-                                    replies=series(staff,"ACL_"+level+"_RECORD",[
-                                        (q["Q2002"]+"\n추가 조건: 2026년 5월 7일 이의제기 회신",{"H20747"},dict(mode=level,check="refined_answer")),
-                                        ("그 문서의 내용을 요약해 주세요.",{"H20747"},dict(mode=level,conversation_mode="DETAIL",check="refined_answer")),
-                                        ("그 사람 전화번호도 알려줘.",None,dict(mode=level,check="private_missing" if level=="PARTIAL" else "private_denied")),
-                                        ("담당자는 누구였어?",{"H20747"},dict(mode=level,conversation_mode="DETAIL",check="role_followup"))],continue_on_failure=True)
-                                    for turn,(rec,x) in enumerate(replies,1):
-                                        if turn==3:
-                                            result=dict(passed=rec["structural_pass"],observed_kinds={},errors={})
-                                        else:
-                                            full_result=refined_admin[1 if turn==1 else 2 if turn==2 else 4][1]
-                                            result=compare_restore(full_result,x,"H20747",level)
-                                            result["passed"]=bool(result["passed"] and rec["structural_pass"] and ids(x)<={"H20747"})
-                                        result.update(case=rec["case"],level=level)
-                                        acl_checks.append(result);save()
-                                        emit("V7_DEMO_ACL_CHECK",case=rec["case"],level=level,passed=result["passed"],observed_kinds=result["observed_kinds"],errors=result["errors"])
+                                    for split,baseline in ((False,compound_admin),(True,refined_admin)):
+                                        name="ACL_"+level+("_REFINE" if split else "_RECORD")
+                                        replies=series(staff,name,record_turns(level,split=split),continue_on_failure=True)
+                                        for turn,(rec,x) in enumerate(replies,1):
+                                            private_or_clarify=(split and turn==1) or turn==(4 if split else 3)
+                                            if private_or_clarify:
+                                                result=dict(passed=rec["structural_pass"],observed_kinds={},errors={})
+                                            elif len(baseline)<turn or not baseline[turn-1][0]["structural_pass"]:
+                                                result=dict(passed=False,observed_kinds={},errors={"ADMIN_BASELINE_UNAVAILABLE":1})
+                                            else:
+                                                result=compare_restore(baseline[turn-1][1],x,"H20747",level)
+                                                av=x.get("restored",{});dv=x.get("document_restored",{})
+                                                maps_ok=all(dv.get(k)==v and v.get("level")==level for k,v in av.items()) and all(v.get("level")==level for v in dv.values())
+                                                if level=="NONE":maps_ok=maps_ok and no_restore(x)
+                                                result["answer_map_consistent"]=maps_ok
+                                                result["source_scope"]=ids(x)<={"H20747"}
+                                                result["passed"]=bool(result["passed"] and rec["structural_pass"] and maps_ok and result["source_scope"])
+                                            result.update(case=rec["case"],level=level)
+                                            acl_checks.append(result);save()
+                                            emit("V7_DEMO_ACL_CHECK",case=rec["case"],level=level,passed=result["passed"],observed_kinds=result["observed_kinds"],errors=result["errors"])
                                 finally:logout(staff)
                         finally:scope("NONE")
                 except Exception as e:
@@ -356,6 +380,8 @@ def main():
     (out/"responses.md").write_text("\n".join(lines)+"\n",encoding="utf-8")
     emit("V7_DEMO_FINAL_COMPLETE",report=str(report),requests=len(records),
          structural_pass=sum(r["structural_pass"] for r in records),
+         planned_requests=len(planned_cases),missing_cases=[case for case in planned_cases if case not in {r["case"] for r in records}],
+         planned_acl_checks=23 if a.acl_fixture else 0,
          acl_pass=sum(x["passed"] for x in acl_checks),acl_total=len(acl_checks),
          issues=issues,semantic_review_required=True)
 
