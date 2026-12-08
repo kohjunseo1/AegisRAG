@@ -208,6 +208,9 @@ def check_key(key, confirm):
 
 
 def start_build(source, key=None, confirm=None):
+    # The original builder invokes V6 ingestion and dictionary reconstruction.
+    # Do not let the UI prepare an incompatible version behind V7.
+    raise DataVersionUIError("V7 최초 적재 및 운영 데이터 버전 연결을 먼저 검증해야 합니다.")
     if source == "generate":
         key = secrets.token_urlsafe(48)
     elif source == "input":
@@ -256,6 +259,7 @@ def _source_args():
 
 
 def _run_build(version, key):
+    raise DataVersionUIError("V7 운영 적재 연결 미검증: V6 적재 실행 차단")
     dv = _dv()
     try:
         ingest_src, pid_src = _source_args()
@@ -285,6 +289,7 @@ def _run_build(version, key):
 
 # ---------------------------------------------------------------- 서버별 전환
 def switch(node, version):
+    raise DataVersionUIError("V7 운영 데이터 버전 연결 미검증: 서버 전환 차단")
     from .operations import NODES, control, OperationError, managed, is_cloud, settings
     if node not in NODES:
         raise DataVersionUIError("등록되지 않은 서버입니다.")
@@ -343,6 +348,7 @@ def _all_nodes_on(version):
 
 def promote(version):
     """두 서버가 모두 이 버전일 때 .env 의 HMAC_KEY·DATA_VERSION 을 이 버전으로 바꿉니다(이전 .env 는 비공개 폴더에 보관)."""
+    raise DataVersionUIError("V7 운영 데이터 버전 연결 미검증: 활성화 차단")
     if not _all_nodes_on(version):
         raise DataVersionUIError("두 서버가 모두 이 버전으로 실행 중일 때만 기본값으로 저장할 수 있습니다.")
     key = _keys().get(version)
