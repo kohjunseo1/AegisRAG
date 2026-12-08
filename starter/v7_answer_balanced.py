@@ -10,6 +10,7 @@ import os
 from . import v7_answer_safe_final_lab as A
 from .v7_answer_v4 import social,empty
 from .v7_grounded_response import is_record_row
+from .v7_conversation import ROLE_DETAIL
 from .v7_answer_replay import sanitize_again, SECRET
 from .v7_ui_preview import contains_config_secret
 from .v7_ranking import require,emit
@@ -43,7 +44,8 @@ CONTENT_RE=re.compile(r"(?:내용|세부\s*사항|상세\s*정보)\s*(?:을|를)
 LIST_ONLY_RE=re.compile(r"(?:문서|자료|파일|기록)?\s*(?:목록|리스트)\s*(?:을|를|만)?\s*(?:요약|종합|비교|정리|알려|보여)")
 def content_requested(payload):
     if payload.get("comparison_topics"):return True
-    question=payload["question"].rsplit("\n현재 질문: ",1)[-1]
+    question=payload["question"].rsplit("\n현재 질문: ",1)[-1].split("\n현재 질문에만 답하세요.",1)[0].strip()
+    if ROLE_DETAIL.fullmatch(question.strip()):return True
     if CONTENT_RE.search(question):return True
     if SYNTHESIS_RE.search(question) and not LIST_ONLY_RE.search(question):return True
     # An explicit fact request after a lookup takes precedence over the list.
@@ -53,6 +55,35 @@ def content_requested(payload):
 
 CONTENT_INSTRUCTION="""
 For this explicit content request, a title list or document count alone does not answer the question. Select evidence matching the requested conditions, then give the actual requested content. Start with the answer, organize common findings together and separate meaningful document-specific differences. For a per-document request, distinguish the records using existing titles or dates. Use concise Korean sentences or bullets. Report requests/plans as such, not completed actions. Do not calculate unrequested totals or repeat unnecessary contact details or names. For any necessary personal field, copy the exact cited source occurrence alias, preserving its role and context; the application handles display permissions. Cite only the documents actually used. For every distinct fact, include its actual supporting document ID in source_ids. If all requested facts are recorded, use ANSWER, not PARTIAL_ANSWER. Omit unrequested personal-data fields entirely. If evidence is absent or identity/conditions genuinely cannot be resolved, use the existing no-evidence or clarification option."""
+def record_role_answer(payload):
+    """Exact labeled source occurrence, not inferred identity or ownership."""
+    focus=payload["question"].rsplit("\n현재 질문: ",1)[-1].split("\n현재 질문에만 답하세요.",1)[0].strip()
+    m=ROLE_DETAIL.fullmatch(focus)
+    if not m or len(payload["documents"])!=1:return None
+    d=payload["documents"][0]
+    if d.get("partial_condition"):return None
+    role=re.sub(r"\s+","",m["role"])
+    labels={"담당자":("담당","담당자","담당직원","처리담당자"),
+            "담당직원":("담당","담당자","담당직원","처리담당자"),
+            "처리담당자":("처리","처리자","처리담당자","담당"),
+            "처리자":("처리","처리자","처리담당자"),
+            "승인자":("승인","승인자","승인담당자"),
+            "승인담당자":("승인","승인자","승인담당자"),
+            "심사역":("심사역","심사담당자"),"신청인":("신청인",),"대리인":("대리인",)}
+    if role not in labels:return None
+    people={p for g in d["local_person_groups"] for p in g["mentions"]}
+    found=set()
+    for line in d["text"].splitlines():
+        match=re.match(r"^\s*(?:[-*]\s*)?([^:：]{1,24})\s*[:：]\s*(\[\[P\d+\]\])(?=$|[\s,|(/])",line)
+        if not match or re.sub(r"\s+","",match[1]) not in labels[role]:continue
+        # Never select one of several persons in the same labeled field.
+        if set(A.ALIAS.findall(line))&people!={match[2]}:return None
+        if match[2] in people:found.add(match[2])
+    if len(found)!=1:return None
+    return dict(kind="ANSWER",answer="해당 문서의 "+m["role"]+"는 "+next(iter(found))+"입니다.",
+                source_ids=[d["document_id"]])
+
+
 def schema_for(payload):
     if not content_requested(payload):return SCHEMA
     # Same structure and all safety/abstention choices, without a list-only
@@ -420,6 +451,15 @@ def run(payload,aliases,call,detector,*,review=None,repair_only=False):
     meta["reference_filtered_ids"]=[d["document_id"] for d in scoped["documents"]]
     if nrefs and not scoped["documents"]:
         return finish(dict(empty("NO_RELEVANT_EVIDENCE","조회된 업무 문서에서 입력하신 식별번호와 일치하는 기록을 확인하지 못했습니다.","EXACT_REFERENCE_NOT_FOUND","NO_EVIDENCE"),model_shape=meta))
+    role=record_role_answer(scoped)
+    if role is not None:
+        try:
+            checked=validate(role,scoped,detector)
+            if checked["status"]=="CITED_TEXT_UNVERIFIED" and checked.get("answer_restore_aliases"):
+                return finish(dict(checked,model_shape=dict(meta,local_role_lookup=True)))
+        except RuntimeError:
+            # Normal provider path still uses the same evidence validator.
+            pass
     if call is None:
         return finish(empty("ANSWER_UNAVAILABLE","현재 자동 답변 서비스를 이용할 수 없습니다.","OFFLINE_ONLY"))
     reason=None
@@ -540,6 +580,18 @@ def self_test():
     require(not cited_answer_aliases(card_answer,[dict(card_doc,partial_condition=True)],refined),"BALANCED_REFINED_PARTIAL_DENIED")
     require(not cited_answer_aliases(card_answer,[dict(card_doc,matching_occurrences=[])],refined),"BALANCED_REFINED_MISSING_TARGET")
     require(not cited_answer_aliases("[[A9]]",[card_doc],refined),"BALANCED_REFINED_UNKNOWN_ALIAS")
+    role_doc=dict(card_doc,text=card_doc["text"]+"\n담당: [[P2]] 차장 (내선 2025)\n승인: [[P3]] 팀장",
+        local_person_groups=card_doc["local_person_groups"]+[dict(group="G2",mentions=["[[P2]]"]),dict(group="G3",mentions=["[[P3]]"])])
+    focus=dict(refined,question="이전 조회 조건: [[Q1]] 결과\n현재 질문: 담당자는 누구였어?\n현재 질문에만 답하세요.",documents=[role_doc])
+    require(content_requested(focus),"BALANCED_ROLE_CONTENT")
+    role_obj=record_role_answer(focus)
+    require(role_obj["answer"]=="해당 문서의 담당자는 [[P2]]입니다.","BALANCED_LOCAL_ROLE")
+    role_checked=validate(role_obj,focus,CleanDetector())
+    require(role_checked["answer_restore_aliases"]==["[[P2]]"],"BALANCED_LOCAL_ROLE_RESTORE")
+    require(record_role_answer(dict(focus,documents=[dict(role_doc,text=role_doc["text"]+"\n담당: [[P3]]")])) is None,"BALANCED_LOCAL_ROLE_AMBIGUITY")
+    require(record_role_answer(dict(focus,documents=[dict(role_doc,partial_condition=True)])) is None,"BALANCED_LOCAL_ROLE_PROVISIONAL")
+    require(record_role_answer(dict(focus,documents=[role_doc,role_doc])) is None,"BALANCED_LOCAL_ROLE_MULTI")
+    emit("V7_BALANCED_ROLE_FOLLOWUP_SELF_TEST_PASS")
     emit("V7_BALANCED_REFINED_RECORD_RESTORE_SELF_TEST_PASS")
     emit("V7_BALANCED_CITED_RESTORE_SELF_TEST_PASS")
     require(numeric_atoms("1,200만 원")==numeric_atoms("1200만 원"),"BALANCED_NUM_TEST")
