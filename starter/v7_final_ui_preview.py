@@ -463,7 +463,7 @@ def chat(request,text,conversation_id=None):
             from .v7_dialogue_v2 import comparison_request,build_comparison
             comparison=comparison_request(text,memory)
         if comparison is not None:
-            comparison_payload=build_comparison(memory,comparison,state["allowed"]) if comparison else None
+            comparison_payload=build_comparison(memory,comparison,state["allowed"],focus="비교" if "비교" in text else "종합") if comparison else None
             mode,effective,prior,topic_number="COMBINE" if comparison_payload else "COMBINE_UNAVAILABLE",text,None,None
         else:mode,effective,prior,topic_number=resolve_topic(text,memory,tuple(rt["corpus"].names))
         t=time.perf_counter()
