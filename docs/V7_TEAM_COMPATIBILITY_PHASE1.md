@@ -19,3 +19,9 @@ Personal validated package: 737b4b882de2f4e27ab2cfcb76f67c83f3fab845; team sourc
 3. Provision exact pinned Git objects (6dd90395376f70bac187912be183c285661ed541 and 693bc3190ebbbb7f156a986848628afa80c8aba2) and the two authorized Team4 cache files. A normal full clone of the personal repository with retained refs supplies the first two pins. Team deployment must explicitly provision them or package them without weakening the signed source contract. No training payload, model binary, HMAC key, raw document or restore map is committed.
 4. Remaining hard blockers: production ACTIVE version/schema and least-privilege integration, production (non-synthetic) authorization/restoration/provider gates, initial/append transaction on team schema, durable new document queue input, concurrent node refresh, sticky/shared history, key-bound GB artifact provisioning, and actual H1/H2 staging replay. Do not deploy this branch to a live DB or set synthetic flags on a public endpoint.
 5. Team-side profile must be verified before any changes to operational DB, two nodes, migrations, or authentication. No claim of E2E success from this commit.
+
+## Offline environment isolation
+
+Use `python -u tools/v7_team_offline_check.py` in the dedicated staging worktree without .env. The runner supplies a minimal environment, strips inherited personal demo flags and credentials, and gives config an inert loopback destination. It never invokes live DB verification or server startup. It reports every independent check even if one fails. The asset verification still needs the private pinned assets and retained Git objects.
+
+The source guard remains unchanged. An inherited AEGIS_V7_REBUILD_E2E=1 in a staging checkout without the matching base .env correctly triggers REBUILD_E2E_SOURCE_GUARD; do not remove the guard or copy a personal .env to bypass it. This runner is for offline validation only, not a production profile.
