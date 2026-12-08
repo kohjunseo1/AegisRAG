@@ -90,6 +90,16 @@ def main():
         PII_SPANS_FILTER="0",PII_NUM_THREADS=str(a.threads))
     env=target_guard();key=bytes.fromhex(env["HMAC_KEY"]);t0=time.perf_counter()
     submitted=boundary_fixtures() if a.boundary_fixtures else fixtures() if a.fixtures else [json.loads(l) for l in a.input.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    return ingest_rows(a,env,key,submitted)
+
+
+def ingest_rows(a,env,key,submitted,*,shared_detector=None,shared_dense=None,revalidate=lambda:None):
+    """One shared engine for CLI and authenticated document-add UI.
+
+    The caller supplies already validated runtime settings, never an HTTP DB
+    target or raw source path. Existing READY records are not re-inferred.
+    """
+    t0=time.perf_counter()
     submitted=[validate(r) for r in submitted]
     require(1<=len(submitted)<=16 and len({r["id"] for r in submitted})==len(submitted),"AUTO_BATCH_SCOPE")
     with connect(env) as c,c.cursor() as cur:
@@ -111,11 +121,12 @@ def main():
             skipped+=1
         else:pending.append(r)
     if not pending:
-        emit("V7_REBUILD_AUTO_COMPLETE",committed=0,review_staged=0,blocked=0,skipped=skipped,db_writes=False)
-        return
+        result=dict(committed=0,review_staged=0,blocked=0,failed=0,skipped=skipped,db_writes=False)
+        emit("V7_REBUILD_AUTO_COMPLETE",**result)
+        return result
     raw={r["id"]:dict(text=r["text"],doc_type=r["doc_type"]) for r in pending}
     from .v7_email_boundary import EmailBoundaryDetector
-    detector=EmailBoundaryDetector(load_detector(a))
+    detector=shared_detector if shared_detector is not None else EmailBoundaryDetector(load_detector(a))
     emit("V7_EMAIL_BOUNDARY_ACTIVE",scope="new_ingestion",existing_rows_rewritten=False)
     detected,projected,excluded,states=detect_source(raw,detector,key)
     emit("V7_REBUILD_AUTO_GATE",status_counts=states,db_writes=False)
@@ -168,6 +179,7 @@ def main():
                 failed+=1
                 emit("V7_REBUILD_AUTO_ITEM",doc_id=d,status="PREPARATION_FAILED",code=code,db_writes=False)
     if reviews or blocked_rows:
+        revalidate()
         files={r["id"]:source_file(r) for r,_ in reviews}
         with connect(env) as c,c.cursor() as cur:
             guard(cur);cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
@@ -188,7 +200,8 @@ def main():
         emit("V7_REBUILD_AUTO_REVIEW_STAGED",documents=len(reviews),blocked_metadata=len(blocked_rows),nonready_index_rows=0,raw_blocked_storage=False)
     committed=0
     if plans:
-        dense=Dense(a.batch,a.threads);require(vector_meta(dense)==meta,"APPEND_ENCODER_DRIFT")
+        dense=shared_dense if shared_dense is not None else Dense(a.batch,a.threads)
+        require(vector_meta(dense)==meta,"APPEND_ENCODER_DRIFT")
         inputs=[];chunks=[]
         for d,(_,_,cs,mp) in plans.items():
             inputs.extend(vector_inputs(d,cs,mp));chunks.extend(cs)
@@ -217,6 +230,7 @@ def main():
                     cs,mp,mentions,_=storage_plan(d,raw[d],typed,initial,snap,key)
                     inp=vector_inputs(d,cs,mp)
                     require(all(x[3] in vectors for x in inp) and all(plain(c[4]) in vectors for c in cs),"APPEND_BATCH_VECTOR_INPUT_DRIFT")
+                    revalidate()
                     digest=source_file(original[d])
                     with connect(env) as c,c.cursor() as cur:
                         guard(cur);cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
@@ -238,10 +252,12 @@ def main():
         _,_,_,_,final_ready,_,_,_=state(cur,a,key)
         cur.execute("SELECT count(*) FROM rag.chunks");total_chunks=cur.fetchone()[0]
         require(all(final_ready.get(d)==h for d,h in ready.items()),"AUTO_BASE_READY_DRIFT")
-    emit("V7_REBUILD_AUTO_COMPLETE",committed=committed,review_staged=len(reviews),blocked=blocked,
+    result=dict(committed=committed,review_staged=len(reviews),blocked=blocked,
          failed=failed,skipped=skipped,ready=len(final_ready),new_chunks=total_chunks-old_chunks,
          old_f2_inference=0,old_embedding_inference=0,gb_training=False,
          seconds=round(time.perf_counter()-t0,3),db_writes=bool(committed or reviews or blocked_rows))
+    emit("V7_REBUILD_AUTO_COMPLETE",**result)
+    return result
 
 
 if __name__=="__main__":main()
