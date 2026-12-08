@@ -887,7 +887,7 @@ def name_audit():
                 JOIN auth.team_info t USING(team_id) LEFT JOIN auth.team_position_policy p ON p.team_id=e.team_id AND p.position_code=e.position_code
                 WHERE u.login_id=%s""",(login,)).fetchone()
             criterion=eligible_scope(user) if user else None
-            allowed={r["document_id"] for r in rows if criterion and r["privacy_status"]=="READY" and r["metadata_status"]=="CONFIRMED" and r[criterion[0]]==criterion[1]}
+            allowed={r["document_id"] for r in rows if criterion and r["privacy_status"]=="READY" and r["metadata_status"]=="CONFIRMED" and (criterion[0]=="ALL" or r[criterion[0]]==criterion[1])}
             scoped[login]=dict(allowed=len(allowed),literal_name_hits=len(hits&allowed))
     emit("V7_UI_NAME_AUDIT",source_literal_matches=len(hits),ready_literal_matches=len(hits&ready),
          accounts=scoped,identity_confirmed=False,db_writes=False,external_calls=False)

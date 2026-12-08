@@ -674,7 +674,7 @@ function drawDocumentsPage(){
       <input id="docQ" type="search" placeholder="문서 ID·문서 유형·담당 사번으로 검색" aria-label="문서 검색" value="${esc(docState.q)}">
       <select id="docTeam" aria-label="담당 팀"><option value="">모든 팀</option><option value="NONE">팀 미지정</option>${teams.map(t=>`<option value="${esc(t.team_id)}">${esc(t.team_name)} (${esc(t.team_id)})</option>`).join('')}</select>
       <select id="docType" aria-label="문서 유형"><option value="">모든 문서 유형</option>${types.map(t=>`<option value="${esc(t)}">${esc(t)}</option>`).join('')}</select>
-      <button type="button" class="primaryBtn" id="docAdd" title="본문을 넣으면 개인정보를 토큰으로 바꿔 저장하고 바로 확정합니다. 원본 보존은 별도 개인정보 정책을 따릅니다.">＋ 신규 문서 추가</button>
+      <button type="button" class="primaryBtn" id="docAdd" title="본문을 V7으로 처리하며 개인정보 검토가 끝나기 전에는 검색되지 않습니다. 원본 보존은 별도 개인정보 정책을 따릅니다.">＋ 신규 문서 추가</button>
       <button type="button" class="ghostBtn" id="docExport">↓ 내보내기</button>
       <button type="button" class="ghostBtn" id="docImport" title="팀원이 채운 문서분류 엑셀(.xlsx)을 그대로 올리면 미리 보기 후 반영합니다 (CSV도 가능)">↑ 분류 결과 반영 (엑셀)</button>
       <input type="file" id="docImportFile" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" hidden>
@@ -867,7 +867,7 @@ async function openNewDocument(){
   const tokStyle='background:#FDEBD8;color:#A84A12;font-family:monospace;border-radius:4px;padding:0 3px;font-size:12px';
   const preview=esc(res.masked_preview||'').replace(/&lt;([A-Z]+_[0-9a-f]{8})&gt;/g,(_,t)=>`<span style="${tokStyle}">&lt;${t}&gt;</span>`);
   const status=res.privacy_status;
-  const message=status==='READY'?(res.confirmed?'적재 완료 · 권한에 따라 챗봇 검색 가능':'적재 완료 · 담당자 확정 필요'):
+  const message=status==='READY'?(!res.runtime_ready?'DB 적재 완료 · 검색 런타임 확인 필요':(res.confirmed?'적재 완료 · 권한에 따라 챗봇 검색 가능':'적재 완료 · 담당자 확정 필요')):
     status==='REVIEW_REQUIRED'?'개인정보 검토 대기 · 검토 승인 전에는 검색되지 않습니다.':
     status==='BLOCKED'?'개인정보 보호 정책에 따라 적재 차단 · 검색 불가':'처리 상태를 문서 목록에서 확인하세요.';
   await ask({title:'신규 문서 '+res.document_id,yes:'확인',cancel:false,

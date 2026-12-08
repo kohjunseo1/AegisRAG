@@ -395,7 +395,16 @@ def self_test():
         def fetchall(self):return [("A",)]
     assert ready_scope(Cur(),u,{"A","B"})=={"A"}
     assert eligible_scope(dict(u,search_scope="TEAM"))==("team_id","T1")
-    for x in (dict(u,search_scope="NONE"),dict(u,search_scope="ALL"),
+    all_user=dict(u,search_scope="ALL")
+    assert eligible_scope(all_user)==("ALL",None)
+    class AllCur:
+        def execute(self,q,args):
+            assert "privacy_status='READY'" in q and "metadata_status='CONFIRMED'" in q
+            assert "document_id=ANY(%s)" in q and args==(["A","B"],)
+            assert "owner_employee_id=%s" not in q and "team_id=%s" not in q
+        def fetchall(self):return [("A",),("B",)]
+    assert ready_scope(AllCur(),all_user,{"A","B"})=={"A","B"}
+    for x in (dict(u,search_scope="NONE"),dict(all_user,team_id=None),dict(all_user,verification_status="PENDING"),
               dict(u,verification_status="PENDING"),dict(u,team_active=False),
               dict(u,status="DISABLED"),dict(u,must_change_password=True)):
         assert eligible_scope(x) is None and ready_scope(None,x,{"A"})==set()

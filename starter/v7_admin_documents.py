@@ -139,9 +139,11 @@ def add_document(body:NewDocument,request:Request):
                 actor,_=ba.current(request,conn,manager=True)
                 check_owner(conn,body.team_id,body.owner_employee_id)
                 metadata="CONFIRMED" if status in ("READY","REVIEW_REQUIRED") else "PENDING"
-                conn.execute("""UPDATE rag.document_info SET team_id=%s,owner_employee_id=%s,metadata_status=%s
-                    WHERE document_id=%s AND privacy_status=%s""",
-                    (body.team_id,body.owner_employee_id,metadata,doc,status))
+                updated=conn.execute("""UPDATE rag.document_info SET team_id=%s,owner_employee_id=%s,metadata_status=%s
+                    WHERE document_id=%s AND privacy_status=%s AND metadata_status='PENDING'
+                    RETURNING document_id""",
+                    (body.team_id,body.owner_employee_id,metadata,doc,status)).fetchone()
+                require(updated is not None,"ADMIN_DOC_METADATA_CONFLICT")
                 ba.log(conn,actor["user_id"],"DOCUMENT_ADDED",body.reason.strip(),None,
                     dict(entity="documents",key=doc,values=dict(document_type=kind,team_id=body.team_id,
                          owner_employee_id=body.owner_employee_id,metadata_status=metadata,privacy_status=status)))
@@ -150,28 +152,22 @@ def add_document(body:NewDocument,request:Request):
             # Privacy status and committed index are not rewritten to hide
             # metadata assignment failure. The existing admin form can fix it.
             confirmed=False
-        chunks=0;preview="";entities={};preview_truncated=False
+        chunks=0;preview="";entities={};preview_truncated=False;runtime_ready=False
         if status=="READY":
             try:
+                fresh=final.refresh_runtime()
+                fresh["verify_current"]()
+                now=final.access(request,fresh,st["user_id"],details=True)
+                require(doc in now["allowed"],"ADMIN_DOC_REFRESH_SCOPE")
+                masked,_,_,_=doc_view(fresh,doc,{})
                 with rag_conn() as c,c.cursor() as cur:
-                    cur.execute("SELECT masked_text FROM rag.chunks WHERE doc_id=%s ORDER BY chunk_idx",(doc,))
-                    rows=cur.fetchall()
-                chunks=len(rows)
-                from .v7_ingestion_stage import TOKEN
-                from .v7_restore import KINDS
-                combined="\n".join(r[0] for r in rows)
-                counts=Counter()
-                def neutral(m):
-                    lab=root["mapping"].get(m.group(),(None,None))[0]
-                    # New tokens may not yet be resident. Never return raw
-                    # HMAC token strings from the registration preview.
-                    counts[lab or "protected"]+=1
-                    return "[개인정보]"
-                combined=TOKEN.sub(neutral,combined)
-                preview=combined[:3000];preview_truncated=len(combined)>3000
-                entities=dict(counts)
+                    cur.execute("SELECT count(*) FROM rag.chunks WHERE doc_id=%s",(doc,))
+                    chunks=cur.fetchone()[0]
+                entities=dict(Counter(e["label"] for d,_,es in fresh["detected"] if d==doc for e in es))
+                preview=masked[:3000];preview_truncated=len(masked)>3000
+                runtime_ready=True
             except Exception:
                 preview="";entities={}
-        return dict(document_id=doc,document_type=kind,privacy_status=status,confirmed=confirmed,
+        return dict(document_id=doc,document_type=kind,privacy_status=status,confirmed=confirmed,runtime_ready=runtime_ready,
             chunks=chunks,characters=len(text),entities=entities,masked_preview=preview,
             preview_truncated=preview_truncated,review=int(status=="REVIEW_REQUIRED"))

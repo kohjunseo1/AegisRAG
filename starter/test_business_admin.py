@@ -374,8 +374,11 @@ class BusinessTest(unittest.TestCase):
         self.assertEqual(self.conn.execute("SELECT count(*) AS n FROM auth.permission_change_log WHERE after_value->>'team_id'=%s",(team,)).fetchone()['n'],3)
         with self.assertRaises(HTTPException):
             b.save_team_policies(b.TeamPolicyBatch(team_id=team,policies=[b.TeamPolicyRow(position_code='대리',search_scope='OWN'),b.TeamPolicyRow(position_code='대리',search_scope='TEAM')],reason='중복 직책 차단 검증'),self.request())
+        result=b.save_team_policies(b.TeamPolicyBatch(team_id=team,policies=[b.TeamPolicyRow(position_code='대리',search_scope='ALL')],reason='전체 확정 문서 검색 정책 검증'),self.request())
+        self.assertEqual(result['saved'],1)
+        self.assertEqual(self.conn.execute("SELECT search_scope FROM auth.team_position_policy WHERE team_id=%s AND position_code='대리'",(team,)).fetchone()['search_scope'],'ALL')
         with self.assertRaises(HTTPException):
-            b.save_team_policies(b.TeamPolicyBatch(team_id=team,policies=[b.TeamPolicyRow(position_code='대리',search_scope='ALL')],reason='허용되지 않은 범위 검증'),self.request())
+            b.save_team_policies(b.TeamPolicyBatch(team_id=team,policies=[b.TeamPolicyRow(position_code='부장',search_scope='INVALID')],reason='허용되지 않은 범위 검증'),self.request())
 
     def test_20_batch_preserves_restore_and_none_disables_it(self):
         team='batch-restore-'+self.suffix

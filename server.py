@@ -57,6 +57,10 @@ def _preload_v6():
 
 @asynccontextmanager
 async def lifespan(app):
+    # Never deploy this staging candidate as a silent legacy V6 service.
+    # A real team service profile must pass the deployment gates first.
+    if not (V7_REBUILD_E2E and V7_FINAL_UI):
+        raise RuntimeError("V7_TEAM_SERVICE_NOT_VALIDATED_USE_ISOLATED_STAGING")
     if V7_REBUILD_E2E:
         from starter.v7_final_ui_preview import preload as final_preload
         from starter.v7_rebuild_review_backend import preload as review_preload
@@ -97,6 +101,13 @@ async def lifespan(app):
     yield
 
 app = FastAPI(title="가명처리 검색 챗봇", lifespan=lifespan)
+from fastapi.exceptions import RequestValidationError
+
+@app.exception_handler(RequestValidationError)
+async def protected_validation_error(request,exc):
+    # Validation errors may otherwise include submitted raw query/body text.
+    return JSONResponse({"detail":"입력 항목과 허용 길이를 확인해 주세요."},status_code=422)
+
 app.include_router(business_router)
 from starter.v7_admin_documents import router as v7_documents_router
 app.include_router(v7_documents_router)
@@ -140,9 +151,11 @@ def start(request: Request):
     """로그인한 사람만 열림. 로그인 전이거나 임시 비밀번호 상태면 /login 으로"""
     try:
         with connection() as conn:
-            current(request, conn)
+            user,_=current(request, conn)
     except HTTPException:
         return RedirectResponse('/login', status_code=303)
+    if not user["can_manage_users"]:
+        return RedirectResponse('/chat',status_code=303)
     return FileResponse(START, headers={'Cache-Control': 'no-store'})
 
 
