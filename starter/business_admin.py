@@ -165,7 +165,10 @@ def me(request: Request):
         return {'synthetic_admin_preview':synthetic_admin_preview, 'login_id': user['login_id'], 'csrf': payload['csrf'], 'must_change_password': user['must_change_password'],
             'can_manage_users': user['can_manage_users'], 'role_code': user['role_code'], 'team_id': user['team_id'], 'team_name': user['team_name'], 'position_code': user['position_code'],
             'search_scope': user['search_scope'], 'can_restore': user['can_restore'], 'restore': restore_of(user),
-            'can_review_persons': bool(not config.V7_REBUILD_E2E and user['can_manage_users'] and user['can_review_persons'])}
+            'can_review_persons': bool(not config.V7_REBUILD_E2E and user['can_manage_users'] and user['can_review_persons']),
+            'v7_review_available': bool(synthetic_admin_preview and os.getenv('AEGIS_V7_REBUILD_REVIEW')=='1'),
+            'v7_document_add_available': bool(synthetic_admin_preview and os.getenv('AEGIS_V7_HOLDOUT2_MANUAL_REVIEW')=='1'),
+            'v7_document_view_available': bool(user['can_manage_users'] and os.getenv('AEGIS_V7_FINAL_UI')=='1')}
 
 
 @router.post('/api/password')
