@@ -140,7 +140,16 @@ def verify_scaler_schema(payload,T,saved):
     emit("V7_F2_SCALER_VERIFIED",training_documents_tokenized=0)
 
 
-def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment=False):
+def deferred_document_rows(docs, unscored_pairs):
+    # A partially evaluated document must not establish ownership or identity.
+    # Defer the entire document rather than use fabricated zero probabilities.
+    bad={i for i,_ in unscored_pairs}
+    return {q["index"] for d in docs if any(q["index"] in bad for q in d["rows"])
+            for q in d["rows"]}
+
+
+def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment=False,
+              defer_unscored_documents=False):
     import torch
     from transformers import AutoModel,AutoTokenizer
     from safetensors.torch import load_file
@@ -160,6 +169,22 @@ def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment
     tok=AutoTokenizer.from_pretrained(T.BASE,use_fast=True,**opts)
     ds,rows=prepare_new(docs,tok,saved,512,long_diagnostics=long_diagnostics,review_boundary_alignment=review_boundary_alignment)
     t1=time.perf_counter()
+    deferred=set()
+    if defer_unscored_documents:
+        require(long_diagnostics is not None,"F2_DEFER_REQUIRES_DIAGNOSTICS")
+        deferred=deferred_document_rows(docs,long_diagnostics["unscored_pairs"])
+        if deferred:
+            require(all(all(r in deferred for r,_ in d["ix"]) or
+                        all(r not in deferred for r,_ in d["ix"]) for d in ds),"F2_DEFER_WINDOW_SCOPE")
+            before=len(ds)
+            ds=[d for d in ds if all(r not in deferred for r,_ in d["ix"])]
+            emit("V7_F2_LONG_DOCUMENT_DEFERRED",unscored_pairs=len(long_diagnostics["unscored_pairs"]),
+                 deferred_rows=len(deferred),skipped_windows=before-len(ds),raw_text_logged=False)
+        if not ds:
+            require(len(deferred)==len(rows),"F2_DEFER_EMPTY_SCOPE")
+            emit("V7_F2_INFERENCE_SKIPPED",deferred_rows=len(deferred),model_inference=False,
+                 preprocess_seconds=round(t1-t0,4))
+            return [None for _ in rows]
     model,info=AutoModel.from_pretrained(T.BASE,output_loading_info=True,attn_implementation="sdpa",**opts)
     require(not info.get("missing_keys") and not info.get("mismatched_keys"),"BASE_WEIGHTS")
     model.requires_grad_(False)
@@ -170,7 +195,8 @@ def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment
     t2=time.perf_counter()
     probs=[[None]*len(q["pairs"]) for q in rows]
     if long_diagnostics is not None:
-        for r,j in long_diagnostics["unscored_pairs"]:probs[r][j]=0.0
+        for r,j in long_diagnostics["unscored_pairs"]:
+            if r not in deferred:probs[r][j]=0.0
         emit("V7_F2_LONG_WINDOWS",documents=long_diagnostics["documents"],windows=long_diagnostics["windows"],unscored_pairs=len(long_diagnostics["unscored_pairs"]))
     batches=T.batches(ds,a.batch,a.batch*512) if ds else []
     with torch.inference_mode():
@@ -180,11 +206,13 @@ def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment
             for (r,j),v in zip(b[-1],z):
                 require(probs[r][j] is None,"DUP_SCORE");probs[r][j]=v
             emit("V7_F2_INFERENCE_PROGRESS",batch=i,total_batches=len(batches))
-    require(all(all(v is not None and np.isfinite(v) and 0<=v<=1 for v in z) for z in probs),"SCORE_COVERAGE")
+    require(all(all(v is None for v in z) if i in deferred else
+                all(v is not None and np.isfinite(v) and 0<=v<=1 for v in z)
+                for i,z in enumerate(probs)),"SCORE_COVERAGE")
     emit("V7_F2_INFERENCE_TIMING",preprocess_seconds=round(t1-t0,4),
          model_load_seconds=round(t2-t1,4),forward_seconds=round(time.perf_counter()-t2,4),
          training_rows_tokenized=0,training_executed=False)
-    return probs
+    return [None if i in deferred else z for i,z in enumerate(probs)]
 
 
 def score_checked(a,S,payload,docs):
@@ -246,6 +274,11 @@ def self_test():
     prepared,_=prepare_new([reviewed],SpaceSkippingTokenizer(),saved,12,review_boundary_alignment=True)
     require(prepared[0]["p"]==[[1,4]] and prepared[0]["v"]==[[4,7]]
             and reviewed["rows"][0]["pairs"][0]["v"]==[4,9],"F2_REVIEW_PREPARE_EDGE_SPAN")
+    require(deferred_document_rows([short,long],[(1,1)])=={1},"F2_DEFER_DOC_SCOPE")
+    more=dict(text=long["text"],rows=long["rows"]+[row(2,[([1,2],[3,4])])])
+    require(deferred_document_rows([short,more],[(1,1)])=={1,2},"F2_DEFER_ALL_DOC_ROWS")
+    require(not deferred_document_rows([short,more],[]),"F2_DEFER_COMPLETE_UNCHANGED")
+    emit("V7_F2_LONG_DOCUMENT_DEFER_SELF_TEST_PASS")
     emit("V7_F2_REVIEW_ALIGNMENT_SELF_TEST_PASS")
     emit("V7_F2_WINDOW_SELF_TEST_PASS")
 

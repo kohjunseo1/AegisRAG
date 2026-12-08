@@ -62,26 +62,63 @@ def state(a,env,key):
     return snap,rows,ready,summary,fingerprint
 
 
-def record_rows(key,docs,mapping,probs):
+DEFERRED_SCORE_STATUS="UNAVAILABLE_LONG_DOCUMENT_V1"
+
+
+def record_rows(key,docs,mapping,probs,*,allow_deferred=False):
     manifest=row_manifest(docs,mapping)
-    store=probabilities_by_occurrence(manifest,mapping,probs)
-    return [{"occurrence":list(v),"input_hmac":scoped(key,"f2_row_v1",sig),
+    if not allow_deferred:
+        store=probabilities_by_occurrence(manifest,mapping,probs)
+    else:
+        require(len(probs)==len(mapping),"F2_COUNT")
+        store={}
+        for v,(i,sig) in manifest.items():
+            pp=probs[i]
+            if pp is None:
+                pp=dict(status=DEFERRED_SCORE_STATUS,pair_count=len(mapping[i][1]))
+            else:
+                require(len(pp)==len(mapping[i][1]) and all(0<=x<=1 for x in pp),"F2_SHAPE")
+                pp=[float(x) for x in pp]
+            store[v]=(sig,pp)
+    result=[{"occurrence":list(v),"input_hmac":scoped(key,"f2_row_v1",sig),
              "probabilities":pp} for v,(sig,pp) in sorted(store.items())]
+    if allow_deferred:deferred_docs(result)
+    return result
 
 
-def validate_rows(key,records,docs,mapping):
+def deferred_docs(records):
+    states={}
+    for r in records:
+        p=r["probabilities"]
+        flag=isinstance(p,dict)
+        if flag:
+            require(set(p)=={"status","pair_count"} and p["status"]==DEFERRED_SCORE_STATUS
+                    and type(p["pair_count"]) is int and p["pair_count"]>0,"F2_DEFERRED_FORMAT")
+        else:require(isinstance(p,list),"F2_RECORD_FORMAT")
+        d=r["occurrence"][0]
+        require(d not in states or states[d]==flag,"F2_DEFERRED_MIXED_DOCUMENT")
+        states[d]=flag
+    return {d for d,v in states.items() if v}
+
+
+def validate_rows(key,records,docs,mapping,*,allow_deferred=False):
     manifest=row_manifest(docs,mapping)
     require(isinstance(records,list),"F2_RECORDS")
     by={tuple(r["occurrence"]):r for r in records}
     require(len(by)==len(records) and set(by)==set(manifest),"F2_BASELINE_COVERAGE")
     result=[None]*len(mapping)
+    deferred=deferred_docs(records)
+    require(allow_deferred or not deferred,"F2_DEFERRED_NOT_SCORED")
     for v,(i,sig) in manifest.items():
         r=by[v];pp=r["probabilities"]
         require(r["input_hmac"]==scoped(key,"f2_row_v1",sig),"F2_BASELINE_INPUT_DRIFT")
-        require(isinstance(pp,list) and len(pp)==len(mapping[i][1]) and
-                all(type(x) in (int,float) and 0<=x<=1 for x in pp),"F2_BASELINE_SCORE_SHAPE")
-        result[i]=pp
-    require(all(p is not None for p in result),"F2_BASELINE_ORDER")
+        if v[0] in deferred:
+            require(pp["pair_count"]==len(mapping[i][1]),"F2_DEFERRED_PAIR_COUNT")
+        else:
+            require(isinstance(pp,list) and len(pp)==len(mapping[i][1]) and
+                    all(type(x) in (int,float) and 0<=x<=1 for x in pp),"F2_BASELINE_SCORE_SHAPE")
+            result[i]=pp
+    require(all((result[i] is None)==(v[0] in deferred) for i,(v,_,_) in mapping.items()),"F2_BASELINE_ORDER")
     return result
 
 

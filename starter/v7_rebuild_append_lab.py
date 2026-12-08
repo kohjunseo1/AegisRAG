@@ -12,7 +12,7 @@ from . import v7_reer_bridge as J
 from .v7_acl_runtime import target_guard
 from .v7_rebuild_store import connect,guard,LOCK,DB,PORT,sha
 from .v7_rebuild_append_preflight import (
-    state,identity,seal,unseal,record_rows,validate_rows,DEFAULT_CACHE,
+    state,identity,seal,unseal,record_rows,validate_rows,deferred_docs,DEFAULT_CACHE,
 )
 from .v7_gb_store import DEFAULT_ARTIFACT,read_private,load
 from .v7_raw_ingestion import load_relation_policies,load_detector,read_source
@@ -127,11 +127,20 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
     def build(scope):return J.build(scope,own,t4,token,refine,nodes_for,suffix,model,B)
     single_complete=single and len(extra)==1 and not score_only
     def infer(scope,prior,all_records):
-        t=time.perf_counter();dd,bb,ds,mp=build(scope)
+        t=time.perf_counter()
+        scope_ids={d for d,_,_ in scope}
+        scoped_records=[r for r in all_records if r["occurrence"][0] in scope_ids]
+        if single_complete:require(len(scoped_records)==len(all_records),"APPEND_F2_SCOPE")
+        deferred=deferred_docs(scoped_records)
+        active=[r for r in scope if r[0] not in deferred]
+        if deferred:
+            _,_,held_docs,held_map=build([r for r in scope if r[0] in deferred])
+            validate_rows(key,[r for r in scoped_records if r["occurrence"][0] in deferred],
+                          held_docs,held_map,allow_deferred=True)
+        dd,bb,ds,mp=build(active)
         build_seconds=time.perf_counter()-t;t=time.perf_counter()
-        wanted={v for v,_,_ in mp.values()}
-        relevant=[r for r in all_records if tuple(r["occurrence"]) in wanted]
-        probs=validate_rows(key,all_records if single_complete else relevant,ds,mp)
+        relevant=[r for r in scoped_records if r["occurrence"][0] not in deferred]
+        probs=validate_rows(key,relevant,ds,mp)
         validation_seconds=time.perf_counter()-t;t=time.perf_counter()
         ranked=B.fill(dd,mp,probs)
         nn,ps,fs=C.design(dd,bb,suffix,"confidence")
@@ -149,21 +158,29 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
         ls={v:tuple(sorted(ms)) for v,ms in links.items()}
         validate(gs,ls,set(dd["nodes"]),dd["attrs"])
         names={(d,e["start"],e["end"]):token(None,"person",t[e["start"]:e["end"]])[1]
-               for d,t,es in scope for e in es if e["label"]=="person"}
+               for d,t,es in active for e in es if e["label"]=="person"}
         scores={pair(*p):float(v) for p,v in sc.items()}
         local=pairs(dd["local"].values())
         graph_seconds=time.perf_counter()-t;t=time.perf_counter()
-        _,proposal=resolve(gs,names,dd["attrs"],ls,scores,local,scope)
+        _,proposal=resolve(gs,names,dd["attrs"],ls,scores,local,active)
         resolve_seconds=time.perf_counter()-t;t=time.perf_counter()
+        attrs=dict(dd["attrs"])
+        for d,text,es in scope:
+            if d not in deferred:continue
+            for e in es:
+                a,b,lab=e["start"],e["end"],e["label"]
+                tok,norm=token(None,lab,text[a:b])
+                if lab=="person":names[d,a,b]=norm
+                else:attrs[d,lab,a,b]=(lab,tok)
         rev={d:hashlib.sha256(t.encode()).hexdigest() for d,t,_ in scope}
-        gg,ll,snap,diag=guarded_append(key,rev,prior,proposal,dd["attrs"],names,scope,local,scores)
-        validate(gg,ll,set(names),dd["attrs"])
+        gg,ll,snap,diag=guarded_append(key,rev,prior,proposal,attrs,names,scope,local,scores,deferred_docs=deferred)
+        validate(gg,ll,set(names),attrs)
         emit('V7_APPEND_RELATION_PROFILE',documents=len(scope),build_seconds=round(build_seconds,4),score_validation_seconds=round(validation_seconds,4),gb_seconds=round(gb_seconds,4),graph_seconds=round(graph_seconds,4),resolve_seconds=round(resolve_seconds,4),append_guard_seconds=round(time.perf_counter()-t,4),old_f2_inference=0)
-        return (gg,ll,dd["attrs"],names,{},snap),diag
+        return (gg,ll,attrs,names,{},snap),diag
     with threadpool_limits(limits=a.threads):
         if not single_complete:
             _,_,docs,mp=build(rows)
-            validate_rows(key,records,docs,mp)
+            validate_rows(key,records,docs,mp,allow_deferred=True)
         else:
             require(all(r['occurrence'][0] in ready for r in records),'APPEND_F2_SCOPE')
             emit('V7_APPEND_REDUNDANT_BASE_BUILD_SKIPPED',combined_manifest_validation=True)
@@ -174,17 +191,18 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
             from . import config
             from .v7_f2_inference import score_checked, inference
             if edocs and config.V7_HOLDOUT2:
-                # Match the initial Holdout2 window policy. Do not persist
-                # an incomplete new relation row as ownership evidence.
+                # A document with pairs beyond the 512-token window is
+                # indexable only as independently protected, unresolved evidence.
+                # No model forward or fabricated relation scores for that doc.
                 ld=dict(documents=0,windows=0,unscored_pairs=[])
-                probs=inference(a,S,payload,edocs,long_diagnostics=ld,review_boundary_alignment=True)
-                require(not ld["unscored_pairs"],"APPEND_F2_UNSCORED_PAIRS")
+                probs=inference(a,S,payload,edocs,long_diagnostics=ld,review_boundary_alignment=True,
+                                defer_unscored_documents=True)
             else:
                 probs=score_checked(a,S,payload,edocs) if edocs else []
-            new_records=record_rows(key,edocs,emp,probs)
+            new_records=record_rows(key,edocs,emp,probs,allow_deferred=True)
         else:
             new_records=precomputed
-            validate_rows(key,new_records,edocs,emp)
+            validate_rows(key,new_records,edocs,emp,allow_deferred=True)
             emit("V7_REBUILD_APPEND_BATCH_SCORES_REUSED",relation_rows=len(new_records),f2_model_inference=0)
         require(not {tuple(r["occurrence"]) for r in records}&
                     {tuple(r["occurrence"]) for r in new_records},"APPEND_F2_COLLISION")
@@ -197,7 +215,25 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
             previous=initial;scope=list(rows)
             for item in items:
                 scope=sorted(scope+[item],key=lambda x:x[0])
-                nxt,diag=infer(scope,previous,combined)
+                if item[0] in deferred_docs(new_records):
+                    # New long document: do not recompute the old graph just
+                    # to add explicitly unresolved mentions. The old scores
+                    # and graph are authenticated, verified and immutable.
+                    attrs=dict(previous[2]);names=dict(previous[3])
+                    d,text,es=item
+                    for e in es:
+                        a0,b0,lab=e["start"],e["end"],e["label"]
+                        tok,norm=token(None,lab,text[a0:b0])
+                        if lab=="person":names[d,a0,b0]=norm
+                        else:attrs[d,lab,a0,b0]=(lab,tok)
+                    rev={d:hashlib.sha256(t.encode()).hexdigest() for d,t,_ in scope}
+                    held=deferred_docs([r for r in combined if r["occurrence"][0] in rev])
+                    gg,ll,snap,diag=guarded_append(key,rev,previous,([],{},{}),attrs,names,scope,set(),{},deferred_docs=held)
+                    validate(gg,ll,set(names),attrs)
+                    nxt=(gg,ll,attrs,names,{},snap)
+                    emit("V7_APPEND_LONG_DOCUMENT_ISOLATED",doc_id=d,ownership_asserted=False,
+                         old_graph_recomputed=False,old_f2_inference=0)
+                else:nxt,diag=infer(scope,previous,combined)
                 validate_transition(previous[-1],nxt[-1],scope,key,item[0])
                 checks=validate_append_candidate(key,scope,previous,nxt)
                 parity=compare(initial,nxt,set(ready))
