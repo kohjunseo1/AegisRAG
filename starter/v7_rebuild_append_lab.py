@@ -159,8 +159,16 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
         emit("V7_REBUILD_APPEND_F2_START",new_documents=len(extra),
              new_relation_rows=len(emp),reused_relation_rows=len(records))
         if precomputed is None:
-            from .v7_f2_inference import score_checked
-            probs=score_checked(a,S,payload,edocs) if edocs else []
+            from . import config
+            from .v7_f2_inference import score_checked, inference
+            if edocs and config.V7_HOLDOUT2:
+                # Match the initial Holdout2 window policy. Do not persist
+                # an incomplete new relation row as ownership evidence.
+                ld=dict(documents=0,windows=0,unscored_pairs=[])
+                probs=inference(a,S,payload,edocs,long_diagnostics=ld)
+                require(not ld["unscored_pairs"],"APPEND_F2_UNSCORED_PAIRS")
+            else:
+                probs=score_checked(a,S,payload,edocs) if edocs else []
             new_records=record_rows(key,edocs,emp,probs)
         else:
             new_records=precomputed
