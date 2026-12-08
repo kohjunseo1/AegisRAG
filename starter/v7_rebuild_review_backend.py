@@ -31,10 +31,15 @@ def enabled():
 def preload():
     global _CONTEXT,_LOCK
     from . import config
-    read_only=config.V7_HOLDOUT2
+    manual_h2=os.getenv("AEGIS_V7_HOLDOUT2_MANUAL_REVIEW")=="1"
+    if manual_h2:
+        require(config.V7_HOLDOUT2_FINAL and config.V7_REBUILD_E2E
+            and os.getenv("AEGIS_V7_HOLDOUT2_SYNTHETIC_DEMO")=="1"
+            and os.getenv("AEGIS_V7_AUTO_REVIEW")!="1","H2_MANUAL_REVIEW_FLAGS")
+    read_only=config.V7_HOLDOUT2 and not manual_h2
     require(enabled() and os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1"
             and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1"
-            and (read_only or os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),"REBUILD_REVIEW_FLAGS")
+            and (read_only or manual_h2 or os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),"REBUILD_REVIEW_FLAGS")
     native=config.V7_REBUILD_E2E
     require(native or (os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1"
             and os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1"),"REBUILD_REVIEW_EXTERNAL_GUARD")
@@ -45,7 +50,7 @@ def preload():
         root=J.AUDIT/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47",
         gb_artifact=DEFAULT_ARTIFACT,model_dir=None,threads=int(os.getenv("AEGIS_V7_THREADS","4")),
         batch=8,allow_download=False)
-    if read_only:
+    if config.V7_HOLDOUT2:
         a.documents=J.HOME/"aegis_private_audit"/"holdout2"/("improved_v1" if config.V7_HOLDOUT2_FINAL else "baseline_v2")/"holdout2_public.jsonl"
     require(1<=a.threads<=8,"APPEND_ARGS")
     os.umask(0o077)
@@ -56,7 +61,17 @@ def preload():
     with connect(env) as c,c.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if read_only:guard(cur)
-        else:state(cur,a,key)
+        else:
+            base,_,_,_,ready,payload,_,docs=state(cur,a,key)
+            if manual_h2:
+                # Existing sealed F2 scores and registry provenance are mandatory.
+                import tempfile
+                from .v7_rebuild_append_preflight import identity
+                with tempfile.TemporaryDirectory(prefix="v7-h2-review-preflight-") as td:
+                    J.install_imports(a.source,Path(td))
+                    import benchmark_a187_scope as S
+                    require(payload["meta"]==identity(a,S,base,payload["meta"]["state_fingerprint"]),"H2_MANUAL_REVIEW_F2_META_DRIFT")
+                emit("V7_H2_MANUAL_REVIEW_PREFLIGHT",ready=len(ready),pending=sum(r[1]=="REVIEW_REQUIRED" for r in docs),db_writes=False)
         require(permitted(auth_row(cur,"businessadmin")),"REBUILD_ADMIN_REQUIRED_RUN_IMPORT_ADMINS")
     t=time.perf_counter()
     if native:
@@ -105,7 +120,7 @@ def preload():
     _CONTEXT=dict(a=a,env=env,key=key,raw=raw,detect=detect,approve=approve,batch=batch,cache=cache,read_only=read_only)
     emit("V7_REBUILD_REVIEW_PRELOAD",ner_seconds=round(time.perf_counter()-t,3),cache_capacity=128)
     emit("V7_REBUILD_EXISTING_REVIEW_READY",db=DB,port=PORT,existing_ui=True,existing_login=True,
-         review_only=True,db_writes=False)
+         review_only=True,read_only=read_only,manual_h2=manual_h2,db_writes=False)
 
 
 def context():
