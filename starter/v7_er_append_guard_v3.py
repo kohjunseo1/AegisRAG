@@ -203,7 +203,7 @@ def partial_admission(block, groups, anchors, facts, scores, names, rev, pending
                              max_gb=round(float(support),6)))
     return eligible[0] if len(eligible)==1 else None
 
-def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
+def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores,*,deferred_docs=()):
     old_groups,old_links,_,old_names,_,old_snap=prior
     old_docs={x["document_id"] for x in old_snap["source_index"]}
     need(all(rev.get(x["document_id"])==x["source_hash"] for x in old_snap["source_index"]),"NOT_APPEND_ONLY")
@@ -214,12 +214,17 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
     old_ref={x["mention_ref"]:(x["document_id"],x["start"],x["end"]) for x in old_snap["mentions"]}
     pending={old_ref[p["mention_ref"]]:dict(p) for p in old_snap["pending"]}
     old_gid={g["group_revision"]:{old_ref[m] for m in g["mention_refs"]} for g in old_snap["groups"]}
+    deferred_docs=set(deferred_docs)
+    need(deferred_docs<=set(rev),"APPEND_DEFERRED_SCOPE")
+    need(all(m in pending for m in old if m[0] in deferred_docs)
+         and not any(v[0] in deferred_docs for v in old_links),"APPEND_DEFERRED_PRIOR_DRIFT")
     # Old local ownership is immutable in ordinary append; only new local
     # links can enter this transaction.
     proposed_groups,proposed_links,_=proposal
-    links.update({v:tuple(ms) for v,ms in proposed_links.items() if v[0] in new_docs})
-    links,rescued=explicit_field_links(rows,attrs,links,new_docs)
-    facts,negative=structural(rows,names,attrs)
+    links.update({v:tuple(ms) for v,ms in proposed_links.items() if v[0] in new_docs-deferred_docs})
+    active_rows=[r for r in rows if r[0] not in deferred_docs]
+    links,rescued=explicit_field_links(active_rows,attrs,links,new_docs-deferred_docs)
+    facts,negative=structural(active_rows,names,attrs)
     anchors,_=direct_evidence(groups,names,attrs,links,local_pairs)
     # Use local provenance only. Never copy an identity group's attributes
     # to a mention and then count that as independent evidence.
@@ -230,12 +235,17 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
     # New same-document blocks must agree with local and proposed identity.
     # In a multi-actor document do not join across an explicit speaker conflict.
     blocks=[]
-    for m in sorted(new):
+    deferred_new={m for m in new if m[0] in deferred_docs}
+    for m in sorted(new-deferred_new):
         hits=[b for b in blocks if all(x[0]==m[0] and names[x]==names[m] and pair(x,m) in local_pairs and pair(x,m) not in negative for x in b)
               and any(m in q and b<=q for q in proposed_groups)]
         if len(hits)==1:hits[0].add(m)
         else:blocks.append({m})
-    decisions=[];new_pending=set()
+    decisions=[];new_pending=set(deferred_new)
+    groups.extend({m} for m in sorted(deferred_new))
+    if deferred_new:
+        decisions.append(dict(mentions=len(deferred_new),state="UNRESOLVED_LONG_DOCUMENT",
+                              competing_candidates=0,matching_evidence_types=[],partial_evidence=None))
     def values(g):
         return set().union(*(anchors[m] for m in g))
     def by_type(v,lab):return {x for k,x in v if k==lab}
@@ -288,6 +298,7 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
                     status="LOCAL_ONLY",cross_document_inheritance=False))
             del links[v]
     need(all(links.get(v)==ms for v,ms in old_links.items()),"OLD_OWNER_MUTATED")
+    need(not any(v[0] in deferred_docs for v in links),"APPEND_DEFERRED_OWNERSHIP")
     snap=snapshot(key,rev,groups,(groups,{},{}),(groups,links,{}))
     refs={(x["document_id"],x["start"],x["end"]):x["mention_ref"] for x in snap["mentions"]}
     records={r["group_revision"]:r for r in snap["groups"]}
@@ -314,7 +325,8 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
                     max_gb=max((scores.get(pair(m,x),0.) for x in g),default=0.),
                     preferred=False,status="PROVISIONAL_ONLY")
         snap["pending"].append(dict(mention_ref=refs[m],group_revision=gid,
-             reason=pending[m]["reason"] if m in pending else "INSUFFICIENT_INDEPENDENT_APPEND_EVIDENCE",
+             reason=pending[m]["reason"] if m in pending else
+                 "F2_LONG_DOCUMENT_UNAVAILABLE" if m in deferred_new else "INSUFFICIENT_INDEPENDENT_APPEND_EVIDENCE",
              candidates=[targets[x] for x in sorted(targets)],restore_authorized=False,
              local_owner_evidence=pending[m].get("local_owner_evidence",[]) if m in pending else held_local[m]))
     snap["pending"].sort(key=lambda x:x["mention_ref"])
@@ -361,6 +373,12 @@ def guard_self_test():
     try:guarded_append(key,{**rev,"A":"changed"},prior,proposal,attrs,names,rows,set(),{})
     except RuntimeError as ex:need(str(ex)=="NOT_APPEND_ONLY","GUARD_WRONG_ERROR")
     else:raise AssertionError("MUTATION_ACCEPTED")
+    gg,ll,snap,diag=guarded_append(key,rev,prior,proposal,attrs,names,rows,set(),{},deferred_docs={"D"})
+    need(any(g=={d} for g in gg) and not any(v[0]=="D" for v in ll),"GUARD_LONG_DOC_ISOLATED")
+    ref=scoped(key,"mention",["D",rev["D"],d[1],d[2]])
+    need(any(x["mention_ref"]==ref and x["reason"]=="F2_LONG_DOCUMENT_UNAVAILABLE" for x in snap["pending"]),"GUARD_LONG_DOC_PENDING")
+    need(all(ll[v]==ms for v,ms in old_links.items()),"GUARD_LONG_DOC_OLD_OWNER")
+    emit("V7_APPEND_LONG_DOCUMENT_GUARD_SELF_TEST_PASS")
     emit("V7_APPEND_GUARD_SELF_TEST_PASS",scope="mock_algorithm",db_writes=False)
 
 

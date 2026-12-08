@@ -20,7 +20,34 @@ def window_bounds(lo,hi,start,end,budget):
     return left,min(end,left+budget)
 
 
-def prepare_new(docs,tok,saved,maxlen=512,*,long_diagnostics=None):
+def aligned_span(text,off,valid,ab,*,review_boundary_alignment=False,row=None,pair=None,side=None):
+    a,b=ab
+    require(type(a) is int and type(b) is int and 0<=a<b<=len(text),"F2_SPAN_OFFSETS")
+    ix=np.flatnonzero(valid&(off[:,0]<b)&(off[:,1]>a))
+    lo=int(off[ix,0].min()) if len(ix) else None
+    hi=int(off[ix,1].max()) if len(ix) else None
+    contiguous=bool(len(ix) and len(ix)==ix[-1]-ix[0]+1)
+    if contiguous and lo<=a and hi>=b:return [int(ix[0]),int(ix[-1]+1)]
+    # Manual selection may include whitespace the fast tokenizer does not
+    # represent. Accept only whitespace at the uncovered edges, never
+    # alter the original typed offsets, masking, features or score manifest.
+    if review_boundary_alignment and contiguous and lo<b and a<hi:
+        left=text[a:min(b,lo)] if lo>a else ""
+        right=text[max(a,hi):b] if hi<b else ""
+        if (left or right) and not left.strip() and not right.strip() and text[max(a,lo):min(b,hi)].strip():
+            emit("V7_F2_REVIEW_BOUNDARY_ALIGNED",row=row,pair=pair,side=side,
+                 leading_whitespace=len(left),trailing_whitespace=len(right),raw_span_changed=False)
+            return [int(ix[0]),int(ix[-1]+1)]
+    if review_boundary_alignment:
+        emit("V7_F2_REVIEW_SPAN_DIAGNOSTIC",row=row,pair=pair,side=side,
+             span_length=b-a,overlap_tokens=len(ix),contiguous=contiguous,
+             uncovered_left=max(0,lo-a) if lo is not None else None,
+             uncovered_right=max(0,b-hi) if hi is not None else None,
+             raw_text_logged=False)
+    require(False,"F2_SPAN_COVERAGE")
+
+
+def prepare_new(docs,tok,saved,maxlen=512,*,long_diagnostics=None,review_boundary_alignment=False):
     from sklearn.feature_extraction import DictVectorizer
     from sklearn.preprocessing import StandardScaler
     names=saved["feature_names"]
@@ -49,11 +76,9 @@ def prepare_new(docs,tok,saved,maxlen=512,*,long_diagnostics=None):
         for d,ids,offs in zip(chunk,enc["input_ids"],enc["offset_mapping"]):
             off=np.asarray(offs);valid=off[:,1]>off[:,0]
             require(valid.any() and off[valid,1].max()>=len(d["text"].rstrip()),"F2_TRUNCATED_DOCUMENT")
-            def span(ab):
-                ix=np.flatnonzero(valid&(off[:,0]<ab[1])&(off[:,1]>ab[0]))
-                require(len(ix) and off[ix,0].min()<=ab[0] and off[ix,1].max()>=ab[1]
-                        and len(ix)==ix[-1]-ix[0]+1,"F2_SPAN_COVERAGE")
-                return [int(ix[0]),int(ix[-1]+1)]
+            def span(ab,q,j,side):
+                return aligned_span(d["text"],off,valid,ab,review_boundary_alignment=review_boundary_alignment,
+                                    row=q["index"],pair=j,side=side)
             if len(ids)>maxlen:
                 require(long_diagnostics is not None,"F2_TRUNCATED_DOCUMENT")
                 # Preserve the original tokenizer IDs, original pair features
@@ -66,7 +91,7 @@ def prepare_new(docs,tok,saved,maxlen=512,*,long_diagnostics=None):
                 for q in d["rows"]:
                     require(len(q["pairs"])==len(q["gold"]),"F2_PAIR_SHAPE")
                     for j,(p,y) in enumerate(zip(q["pairs"],q["gold"])):
-                        ps,vs=span(p["p"]),span(p["v"])
+                        ps,vs=span(p["p"],q,j,"person"),span(p["v"],q,j,"attribute")
                         bounds=window_bounds(min(ps[0],vs[0]),max(ps[1],vs[1]),first,last,budget)
                         if bounds is None:
                             long_diagnostics["unscored_pairs"].append((q["index"],j))
@@ -89,7 +114,7 @@ def prepare_new(docs,tok,saved,maxlen=512,*,long_diagnostics=None):
             for q in d["rows"]:
                 require(len(q["pairs"])==len(q["gold"]),"F2_PAIR_SHAPE")
                 for j,(p,y) in enumerate(zip(q["pairs"],q["gold"])):
-                    pp.append(span(p["p"]));vv.append(span(p["v"]))
+                    pp.append(span(p["p"],q,j,"person"));vv.append(span(p["v"],q,j,"attribute"))
                     ys.append(float(y));ix.append((q["index"],j));fs.append(p["f"])
             require(bool(fs),"F2_EMPTY_DOCUMENT_PAIRS")
             structure=(scaler.transform(vec.transform(fs))*saved["multiplier"]).astype(np.float32)
@@ -115,7 +140,16 @@ def verify_scaler_schema(payload,T,saved):
     emit("V7_F2_SCALER_VERIFIED",training_documents_tokenized=0)
 
 
-def inference(a,S,payload,docs,*,long_diagnostics=None):
+def deferred_document_rows(docs, unscored_pairs):
+    # A partially evaluated document must not establish ownership or identity.
+    # Defer the entire document rather than use fabricated zero probabilities.
+    bad={i for i,_ in unscored_pairs}
+    return {q["index"] for d in docs if any(q["index"] in bad for q in d["rows"])
+            for q in d["rows"]}
+
+
+def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment=False,
+              defer_unscored_documents=False):
     import torch
     from transformers import AutoModel,AutoTokenizer
     from safetensors.torch import load_file
@@ -133,8 +167,24 @@ def inference(a,S,payload,docs,*,long_diagnostics=None):
     t0=time.perf_counter()
     verify_scaler_schema(payload,T,saved)
     tok=AutoTokenizer.from_pretrained(T.BASE,use_fast=True,**opts)
-    ds,rows=prepare_new(docs,tok,saved,512,long_diagnostics=long_diagnostics)
+    ds,rows=prepare_new(docs,tok,saved,512,long_diagnostics=long_diagnostics,review_boundary_alignment=review_boundary_alignment)
     t1=time.perf_counter()
+    deferred=set()
+    if defer_unscored_documents:
+        require(long_diagnostics is not None,"F2_DEFER_REQUIRES_DIAGNOSTICS")
+        deferred=deferred_document_rows(docs,long_diagnostics["unscored_pairs"])
+        if deferred:
+            require(all(all(r in deferred for r,_ in d["ix"]) or
+                        all(r not in deferred for r,_ in d["ix"]) for d in ds),"F2_DEFER_WINDOW_SCOPE")
+            before=len(ds)
+            ds=[d for d in ds if all(r not in deferred for r,_ in d["ix"])]
+            emit("V7_F2_LONG_DOCUMENT_DEFERRED",unscored_pairs=len(long_diagnostics["unscored_pairs"]),
+                 deferred_rows=len(deferred),skipped_windows=before-len(ds),raw_text_logged=False)
+        if not ds:
+            require(len(deferred)==len(rows),"F2_DEFER_EMPTY_SCOPE")
+            emit("V7_F2_INFERENCE_SKIPPED",deferred_rows=len(deferred),model_inference=False,
+                 preprocess_seconds=round(t1-t0,4))
+            return [None for _ in rows]
     model,info=AutoModel.from_pretrained(T.BASE,output_loading_info=True,attn_implementation="sdpa",**opts)
     require(not info.get("missing_keys") and not info.get("mismatched_keys"),"BASE_WEIGHTS")
     model.requires_grad_(False)
@@ -145,7 +195,8 @@ def inference(a,S,payload,docs,*,long_diagnostics=None):
     t2=time.perf_counter()
     probs=[[None]*len(q["pairs"]) for q in rows]
     if long_diagnostics is not None:
-        for r,j in long_diagnostics["unscored_pairs"]:probs[r][j]=0.0
+        for r,j in long_diagnostics["unscored_pairs"]:
+            if r not in deferred:probs[r][j]=0.0
         emit("V7_F2_LONG_WINDOWS",documents=long_diagnostics["documents"],windows=long_diagnostics["windows"],unscored_pairs=len(long_diagnostics["unscored_pairs"]))
     batches=T.batches(ds,a.batch,a.batch*512) if ds else []
     with torch.inference_mode():
@@ -155,11 +206,13 @@ def inference(a,S,payload,docs,*,long_diagnostics=None):
             for (r,j),v in zip(b[-1],z):
                 require(probs[r][j] is None,"DUP_SCORE");probs[r][j]=v
             emit("V7_F2_INFERENCE_PROGRESS",batch=i,total_batches=len(batches))
-    require(all(all(v is not None and np.isfinite(v) and 0<=v<=1 for v in z) for z in probs),"SCORE_COVERAGE")
+    require(all(all(v is None for v in z) if i in deferred else
+                all(v is not None and np.isfinite(v) and 0<=v<=1 for v in z)
+                for i,z in enumerate(probs)),"SCORE_COVERAGE")
     emit("V7_F2_INFERENCE_TIMING",preprocess_seconds=round(t1-t0,4),
          model_load_seconds=round(t2-t1,4),forward_seconds=round(time.perf_counter()-t2,4),
          training_rows_tokenized=0,training_executed=False)
-    return probs
+    return [None if i in deferred else z for i,z in enumerate(probs)]
 
 
 def score_checked(a,S,payload,docs):
@@ -202,6 +255,31 @@ def self_test():
     require(len(w["ids"])==12 and w["ix"]==[(1,0)]
             and w["ids"][w["p"][0][0]:w["p"][0][1]]==[27,28]
             and w["ids"][w["v"][0][0]:w["v"][0][1]]==[33,34],"F2_WINDOW_OFFSETS")
+    # Tokenizers may omit spaces at span edges, including manually selected
+    # leading/trailing spaces. Preserve original offsets and only use mapped tokens.
+    txt=" abc "
+    off=np.asarray([(0,0),(1,2),(2,3),(3,4),(0,0)])
+    valid=off[:,1]>off[:,0]
+    require(aligned_span(txt,off,valid,[0,5],review_boundary_alignment=True)==[1,4],"F2_REVIEW_EDGE_ALIGN")
+    require(aligned_span(txt,off,valid,[1,4])==[1,4],"F2_REVIEW_EXACT_UNCHANGED")
+    for source,ab,enabled in ((txt,[0,5],False),("XabcY",[0,5],True),(txt,[0,1],True)):
+        try:aligned_span(source,off,valid,ab,review_boundary_alignment=enabled)
+        except RuntimeError as e:require(str(e)=="F2_SPAN_COVERAGE","F2_REVIEW_REJECTION_CODE")
+        else:raise RuntimeError("F2_REVIEW_INVALID_ALIGNMENT_ACCEPTED")
+    class SpaceSkippingTokenizer:
+        def __call__(self,texts,**kwargs):
+            return {"input_ids":[[1]+[10+i for i,c in enumerate(t) if not c.isspace()]+[2] for t in texts],
+                    "offset_mapping":[[(0,0)]+[(i,i+1) for i,c in enumerate(t) if not c.isspace()]+[(0,0)] for t in texts]}
+    reviewed=dict(text="abc  def ",rows=[row(0,[([0,3],[4,9])])])
+    prepared,_=prepare_new([reviewed],SpaceSkippingTokenizer(),saved,12,review_boundary_alignment=True)
+    require(prepared[0]["p"]==[[1,4]] and prepared[0]["v"]==[[4,7]]
+            and reviewed["rows"][0]["pairs"][0]["v"]==[4,9],"F2_REVIEW_PREPARE_EDGE_SPAN")
+    require(deferred_document_rows([short,long],[(1,1)])=={1},"F2_DEFER_DOC_SCOPE")
+    more=dict(text=long["text"],rows=long["rows"]+[row(2,[([1,2],[3,4])])])
+    require(deferred_document_rows([short,more],[(1,1)])=={1,2},"F2_DEFER_ALL_DOC_ROWS")
+    require(not deferred_document_rows([short,more],[]),"F2_DEFER_COMPLETE_UNCHANGED")
+    emit("V7_F2_LONG_DOCUMENT_DEFER_SELF_TEST_PASS")
+    emit("V7_F2_REVIEW_ALIGNMENT_SELF_TEST_PASS")
     emit("V7_F2_WINDOW_SELF_TEST_PASS")
 
 if __name__=="__main__":self_test()

@@ -111,6 +111,8 @@ async def protected_validation_error(request,exc):
 app.include_router(business_router)
 from starter.v7_admin_documents import router as v7_documents_router
 app.include_router(v7_documents_router)
+from starter.v7_review_jobs import router as review_jobs_router
+app.include_router(review_jobs_router)
 if V7_SYNTHETIC_UI and (not V7_HOLDOUT2 or V7_REBUILD_REVIEW):
     from starter.v7_document_review import router as v7_review_router
     app.include_router(v7_review_router)

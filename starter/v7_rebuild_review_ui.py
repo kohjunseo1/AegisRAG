@@ -249,10 +249,16 @@ def build_approval_backend(a,env,key,*,shared_detector=None,detect_document=None
                 emit("V7_REBUILD_REVIEW_TIMING",doc_id=doc,db_read_seconds=round(read_seconds,4),
                     prepare_and_relation_seconds=round(relation_seconds,4),storage_plan_seconds=round(plan_seconds,4),
                     commit_and_verify_seconds=round(time.perf_counter()-t3,4),gb_fit_reused=batch_fit is not None)
+                from .v7_rebuild_append_preflight import deferred_docs
+                held=doc in deferred_docs(new_records)
                 emit("V7_REBUILD_REVIEW_COMMITTED",doc_id=doc,ready=len(ready)+1,
-                     new_f2_rows=len(new_records),old_f2_inference=0,old_embedding_inference=0,
+                     new_f2_rows=len(new_records),new_f2_scored_rows=0 if held else len(new_records),
+                     new_f2_deferred_rows=len(new_records) if held else 0,
+                     relation_status="UNRESOLVED_LONG_DOCUMENT" if held else "EVALUATED",
+                     old_f2_inference=0,old_embedding_inference=0,
                      gb_training=False,db=DB,port=PORT)
-                return dict(doc_id=doc,privacy_status="READY",approved=True,indexed=True)
+                return dict(doc_id=doc,privacy_status="READY",approved=True,indexed=True,
+                            relation_status="UNRESOLVED_LONG_DOCUMENT" if held else "EVALUATED")
         except HTTPException:raise
         except Exception as e:
             import re

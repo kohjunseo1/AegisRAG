@@ -28,7 +28,7 @@ def enabled():
     return os.getenv("AEGIS_V7_REBUILD_REVIEW")=="1"
 
 
-def preload():
+def preload(*,worker=False):
     global _CONTEXT,_LOCK
     from . import config
     manual_h2=os.getenv("AEGIS_V7_HOLDOUT2_MANUAL_REVIEW")=="1"
@@ -76,7 +76,7 @@ def preload():
                 emit("V7_H2_MANUAL_REVIEW_PREFLIGHT",ready=len(ready),pending=sum(r[1]=="REVIEW_REQUIRED" for r in docs),db_writes=False)
         require(permitted(auth_row(cur,"businessadmin")),"REBUILD_ADMIN_REQUIRED_RUN_IMPORT_ADMINS")
     t=time.perf_counter()
-    if native:
+    if native and not worker:
         from . import v7_final_ui_preview as final
         require(final.RUNTIME is not None,"REBUILD_FINAL_RUNTIME_REQUIRED")
         det=final.RUNTIME["detector"];_LOCK=final.LOCK
@@ -118,7 +118,7 @@ def preload():
     if read_only:approve=batch=None
     else:
         approve,batch=build_approval_backend(a,env,key,shared_detector=det,detect_document=detect,with_batch=True,shared_raw=raw,
-            shared_dense=final.RUNTIME["dense"] if native else None)
+            shared_dense=final.RUNTIME["dense"] if native and not worker else None)
     _CONTEXT=dict(a=a,env=env,key=key,raw=raw,detect=detect,approve=approve,batch=batch,cache=cache,read_only=read_only)
     emit("V7_REBUILD_REVIEW_PRELOAD",ner_seconds=round(time.perf_counter()-t,3),cache_capacity=128)
     emit("V7_REBUILD_EXISTING_REVIEW_READY",db=DB,port=PORT,existing_ui=True,existing_login=True,
@@ -164,7 +164,10 @@ def inventory(request):
         with connect(ctx["env"]) as c:
             c.row_factory=dict_row
             c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            return {"items":review_inventory(c),"batch_supported":not ctx["read_only"],"read_only":ctx["read_only"]}
+            from .v7_review_jobs import enabled as jobs_enabled
+            queued=jobs_enabled()
+            return {"items":review_inventory(c),"batch_supported":not ctx["read_only"] and not queued,
+                    "read_only":ctx["read_only"],"jobs_enabled":queued and not ctx["read_only"]}
 
 
 def detail(request,doc):
@@ -201,6 +204,8 @@ def detail(request,doc):
 
 
 def approve(request,body):
+    from .v7_review_jobs import enabled as jobs_enabled
+    if jobs_enabled():raise HTTPException(409,"V7_REVIEW_JOB_REQUIRED")
     ctx=context()
     if ctx["read_only"]:raise HTTPException(409,"Holdout2 검토 목록은 읽기 전용입니다. 증분 승인 검증은 기존 환경에서 수행하세요.")
     with _LOCK:
@@ -213,6 +218,8 @@ def approve(request,body):
 
 
 def approve_batch(request,documents):
+    from .v7_review_jobs import enabled as jobs_enabled
+    if jobs_enabled():raise HTTPException(409,"V7_REVIEW_JOB_REQUIRED")
     ctx=context()
     if ctx["read_only"]:raise HTTPException(409,"Holdout2 검토 목록은 읽기 전용입니다. 증분 승인 검증은 기존 환경에서 수행하세요.")
     with _LOCK:

@@ -167,7 +167,7 @@ def me(request: Request):
             'search_scope': user['search_scope'], 'can_restore': user['can_restore'], 'restore': restore_of(user),
             'can_review_persons': bool(not config.V7_REBUILD_E2E and user['can_manage_users'] and user['can_review_persons']),
             'v7_review_available': bool(synthetic_admin_preview and os.getenv('AEGIS_V7_REBUILD_REVIEW')=='1'),
-            'v7_document_add_available': bool(synthetic_admin_preview and os.getenv('AEGIS_V7_HOLDOUT2_MANUAL_REVIEW')=='1'),
+            'v7_document_add_available': bool(synthetic_admin_preview and os.getenv('AEGIS_V7_HOLDOUT2_MANUAL_REVIEW')=='1' and os.getenv('AEGIS_V7_REVIEW_JOBS')!='1'),
             'v7_document_view_available': bool(user['can_manage_users'] and os.getenv('AEGIS_V7_FINAL_UI')=='1')}
 
 

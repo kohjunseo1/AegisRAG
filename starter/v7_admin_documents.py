@@ -98,7 +98,10 @@ def document_content(doc_id:str,request:Request):
 def add_document(body:NewDocument,request:Request):
     from . import v7_final_ui_preview as final,v7_rebuild_review_backend as rb
     from .v7_rebuild_auto_ingest import ingest_rows
+    from .v7_review_jobs import enabled as review_jobs_enabled
     from .db import rag_conn
+    if review_jobs_enabled():
+        raise HTTPException(409,"신규 문서의 비동기 원본 저장 연결을 먼저 검증해야 합니다.")
     if os.getenv("AEGIS_V7_HOLDOUT2_MANUAL_REVIEW")!="1" or not rb.enabled():
         raise HTTPException(409,"V7 신규 적재가 활성화되지 않았습니다.")
     text=body.text.replace("\r\n","\n").replace("\r","\n").strip()

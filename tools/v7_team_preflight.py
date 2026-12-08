@@ -40,8 +40,8 @@ def main():
         if rev in revisions:
             errors.append("DUPLICATE_REVISION " + rev)
         revisions[rev] = obj.get("down_revision")
-    if revisions.get("0008") != "0007" or revisions.get("0009") != "0008":
-        errors.append("MIGRATION_CHAIN_0007_0008_0009")
+    if revisions.get("0008") != "0007" or revisions.get("0009") != "0008" or revisions.get("0010") != "0009":
+        errors.append("MIGRATION_CHAIN_0007_0008_0009_0010")
     if len(set(revisions) - {v for v in revisions.values() if isinstance(v,str)}) != 1:
         errors.append("MIGRATION_HEAD_COUNT")
     if "ALL" not in read("migrations/versions/0008_policy_search_all.py"):

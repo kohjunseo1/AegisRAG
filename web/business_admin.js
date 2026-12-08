@@ -459,7 +459,8 @@ const V7_REVIEW_ERRORS={
 };
 async function bindV7Detect(){
   const root=$('dList');if(!root)return;
-  let tab="pending",rows=[],busy=false,batchSupported=false;
+  let tab="pending",rows=[],busy=false,batchSupported=false,jobsEnabled=false;
+  const activeJobs=new Set();let pollTimer=null;
   const drafts=new Map(),opened=new Set(),chosen=new Set(),results=new Map();
   const alive=()=>root.isConnected;
   const bulk=$('dBulk');bulk.hidden=false;$('dTiles').replaceChildren();$('dExport').hidden=true;
@@ -470,7 +471,7 @@ async function bindV7Detect(){
   function node(tag,text,css){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(css)n.style.cssText=css;return n}
   function ready(d){return !!d&&d.items.length>0&&d.items.every(i=>d.choices[i.id]?.label)}
   function bulkState(){
-    const n=[...chosen].filter(id=>ready(drafts.get(id))).length;
+    const n=[...chosen].filter(id=>ready(drafts.get(id))&&!activeJobs.has(id)).length;
     bulk.disabled=busy||!n;bulk.textContent="선택한 "+n+"건 승인 및 자동 적재";
   }
   function render(){
@@ -485,16 +486,16 @@ async function bindV7Detect(){
       const card=node("section",undefined,"display:block;border:1px solid #ead6ad;border-radius:16px;background:#fffdf8;padding:20px;margin:12px 0");card.className="ditem";
       const line=node("div",undefined,"display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap");
       const left=node("div",undefined,"display:flex;align-items:center;gap:9px");
-      if(!done){const cb=node("input");cb.type="checkbox";cb.checked=chosen.has(id);cb.disabled=busy||!ready(d);cb.setAttribute("aria-label",id+" 일괄 적재 선택");cb.onchange=()=>{if(cb.checked)chosen.add(id);else chosen.delete(id);bulkState()};left.append(cb)}
+      if(!done){const cb=node("input");cb.type="checkbox";cb.checked=chosen.has(id);cb.disabled=busy||activeJobs.has(id)||!ready(d);cb.setAttribute("aria-label",id+" 일괄 적재 선택");cb.onchange=()=>{if(cb.checked)chosen.add(id);else chosen.delete(id);bulkState()};left.append(cb)}
       const heading=node("strong","문서 "+id+" · "+(x.doc_type||"업무 문서")+" · "+(done?"적재 완료":ready(d)?"검토 완료 · 적재 대기":"검토 대기"));heading.dataset.reviewHeading="1";heading.dataset.prefix="문서 "+id+" · "+(x.doc_type||"업무 문서")+" · ";left.append(heading);line.append(left);
       if(!done){
-        const b=node("button",opened.has(id)?"접기":"본문 전체 보기");b.type="button";b.className="ghostBtn";b.disabled=busy;
-        b.onclick=async()=>{if(busy)return;if(opened.has(id)){opened.delete(id);render();return}if(!drafts.has(id)){b.disabled=true;b.textContent="불러오는 중…";try{const data=await liveApi("/api/v7-review/"+encodeURIComponent(id));if(!alive())return;drafts.set(id,{...data,choices:Object.fromEntries(data.items.map(i=>[i.id,{start:i.start,end:i.end,label:""}]))});}catch(e){results.set(id,errorText(e));render();return}}opened.add(id);render()};
+        const b=node("button",opened.has(id)?"접기":"본문 전체 보기");b.type="button";b.className="ghostBtn";b.disabled=busy||activeJobs.has(id);
+        b.onclick=async()=>{if(busy||activeJobs.has(id))return;if(opened.has(id)){opened.delete(id);render();return}if(!drafts.has(id)){b.disabled=true;b.textContent="불러오는 중…";try{const data=await liveApi("/api/v7-review/"+encodeURIComponent(id));if(!alive())return;drafts.set(id,{...data,choices:Object.fromEntries(data.items.map(i=>[i.id,{start:i.start,end:i.end,label:""}]))});}catch(e){results.set(id,errorText(e));render();return}}opened.add(id);render()};
         line.append(b)
       }
       card.append(line);
       if(results.has(id))card.append(node("p",results.get(id),"margin:8px 0;color:#92501f"));
-      if(!done&&d&&opened.has(id))renderEditor(card,d,id);
+      if(!done&&d&&opened.has(id)&&!activeJobs.has(id))renderEditor(card,d,id);
       root.append(card);
     }
     if(!root.children.length)root.textContent=tab==="pending"?"검토 대기 문서가 없습니다.":"표시할 문서가 없습니다.";
@@ -591,16 +592,48 @@ async function bindV7Detect(){
     if(!d.items.length)panel.append(node("p","표시할 의심 부분이 없습니다. 자동 적재하지 않습니다."));
     panel.append(status);card.append(panel);
   }
-  async function refresh(){const data=await liveApi("/api/v7-review");if(!alive())return;rows=data.items||[];batchSupported=data.batch_supported===true;for(const r of rows){if(r.privacy_status==="READY"){chosen.delete(r.document_id);drafts.delete(r.document_id);opened.delete(r.document_id)}}render()}
+  function pollJobs(){
+    if(pollTimer!==null)clearTimeout(pollTimer);
+    if(alive()&&jobsEnabled&&activeJobs.size)pollTimer=setTimeout(async()=>{if(!alive())return;try{await refresh()}catch(e){if(alive()){$('dNote').textContent='작업 상태를 다시 확인하는 중…';pollJobs()}}},3000);
+  }
+  async function refresh(){
+    const data=await liveApi("/api/v7-review");if(!alive())return;
+    rows=data.items||[];batchSupported=data.batch_supported===true;jobsEnabled=data.jobs_enabled===true;
+    if(jobsEnabled){
+      const state=await liveApi("/api/v7-review-jobs");if(!alive())return;
+      activeJobs.clear();const seen=new Set();
+      for(const j of state.jobs||[]){
+        if(seen.has(j.doc_id))continue;seen.add(j.doc_id);
+        if(j.state==="QUEUED"||j.state==="RUNNING"){activeJobs.add(j.doc_id);chosen.delete(j.doc_id);opened.delete(j.doc_id)}
+        results.set(j.doc_id,j.state==="QUEUED"?"적재 대기":j.state==="RUNNING"?"서버 적재 처리 중":j.state==="SUCCEEDED"?(j.relation_status==="UNRESOLVED_LONG_DOCUMENT"?"적재 완료 · 장문 인물 관계 미확정":"승인 및 적재 완료"):"적재 실패 · "+(j.error||"상태 확인 필요"));
+      }
+    }
+    for(const r of rows)if(r.privacy_status==="READY"){chosen.delete(r.document_id);drafts.delete(r.document_id);opened.delete(r.document_id)}
+    render();if(jobsEnabled&&activeJobs.size)$('dNote').textContent="서버 적재 작업 "+activeJobs.size+"건 · 화면 이동 및 재접속 가능";
+    pollJobs();
+  }
   bulk.onclick=async()=>{
-    if(busy)return;const ids=[...chosen].filter(id=>ready(drafts.get(id))&&rows.some(r=>r.document_id===id&&r.privacy_status==="REVIEW_REQUIRED"));if(!ids.length)return;
+    if(busy)return;const ids=[...chosen].filter(id=>!activeJobs.has(id)&&ready(drafts.get(id))&&rows.some(r=>r.document_id===id&&r.privacy_status==="REVIEW_REQUIRED"));if(!ids.length)return;
     if(!window.confirm("선택한 "+ids.length+"건의 검토 결과를 확정하고 자동 적재할까요?"))return;
     busy=true;render();let ok=0,failed=0;
     function record(id,res){
-      if(res.indexed&&res.privacy_status==="READY"){ok++;results.set(id,"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY"}
+      if(res.indexed&&res.privacy_status==="READY"){ok++;results.set(id,res.relation_status==="UNRESOLVED_LONG_DOCUMENT"?"승인 및 적재 완료 · 장문 인물 관계 미확정":"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY"}
       else{failed++;results.set(id,errorText(new Error(res.error||"적재 완료를 확인하지 못했습니다.")))}
     }
     const payload=id=>{const d=drafts.get(id);return {doc_id:id,source_hash:d.source_hash,choices:d.choices,confirmed:true}};
+    if(jobsEnabled){
+      let accepted=0;
+      for(const id of ids){
+        try{
+          const requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
+          const j=await liveApi("/api/v7-review-jobs",{request_id:requestId,document:payload(id)});
+          if(!["QUEUED","RUNNING","SUCCEEDED"].includes(j.state))throw Error(j.error||"V7_JOB_FAILED");
+          accepted++;chosen.delete(id);opened.delete(id);results.set(id,"서버 작업 접수 완료");
+        }catch(e){results.set(id,errorText(e)+" · 작업 목록을 확인하세요.")}
+      }
+      busy=false;if(alive()){tab="all";try{await refresh()}catch(e){render()}toast("적재 작업 접수 "+accepted+"건 · 결과는 작업 목록에서 확인")}
+      return;
+    }
     if(batchSupported&&ids.length>1){
       for(let n=0;n<ids.length;n+=16){
         const part=ids.slice(n,n+16);

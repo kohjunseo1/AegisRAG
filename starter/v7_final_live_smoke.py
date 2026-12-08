@@ -65,7 +65,7 @@ def load_runtime(a,*,resident=None):
         base_snapshot=json.loads(a.snapshot.read_text())
         def connect():return psycopg.connect(host='127.0.0.1',port=5545,dbname='aegisrag_v7_e2e',user='migration_user',password=env['MIGRATION_PASSWORD'],connect_timeout=5)
         def guard(cur):
-            cur.execute('SELECT version_num FROM public.alembic_version');require(cur.fetchall()==[('0009',)],'MIGRATION_GUARD');cur.execute("SELECT status FROM auth.data_version WHERE version='v1'");require(cur.fetchall()==[('BUILDING',)],'NOT_BUILDING')
+            cur.execute('SELECT version_num FROM public.alembic_version');require(cur.fetchall()==[('0010',)],'MIGRATION_GUARD');cur.execute("SELECT status FROM auth.data_version WHERE version='v1'");require(cur.fetchall()==[('BUILDING',)],'NOT_BUILDING')
     def read(cur):
         cur.execute("SELECT c.chunk_id,c.doc_id,c.chunk_idx,c.masked_text,c.tokens FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id WHERE d.privacy_status='READY' ORDER BY c.doc_id,c.chunk_idx");return cur.fetchall()
     with connect() as conn,conn.cursor() as cur:
