@@ -56,6 +56,13 @@ CHECKS = (
     ("FINAL_UI", ["-m", "starter.v7_final_ui_preview", "--self-test"]),
     ("STORAGE", ["-m", "starter.v7_rebuild_store", "--self-test"]),
     ("GB_SELF_TEST", ["-m", "starter.v7_gb_store", "--self-test"]),
+    ("REVIEW_SPANS", ["-m", "starter.v7_document_review", "--self-test"]),
+    ("F2_LONG_WINDOWS", ["-m", "starter.v7_f2_inference"]),
+    ("F2_APPEND_SEAL", ["-m", "starter.v7_rebuild_append_preflight", "--self-test"]),
+    ("CLOUD_DRAIN", ["-m", "unittest", "server_admin.test_cloud.CloudOperationsTest.test_drain_timeout_keeps_node_excluded",
+                     "server_admin.test_cloud.CloudOperationsTest.test_unknown_active_status_never_stops_server",
+                     "server_admin.test_cloud.CloudOperationsTest.test_drain_recovers_after_temporary_status_timeout",
+                     "server_admin.test_cloud.CloudOperationsTest.test_restart_drains_then_restarts_and_restores_traffic", "-v"]),
 )
 
 

@@ -1,0 +1,27 @@
+# Team runtime acceptance (not deployment approval)
+
+Baseline: ff851d1 offline 10/10; personal 737b4b8. No model or DB change in this patch.
+
+## Confirmed code findings and first fix
+
+- Generated Nginx configuration uses proxy_read_timeout 120s and upstream failover. This is not a measured production timeout, nor a process execution limit. Do not increase it to mask unbounded synchronous inference.
+- Cloud drain previously treated missing /__node/active as zero. Now only a confirmed nonnegative integer zero permits stop; missing/malformed data retries until the existing deadline, then keeps node excluded and defers termination. Regression tests cover timeout, malformed status, recovery, normal drain/restart.
+- Review jobs already implement 202 enqueue, persistent QUEUED/RUNNING/SUCCEEDED/FAILED, single advisory-lock worker, bounded restart recovery, approval provenance and actor revalidation. This is staging code, not proven live. Queue enabled disables the synchronous new-document endpoint intentionally: durable protected new-document payload, idempotency and ownership publication are still required.
+- UI/HTTP new-document cap is 20,000 characters; job choices cap 2,000 and span end 20,000. F2 context is 512 tokenizer tokens, not characters. Long pairs that do not fit one window defer the entire attribute row rather than score missing competitors as negative. Existing incremental long-window path is Holdout2-gated. Initial ingestion and general team append require parity-safe coverage validation. Do not silently truncate, fabricate links or weaken privacy checks.
+- Personal historical H20185 with 54 deferred rows remains an acceptance case, not a solved relation-extraction problem.
+- Current production startup guard, BUILDING/v1 and local target guards remain. Real deployment needs ACTIVE/version-aware SQL, least privilege, actual authorization and shared state, not removal of guards.
+
+## Acceptance matrix (pending unless separately logged)
+
+| Area | Required integration tests |
+|---|---|
+| HTTP and queue | Request exceeding 120s; HTTP disconnect; duplicate/retry; lost acknowledgement; refresh/relogin; worker crash before and after commit; job polling; concurrent approvals; restart and permission revocation |
+| Drain | Busy and unknown nodes must not stop; routing excluded until safe; worker lifecycle independently supervised; no automatic destructive force-stop |
+| Inputs | 600-character chunk boundary; 511/512/513 tokenizer tokens; 19,999/20,000/20,001 code points; 2,000/2,001 review choices; Korean and astral Unicode offsets; long existing records; controlled resource caps with explicit UI errors |
+| F2 / identity | Short-score parity; long within-window and beyond-window candidates; partial/all deferred attributes; no invented owner; old relation/embedding reuse; H20185; both initial and incremental ingestion |
+| DB / security | Team base migration and additive V7 changes; isolated fresh and existing database; correct active version; role/ACL change; no raw text external send; audited restoration; rollback and duplicate protection |
+| Nodes | Node A/B same version and corpus revision; request and conversation continuity; refresh after append; stale-node denial; safe restart under load |
+| UI | Team existing admin/staff functions plus V7 review, search, partial restoration, metadata, document add; truthful pending/failed/committed state; no leaked raw response |
+| Evaluation | H1 then H2 append vs fresh combined; 54 selected demo requests and 23 ACL checks; seven PII types; independent accuracy and latency |
+
+Offline runner now includes review span, F2 window and signed append tests plus cloud drain mocks. They do not run inference, a real worker, Nginx, database migration or a provider. No deployment authorization.

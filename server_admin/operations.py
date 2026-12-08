@@ -304,9 +304,16 @@ def drain(node):
         deadline=time.monotonic()+limit
         while time.monotonic()<deadline:
             info=node_json(node,'/__node/active')
-            if info is None:return            # 응답이 없으면 처리 중인 요청도 없음
-            progress.update(active_requests=info.get('active'))
-            if not info.get('active'):return
+            # An unreachable or malformed status endpoint is not proof of
+            # zero requests. Leave the node excluded, retry until the drain
+            # deadline, and never terminate a potentially busy process.
+            active=info.get('active') if isinstance(info,dict) else None
+            if type(active) is not int or active<0:
+                progress.update(active_requests=None)
+                time.sleep(.5)
+                continue
+            progress.update(active_requests=active)
+            if active==0:return
             time.sleep(.5)
         raise DrainDeferred("설정한 시간 안에 요청이 끝나지 않아 중지를 보류했습니다. 트래픽 제외 상태를 유지합니다.")
     balancer=proxy_status()

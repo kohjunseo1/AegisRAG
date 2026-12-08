@@ -151,6 +151,29 @@ class CloudOperationsTest(unittest.TestCase):
         service.assert_not_called()
         self.assertFalse(read_private("operations.json")["nodes"]["node1"]["enabled"])
 
+    def test_unknown_active_status_never_stops_server(self):
+        for invalid in (None, {}, {"active": None}, {"active": False},
+                        {"active": -1}, {"active": "0"}):
+            with self.subTest(status=invalid):
+                write_private("operations.json", cloud_config())
+                with mock.patch.object(op, "node_json", return_value=invalid), \
+                     mock.patch.object(op, "healthy", return_value=True), \
+                     mock.patch.object(cloud, "apply_nginx"), \
+                     mock.patch.object(cloud, "service") as service, \
+                     mock.patch.object(op, "audit"), mock.patch.object(time, "sleep"), \
+                     mock.patch.object(time, "monotonic", side_effect=itertools_count()):
+                    with self.assertRaises(op.DrainDeferred):
+                        op.control("node1", "stop", "node1:stop")
+                service.assert_not_called()
+                self.assertFalse(read_private("operations.json")["nodes"]["node1"]["enabled"])
+
+    def test_drain_recovers_after_temporary_status_timeout(self):
+        with mock.patch.object(op, "node_json", side_effect=[None, {"active": 1}, {"active": 0}]), \
+             mock.patch.object(op, "healthy", return_value=True), \
+             mock.patch.object(cloud, "apply_nginx"), mock.patch.object(time, "sleep"):
+            op.drain("node1")
+        self.assertFalse(read_private("operations.json")["nodes"]["node1"]["enabled"])
+
     def test_setup_checks_ssh_and_applies_nginx(self):
         write_private("operations.json", {"provider": "local"})
         with mock.patch.object(cloud, "check_node") as check, mock.patch.object(cloud, "apply_nginx") as apply, mock.patch.object(op, "audit"):
