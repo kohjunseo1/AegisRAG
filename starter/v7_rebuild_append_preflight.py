@@ -102,11 +102,53 @@ def identity(a,S,snap,fp):
         raw_inference_sha256=digest(Path(__file__).with_name("v7_raw_ingestion.py")))
 
 
-def bootstrap_registry(a,env,key,snap,rows,ready,fit,capture):
+def capture_batch(key,records,docs,mapping,probs):
+    batch=record_rows(key,docs,mapping,probs)
+    validate_rows(key,batch,docs,mapping)
+    require(not ({tuple(r["occurrence"]) for r in records}&
+                 {tuple(r["occurrence"]) for r in batch}),"F2_BATCH_OVERLAP")
+    records.extend(batch)
+
+
+def replay_batch(a,key,fit,rows,meta,tag,expected=None):
+    # Bind resumable checkpoints to the exact database, model, source and inputs.
+    fp=scoped(key,"f2_bootstrap_batch_v1",[meta,tag,
+        [(d,sha(t.encode()),es) for d,t,es in rows],
+        digest(Path(__file__)),digest(Path(__file__).with_name("v7_f2_inference.py"))])
+    path=private_path(a.f2_cache.with_name(a.f2_cache.name+"."+tag+"."+fp[:20]+".partial"))
+    ready={d:sha(t.encode()) for d,t,_ in rows}
+    def check(snap,records):
+        require(source_index(snap)==ready,"F2_BATCH_SNAPSHOT_SCOPE")
+        prior_tuple(snap,rows,key)
+        require(all(r["occurrence"][0] in ready for r in records),"F2_BATCH_RECORD_SCOPE")
+        if expected is not None:
+            parity=compare(prior_tuple(expected,rows,key),prior_tuple(snap,rows,key),set(ready))
+            emit("V7_H2_F2_BASE_BATCH_PARITY",**parity)
+            require(parity["exact_common_scope_parity"],"H2_F2_BASE_BATCH_DRIFT")
+    if path.exists():
+        payload=unseal(key,read_private(path))
+        require(payload["fingerprint"]==fp,"F2_BATCH_CHECKPOINT_DRIFT")
+        snap,records=payload["snapshot"],payload["records"]
+        check(snap,records)
+        emit("V7_F2_BOOTSTRAP_BATCH_REUSED",batch=tag,documents=len(rows),relation_rows=len(records),model_inference=0)
+        return snap,records
+    records=[]
+    def capture(docs,mapping,probs):
+        capture_batch(key,records,docs,mapping,probs)
+    snap=infer_registry(a,rows,key,fit=fit,on_f2=capture)
+    check(snap,records)
+    data=seal(key,dict(fingerprint=fp,snapshot=snap,records=records))
+    write_new(path,data)
+    require(read_private(path)==data,"F2_BATCH_CHECKPOINT_READBACK")
+    emit("V7_F2_BOOTSTRAP_BATCH_SAVED",batch=tag,documents=len(rows),relation_rows=len(records))
+    return snap,records
+
+
+def bootstrap_registry(a,env,key,snap,rows,ready,fit,meta):
     """Reproduce the actual frozen construction scope; never change the DB graph."""
     from . import config
     if not config.V7_HOLDOUT2_FINAL:
-        return infer_registry(a,rows,key,fit=fit,on_f2=capture)
+        return replay_batch(a,key,fit,rows,meta,"initial",snap)
     from . import v7_holdout2_baseline as H
     from .v7_holdout2_improve import verify_source,merge_registry
     origin=H.ROOT/"baseline_v2";final=H.ROOT/"improved_v1"
@@ -144,13 +186,12 @@ def bootstrap_registry(a,env,key,snap,rows,ready,fit,capture):
     new_rows=[lookup[d] for d in recovered_ids]
     emit("V7_H2_F2_BATCH_REPLAY",baseline_documents=len(baseline_rows),recovered_documents=len(new_rows),
          cross_batch_merge=False,db_writes=False)
-    rebuilt_old=infer_registry(a,baseline_rows,key,fit=fit,on_f2=capture)
-    parity=compare(prior_tuple(old_snap,baseline_rows,key),prior_tuple(rebuilt_old,baseline_rows,key),set(old_ready))
-    emit("V7_H2_F2_BASE_BATCH_PARITY",**parity)
-    require(parity["exact_common_scope_parity"],"H2_F2_BASE_BATCH_DRIFT")
-    if not new_rows:return rebuilt_old
-    rebuilt_new=infer_registry(a,new_rows,key,fit=fit,on_f2=capture)
-    return merge_registry(rebuilt_old,rebuilt_new,key)
+    rebuilt_old,old_records=replay_batch(a,key,fit,baseline_rows,meta,"baseline",old_snap)
+    if not new_rows:return rebuilt_old,old_records
+    rebuilt_new,new_records=replay_batch(a,key,fit,new_rows,meta,"recovered")
+    require(not ({tuple(r["occurrence"]) for r in old_records}&
+                 {tuple(r["occurrence"]) for r in new_records}),"F2_BATCH_OVERLAP")
+    return merge_registry(rebuilt_old,rebuilt_new,key),old_records+new_records
 
 
 def run(a,env,key):
@@ -165,13 +206,9 @@ def run(a,env,key):
         fit=load(a,key,S)
         meta=identity(a,S,snap,fp)
         if a.bootstrap:
-            records=[]
-            def capture(docs,mapping,probs):
-                records.extend(record_rows(key,docs,mapping,probs))
-                validate_rows(key,records,docs,mapping)
             emit("V7_REBUILD_F2_BOOTSTRAP_START",ready_documents=len(rows),
                  one_time=True,gb_training=False,ner_inference=False,embedding_inference=False)
-            rebuilt=bootstrap_registry(a,env,key,snap,rows,ready,fit,capture)
+            rebuilt,records=bootstrap_registry(a,env,key,snap,rows,ready,fit,meta)
             records.sort(key=lambda r:tuple(r["occurrence"]))
             # Verify the cached row inputs against the exact future append
             # build across all READY records before installing anything.
@@ -217,6 +254,19 @@ def self_test():
     records=record_rows(key,docs,mapping,[[.7]])
     require(validate_rows(key,records,docs,mapping)==[[.7]],"F2_BASELINE_TEST")
     require(unseal(key,seal(key,records))==records,"F2_BASELINE_SEAL_TEST")
+    # Two independent batches start row indices at zero.
+    v2=("B","phone_number",5,9);m2=("B",0,4)
+    mapping2={0:(v2,[m2],[[0]])}
+    docs2=[dict(text="synthetic2",rows=[dict(index=0,groups=[[0]],pairs=[{"f":{}}])])]
+    collected=[]
+    capture_batch(key,collected,docs,mapping,[[.7]])
+    capture_batch(key,collected,docs2,mapping2,[[.2]])
+    joint_docs=docs+[dict(text="synthetic2",rows=[dict(index=1,groups=[[0]],pairs=[{"f":{}}])])]
+    require(validate_rows(key,collected,joint_docs,{0:mapping[0],1:mapping2[0]})==[[.7],[.2]],"F2_BATCH_COMBINED_TEST")
+    try:capture_batch(key,collected,docs,mapping,[[.7]])
+    except RuntimeError as e:require(str(e)=="F2_BATCH_OVERLAP","F2_BATCH_OVERLAP_TEST_ERROR")
+    else:raise RuntimeError("F2_BATCH_DUPLICATE_ACCEPTED")
+    emit("V7_F2_MULTI_BATCH_SELF_TEST_PASS")
     bad=[dict(records[0],input_hmac="wrong")]
     try:validate_rows(key,bad,docs,mapping)
     except RuntimeError as e:require(str(e)=="F2_BASELINE_INPUT_DRIFT","F2_BASELINE_TEST_ERROR")
