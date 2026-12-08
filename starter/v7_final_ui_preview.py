@@ -561,7 +561,10 @@ def chat(request,text,conversation_id=None):
         # Local synthetic evaluation metadata; never include raw provider text.
         response["answer_diagnostics"]=dict(policy=v2.POLICY if v2_enabled else "baseline",verification_enabled=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1"),repair_only=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1" and os.getenv("AEGIS_V7_ANSWER_REPAIR_ONLY")=="1"),evidence_lines=out.get("evidence_lines",[]),model_shape=out.get("model_shape",{}),output_redacted=out.get("output_redacted",False),output_scan_reports=out.get("output_scan_reports",[]),retrieval_ids=retrieval_ids,route=diag["route"],identity_state=payload["identity_state"],
             reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),competing_groups=payload.get("competing_groups"),record_scope=bool(payload.get("record_scope")),comparison_topics=comparison if mode=="COMBINE" else None,
-            retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False)
+            retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False,
+            relevance_signals=diag.get("relevance_signals",{}),relevance_rejected=diag.get("relevance_rejected",False),
+            query_gate_reason=diag.get("query_gate_reason"),query_gate_detail=diag.get("query_gate_detail"),
+            selected_ids=diag.get("selected_ids",[]),phase_seconds=diag.get("phase_seconds",{}))
         # Store only masked evidence for ordinary turns. Raw base exists in RAM
         # for a pending partial-name repair only; never sent or logged as-is.
         if out["status"]=="CLARIFY_PARTIAL_NAME" and diag.get("partial_subject"):

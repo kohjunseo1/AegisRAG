@@ -334,6 +334,21 @@ def query_packet(text,rt):
     evidence_v7=os.getenv("AEGIS_V7_EVIDENCE_V7")=="1"
     local_scores={};evidence_v7_pruned=0
     semantic_only=route=="semantic" and not any(expected) and not (manifest or names or regs)
+    topic_passage=bool(evidence_v7 and semantic_only and qp_)
+    topic_views={};topic_dense={}
+    if topic_passage:
+        from .v7_evidence_selection_v7 import topic_scores
+        # The document vectors may dilute relevant sections of a long record.
+        # Reuse existing masked passage vectors, with identical ACL scope.
+        ps,topic_views=best_passages(passage_scores,passages,indices,())
+        require(set(ps)==set(dids)<=allowed,"V7_TOPIC_PASSAGE_SCOPE")
+        topic_dense=dict(document_max=max(ds.values(),default=-1.),
+                         passage_max=max(ps.values(),default=-1.))
+        pr=ranked(dids,ps,{})
+        sem=fusion([(dr,1),(pr,2),(kr,1)],20)
+        base,_=condition_ranks(sem,ns,req,rs,exact)
+        ds=topic_scores(ds,ps)
+        dr=ranked(dids,ds,{})
     phase("candidate_generation")
     if use_passage:
         ps,views=best_passages(passage_scores,passages,indices,names)
@@ -376,12 +391,12 @@ def query_packet(text,rt):
     else:
         prefix=base[:k] if can_ce else []
         if len(prefix)>=2 or (len(prefix)==1 and route=="semantic" and rt.get("relevance_gate",False)):
-            ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,corpus.plain[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
+            ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,topic_views[d] if topic_passage else corpus.plain[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
         result=rank_with_ce(base,prefix,logits,cond)
         result,_=registry_ranks(result,sem,person_docs,req,ns,rs,exact)
     signals=dict(max_dense=max(ds.values(),default=-1.),max_bm25=max(kl.values(),default=0.),
         max_ce=max(logits.values()) if logits else None,condition_present=bool(req or ns or rs or manifest or names or regs),
-        ce_scored=len(logits))
+        ce_scored=len(logits),topic_passage=topic_passage,**topic_dense)
     if rt.get("relevance_gate",False) and relevance_rejected(route,signals):
         phase("rerank_and_selection");timings["cross_encoder_subset"]=round(ce_seconds,4)
         return dict(question="[NO_RELEVANT_EVIDENCE]",identity_state="NO_RELEVANT_EVIDENCE",
