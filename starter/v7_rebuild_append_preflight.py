@@ -102,6 +102,57 @@ def identity(a,S,snap,fp):
         raw_inference_sha256=digest(Path(__file__).with_name("v7_raw_ingestion.py")))
 
 
+def bootstrap_registry(a,env,key,snap,rows,ready,fit,capture):
+    """Reproduce the actual frozen construction scope; never change the DB graph."""
+    from . import config
+    if not config.V7_HOLDOUT2_FINAL:
+        return infer_registry(a,rows,key,fit=fit,on_f2=capture)
+    from . import v7_holdout2_baseline as H
+    from .v7_holdout2_improve import verify_source,merge_registry
+    origin=H.ROOT/"baseline_v2";final=H.ROOT/"improved_v1"
+    verify_source(origin)
+    require(a.documents.resolve()==(final/H.FILES[0]).resolve(),"H2_F2_FINAL_SOURCE")
+    manifest=json.loads((final/"manifest.json").read_text())
+    seal_info=json.loads((final/"ingestion_complete.json").read_text())
+    old=json.loads((origin/"candidate.json").read_text())
+    improved=json.loads((final/"candidate.json").read_text())
+    require(manifest["public_sha256"]==H.digest(a.documents)
+        and H.digest(origin/H.FILES[0])==manifest["public_sha256"]
+        and seal_info["candidate_sha256"]==H.digest(final/"candidate.json")
+        and seal_info["prediction_sha256"]==H.digest(final/"detection_predictions.jsonl")
+        and improved["registry"]==snap and improved["old_identity_graph_preserved"] is True,
+        "H2_F2_FINAL_PROVENANCE")
+    with connect(env) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION READ ONLY")
+        cur.execute("SELECT candidate_sha256 FROM vault.v7_registry_base WHERE version='v1'")
+        require(cur.fetchall()==[(seal_info["candidate_sha256"],)],"H2_F2_FINAL_DB_CANDIDATE")
+    old_snap=old["registry"];old_ready=source_index(old_snap)
+    require(old_ready and all(ready.get(d)==h for d,h in old_ready.items()),"H2_F2_BASE_SCOPE")
+    recovered=set(ready)-set(old_ready)
+    # Verify the exact typed inputs of both original inference batches.
+    bydoc={d:es for d,_,es in rows}
+    from .v7_review_registry import span_keys
+    for candidate,ids in ((old,set(old_ready)),(improved,set(ready))):
+        plan={d["doc_id"]:d["records"] for d in candidate["ingestion"]["documents"]}
+        require(set(plan)==ids and all(span_keys(plan[d])==span_keys(bydoc[d]) for d in ids),"H2_F2_TYPED_INPUT_DRIFT")
+    # The original recovery loop followed the order of excluded documents.
+    # The baseline ingestion loop used lexicographically sorted IDs.
+    lookup={d:(d,t,es) for d,t,es in rows}
+    baseline_rows=[lookup[d] for d in sorted(old_ready)]
+    recovered_ids=[x["doc_id"] for x in old["ingestion"]["excluded_documents"] if x["doc_id"] in recovered]
+    require(len(recovered_ids)==len(recovered) and set(recovered_ids)==recovered,"H2_F2_RECOVERED_SCOPE")
+    new_rows=[lookup[d] for d in recovered_ids]
+    emit("V7_H2_F2_BATCH_REPLAY",baseline_documents=len(baseline_rows),recovered_documents=len(new_rows),
+         cross_batch_merge=False,db_writes=False)
+    rebuilt_old=infer_registry(a,baseline_rows,key,fit=fit,on_f2=capture)
+    parity=compare(prior_tuple(old_snap,baseline_rows,key),prior_tuple(rebuilt_old,baseline_rows,key),set(old_ready))
+    emit("V7_H2_F2_BASE_BATCH_PARITY",**parity)
+    require(parity["exact_common_scope_parity"],"H2_F2_BASE_BATCH_DRIFT")
+    if not new_rows:return rebuilt_old
+    rebuilt_new=infer_registry(a,new_rows,key,fit=fit,on_f2=capture)
+    return merge_registry(rebuilt_old,rebuilt_new,key)
+
+
 def run(a,env,key):
     snap,rows,ready,summary,fp=state(a,env,key)
     emit("V7_REBUILD_APPEND_PREFLIGHT",**summary)
@@ -120,7 +171,17 @@ def run(a,env,key):
                 validate_rows(key,records,docs,mapping)
             emit("V7_REBUILD_F2_BOOTSTRAP_START",ready_documents=len(rows),
                  one_time=True,gb_training=False,ner_inference=False,embedding_inference=False)
-            rebuilt=infer_registry(a,rows,key,fit=fit,on_f2=capture)
+            rebuilt=bootstrap_registry(a,env,key,snap,rows,ready,fit,capture)
+            records.sort(key=lambda r:tuple(r["occurrence"]))
+            # Verify the cached row inputs against the exact future append
+            # build across all READY records before installing anything.
+            from tools.benchmark_s2_ownership_o4 import refine,nodes_for
+            from tools.benchmark_s2_identity_graph import team_source,suffix
+            def token(_,lab,val):return make_hmac_token(key,lab,val)
+            _,_,docs,mapping=J.build(rows,team_source(False),
+                S.E.team4_source(J.AUDIT/"source_cache/team4"/S.E.REV,False),token,
+                refine,nodes_for,suffix,{"locked_policies":load_relation_policies(a)},S.B)
+            validate_rows(key,records,docs,mapping)
             parity=compare(prior_tuple(snap,rows,key),prior_tuple(rebuilt,rows,key),set(ready))
             emit("V7_REBUILD_F2_REGISTRY_PARITY",**parity)
             require(parity["exact_common_scope_parity"],"F2_BASELINE_REGISTRY_DRIFT")
