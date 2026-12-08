@@ -33,3 +33,18 @@ After d41f6ad offline 14/14, run `python -u tools/v7_team_stage.py initial` in t
 ## Real staging phase 2 (after initial 12-document commit)
 
 Run `python -u tools/v7_team_stage_next.py auth` and then `python -u tools/v7_team_stage_next.py append` in the same 5549 worktree. No reset, no production connection. Fixture credentials and signing key live only in the protected team_stage_v1 directory. The real team auth_user setup uses the stage .env and cannot reuse the personal state directory. The test uses actual endpoint handlers, real signed cookies/CSRF and PostgreSQL roles, not a live HTTP proxy. Assign three baseline documents to explicit test owners, validate OWN/TEAM/ALL/NONE, and finish with NONE. Append tests new short/long/blocked inputs through the actual incremental engine, preserve existing embeddings, held rows and signed F2 records, and isolate supplemental originals in team_stage_v1. Stage append selects the already tested conservative long-window policy without touching the byte-bound initial raw inference source. Actual long-document outcome and manual-review work remain separately verified. Do not re-run the initial 12-only readback once append changes the corpus. No claim of production readiness, Worker or live proxy verification.
+
+## Append recovery after first real staging run
+
+The eaadb80 run verified real auth/ACL but exposed a missing transition:
+first-gate READY + independent review items raised AUTO_UNRESOLVED_REVIEW and
+dropped the short source instead of staging it. Now stage that source as
+supplemental_detector_review; the existing review backend reproduces its
+items using detector_protection. No automatic clearance or privacy bypass.
+The original long residual REVIEW_REQUIRED and reserved-token BLOCKED are
+already committed; keep them and retry by exact ID/hash, without resetting
+5549. The extended fixed suite adds independent ordinary/relationship/long
+fictional records, and separately reports actual F2 and multi-chunk coverage
+instead of equating a generic READY record with a relationship test. A
+repeat submission must be read-only and skip all IDs. No manual approval,
+worker, HTTP, or live deployment acceptance is claimed.

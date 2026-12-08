@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -193,6 +194,16 @@ def append_checks(env,key):
     submitted=[dict(id="STAGE_APPEND_SHORT",text=short["text"],doc_type=short["doc_type"])]
     extra=boundary_fixtures()
     submitted += [dict(extra[-2],id="STAGE_APPEND_LONG"),dict(extra[-1],id="STAGE_APPEND_BLOCK")]
+    # Independent acceptance cases, fixed before running the models.
+    # Keep the original three IDs and their exact content for safe retry.
+    # A review outcome is valid; never choose a label to force READY.
+    submitted += [
+        dict(id="STAGE_APPEND_GENERAL",doc_type="합성 업무공지",
+             text="업무 처리 절차를 검토했습니다. 접수된 요청은 내부 기준에 따라 분류하며, 검토 결과는 다음 회의에서 공유합니다."),
+        dict(extra[0],id="STAGE_APPEND_RELATION_A"),
+        dict(extra[1],id="STAGE_APPEND_RELATION_B"),
+        dict(extra[2],id="STAGE_APPEND_LONG_RELATION"),
+    ]
     ids={x["id"] for x in submitted}
     with connect(env) as c,c.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -215,10 +226,26 @@ def append_checks(env,key):
         statuses=dict(cur.fetchall())
         need(set(statuses)==ids and statuses["STAGE_APPEND_BLOCK"]=="BLOCKED","STAGE_APPEND_SCOPE")
         need("READY" in statuses.values(),"STAGE_APPEND_NO_READY")
+        need(statuses["STAGE_APPEND_SHORT"]=="REVIEW_REQUIRED","STAGE_INDEPENDENT_REVIEW_REGRESSION")
+        cur.execute("SELECT privacy_reason FROM rag.document_info WHERE document_id='STAGE_APPEND_SHORT'")
+        need(cur.fetchone()[0]=="supplemental_detector_review","STAGE_INDEPENDENT_REVIEW_REASON")
+        cur.execute("SELECT count(*) FROM vault.v7_f2_score WHERE doc_id=ANY(%s)",(sorted(ids),))
+        append_f2=cur.fetchone()[0]
+        cur.execute("SELECT doc_id,count(*) FROM rag.chunks WHERE doc_id=ANY(%s) GROUP BY doc_id",(sorted(ids),))
+        append_chunks=dict(cur.fetchall())
         for table in ("rag.chunks","rag.v7_embedding","vault.person_mention","vault.v7_f2_score"):
             cur.execute("SELECT count(*) FROM "+table+" t JOIN rag.document_info d ON d.document_id=t.doc_id WHERE d.privacy_status<>'READY'")
             need(cur.fetchone()[0]==0,"STAGE_APPEND_NONREADY_INDEX")
-        need("STAGE_APPEND_BLOCK" not in read_sources(cur,DOCS,key),"STAGE_BLOCK_RAW_STORED")
+        stored=read_sources(cur,DOCS,key)
+        need("STAGE_APPEND_BLOCK" not in stored,"STAGE_BLOCK_RAW_STORED")
+        need(all(d in stored for d,s in statuses.items() if s=="REVIEW_REQUIRED"),"STAGE_REVIEW_SOURCE_MISSING")
+    # Duplicate submission must not run the models or change the committed DB.
+    retry=ingest_rows(a,env,key,submitted)
+    need(retry["skipped"]==len(submitted) and retry["failed"]==0
+         and not retry["db_writes"],"STAGE_APPEND_RETRY_DRIFT")
+    print("TEAM_STAGE_APPEND_COVERAGE",json.dumps(dict(f2_rows=append_f2,chunks=append_chunks,
+          f2_append_exercised=append_f2>0,multi_chunk_ready_exercised=any(v>1 for v in append_chunks.values()),
+          duplicate_retry_pass=True),ensure_ascii=False),flush=True)
     print("TEAM_STAGE_APPEND_PASS",json.dumps(dict(statuses=statuses,old_storage_unchanged=True,
           old_f2_unchanged=True,old_f2_inference=0,old_embedding_inference=0),ensure_ascii=False),flush=True)
 
@@ -240,6 +267,9 @@ def main():
 
 if __name__=="__main__":
     try:main()
+    except subprocess.CalledProcessError as exc:
+        print("TEAM_STAGE_CHILD_FAILED", "exit="+str(exc.returncode),flush=True)
+        raise SystemExit(exc.returncode or 1) from None
     except (RuntimeError,AssertionError) as exc:
         print("TEAM_STAGE_NEXT_FAILED",str(exc),flush=True)
         raise SystemExit(1) from None

@@ -154,7 +154,15 @@ def ingest_rows(a,env,key,submitted,*,shared_detector=None,shared_dense=None,rev
             # Recheck with the independent review residual scanner; no human
             # clear offsets or mask overrides are allowed on the automatic path.
             orig,masks,events=detector_protection(text,detector)
-            require(not review_items(text,orig,masks,events),"AUTO_UNRESOLVED_REVIEW")
+            items=review_items(text,orig,masks,events)
+            if items:
+                # READY from the first gate is provisional until the
+                # independent review scan agrees. Preserve the protected
+                # original for real adjudication, never index or auto-clear.
+                reviews.append((original[d],"supplemental_detector_review"))
+                emit("V7_REBUILD_AUTO_REVIEW_STAGED_CANDIDATE",doc_id=d,
+                     review_items=len(items),reason="independent_review_scan",db_writes=False)
+                continue
             _,chunks,mapping,_=prepare_document(d,raw[d],typed,[],detector,key,original_protection=masks,residual_review=residual)
             # Ensure the independently prepared index matches the frozen gate
             # projection, modulo retrieval-only whitespace at chunk boundaries.
