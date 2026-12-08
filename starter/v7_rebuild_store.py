@@ -25,7 +25,7 @@ HOME=Path.home()
 AUDIT=HOME/"aegis_private_audit"
 HOST="127.0.0.1"
 from . import config
-PORT,DB=(5548,"aegisrag_v7_holdout2_final") if config.V7_HOLDOUT2_FINAL else (5547,"aegisrag_v7_holdout2") if config.V7_HOLDOUT2 else (5546,"aegisrag_v7_rebuild")
+PORT,DB=(5549,"aegisrag_v7_team_stage") if config.V7_TEAM_STAGING else (5548,"aegisrag_v7_holdout2_final") if config.V7_HOLDOUT2_FINAL else (5547,"aegisrag_v7_holdout2") if config.V7_HOLDOUT2 else (5546,"aegisrag_v7_rebuild")
 LOCK=738219461083
 TABLES=("rag.document_info","rag.chunks","vault.person","vault.person_mention","vault.token_map","auth.data_version")
 COL_NAMES=["doc_id","owner_key","role","name_token",*COLS,"source_hash","reason","start_offset","end_offset","mention_token","candidate_group_id","evidence"]

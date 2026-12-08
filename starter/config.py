@@ -5,7 +5,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT / ".env")
+# Explicit, isolated team validation profile. Never selected by a request.
+V7_TEAM_STAGING = os.getenv("AEGIS_V7_TEAM_STAGING") == "1"
+ENV_PATH = ROOT / (".env.team-staging" if V7_TEAM_STAGING else ".env")
+load_dotenv(ENV_PATH)
 
 
 def env(name, default=None):
@@ -22,7 +25,17 @@ if V7_HOLDOUT2_FINAL and not V7_HOLDOUT2:
     raise RuntimeError("HOLDOUT2_FINAL_REQUIRES_HOLDOUT2")
 if V7_HOLDOUT2 and not V7_REBUILD_E2E:
     raise RuntimeError("HOLDOUT2_REQUIRES_REBUILD_MODE")
-if V7_REBUILD_E2E:
+if V7_TEAM_STAGING:
+    from dotenv import dotenv_values
+    _source = dotenv_values(ENV_PATH)
+    if not (V7_REBUILD_E2E and not V7_HOLDOUT2 and not V7_HOLDOUT2_FINAL
+            and ROOT.name == Path.cwd().name == "privacy-rag-e2e"
+            and _source.get("AEGIS_V7_TEAM_STAGING") == "1"
+            and DB_HOST == _source.get("DB_HOST") == "127.0.0.1"
+            and DB_PORT == 5549 and _source.get("DB_PORT") == "5549"
+            and DB_NAME == _source.get("POSTGRES_DB") == "aegisrag_v7_team_stage"):
+        raise RuntimeError("TEAM_STAGING_SOURCE_GUARD")
+elif V7_REBUILD_E2E:
     # This explicit mode changes only this process. Do not rewrite .env or
     # accept arbitrary destinations from HTTP clients.
     from dotenv import dotenv_values

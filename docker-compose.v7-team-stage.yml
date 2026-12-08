@@ -1,0 +1,25 @@
+# Disposable isolated team migration/initial ingestion validation.
+# Never mount or reuse a personal or production DB volume.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: aegisrag_v7_team_stage
+      RAG_PASSWORD: ${RAG_PASSWORD:?set RAG_PASSWORD}
+      VAULT_PASSWORD: ${VAULT_PASSWORD:?set VAULT_PASSWORD}
+      MIGRATION_PASSWORD: ${MIGRATION_PASSWORD:?set MIGRATION_PASSWORD}
+      EMBED_DIM: "1024"
+    ports:
+      - "127.0.0.1:5549:5432"
+    volumes:
+      - ./init:/docker-entrypoint-initdb.d:ro
+      - team_stage_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d aegisrag_v7_team_stage"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+volumes:
+  team_stage_data:

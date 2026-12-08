@@ -25,3 +25,7 @@ Baseline: ff851d1 offline 10/10; personal 737b4b8. No model or DB change in this
 | Evaluation | H1 then H2 append vs fresh combined; 54 selected demo requests and 23 ACL checks; seven PII types; independent accuracy and latency |
 
 Offline runner now includes review span, F2 window and signed append tests plus cloud drain mocks. They do not run inference, a real worker, Nginx, database migration or a provider. No deployment authorization.
+
+## Isolated real DB phase
+
+After d41f6ad offline 14/14, run `python -u tools/v7_team_stage.py initial` in the existing dedicated Mac staging checkout. Explicit stage profile uses only 127.0.0.1:5549/aegisrag_v7_team_stage, v1 BUILDING, and the team's unchanged migration head 0010. Uses a distinct Docker project/volume and generated passwords; existing GB-bound HMAC is read locally, never printed/copied into Git. No provider calls, no production migration, no personal DB writes or cleanup. The 12 short H1 records are a deterministic smoke subset (no labels or predictions used), not H1 accuracy evaluation. The command checks exact assets, actual GB load, schema, new initial F2 seal + embedding transaction and DB readback. It refuses unexpected partial state and never resets data. Use prepare for migration-only. Keep this test database separate from the final personal H2 demo. The staging profile is not an ACTIVE production profile. Auth bootstrap, worker, HTTP, initial long F2, new-document queue and two-node live checks follow independently.
