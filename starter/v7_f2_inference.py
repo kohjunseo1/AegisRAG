@@ -140,16 +140,31 @@ def verify_scaler_schema(payload,T,saved):
     emit("V7_F2_SCALER_VERIFIED",training_documents_tokenized=0)
 
 
-def deferred_document_rows(docs, unscored_pairs):
-    # A partially evaluated document must not establish ownership or identity.
-    # Defer the entire document rather than use fabricated zero probabilities.
-    bad={i for i,_ in unscored_pairs}
-    return {q["index"] for d in docs if any(q["index"] in bad for q in d["rows"])
-            for q in d["rows"]}
+def deferred_relation_rows(docs, unscored_pairs):
+    # A row represents one attribute and its complete set of owner
+    # candidates. Do not treat an unavailable competitor as a negative.
+    sizes={q["index"]:len(q["pairs"]) for d in docs for q in d["rows"]}
+    require(all(i in sizes and 0<=j<sizes[i] for i,j in unscored_pairs),"F2_DEFER_PAIR_SCOPE")
+    return {i for i,_ in unscored_pairs}
+
+
+def retain_scored_windows(ds,deferred):
+    out=[]
+    for d in ds:
+        keep=[i for i,(r,_) in enumerate(d["ix"]) if r not in deferred]
+        if not keep:continue
+        if len(keep)==len(d["ix"]):
+            out.append(d);continue
+        # Keep encoder input identical; subset only the pair/head inputs.
+        w=dict(d)
+        for k in ("p","v","y","ix"):w[k]=[d[k][i] for i in keep]
+        w["structure"]=d["structure"][keep]
+        out.append(w)
+    return out
 
 
 def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment=False,
-              defer_unscored_documents=False):
+              defer_unscored_rows=False):
     import torch
     from transformers import AutoModel,AutoTokenizer
     from safetensors.torch import load_file
@@ -170,16 +185,14 @@ def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment
     ds,rows=prepare_new(docs,tok,saved,512,long_diagnostics=long_diagnostics,review_boundary_alignment=review_boundary_alignment)
     t1=time.perf_counter()
     deferred=set()
-    if defer_unscored_documents:
+    if defer_unscored_rows:
         require(long_diagnostics is not None,"F2_DEFER_REQUIRES_DIAGNOSTICS")
-        deferred=deferred_document_rows(docs,long_diagnostics["unscored_pairs"])
+        deferred=deferred_relation_rows(docs,long_diagnostics["unscored_pairs"])
         if deferred:
-            require(all(all(r in deferred for r,_ in d["ix"]) or
-                        all(r not in deferred for r,_ in d["ix"]) for d in ds),"F2_DEFER_WINDOW_SCOPE")
-            before=len(ds)
-            ds=[d for d in ds if all(r not in deferred for r,_ in d["ix"])]
-            emit("V7_F2_LONG_DOCUMENT_DEFERRED",unscored_pairs=len(long_diagnostics["unscored_pairs"]),
-                 deferred_rows=len(deferred),skipped_windows=before-len(ds),raw_text_logged=False)
+            before=len(ds);ds=retain_scored_windows(ds,deferred)
+            emit("V7_F2_LONG_RELATIONS_DEFERRED",unscored_pairs=len(long_diagnostics["unscored_pairs"]),
+                 deferred_rows=len(deferred),scorable_rows=len(rows)-len(deferred),
+                 skipped_windows=before-len(ds),remaining_windows=len(ds),raw_text_logged=False)
         if not ds:
             require(len(deferred)==len(rows),"F2_DEFER_EMPTY_SCOPE")
             emit("V7_F2_INFERENCE_SKIPPED",deferred_rows=len(deferred),model_inference=False,
@@ -274,11 +287,16 @@ def self_test():
     prepared,_=prepare_new([reviewed],SpaceSkippingTokenizer(),saved,12,review_boundary_alignment=True)
     require(prepared[0]["p"]==[[1,4]] and prepared[0]["v"]==[[4,7]]
             and reviewed["rows"][0]["pairs"][0]["v"]==[4,9],"F2_REVIEW_PREPARE_EDGE_SPAN")
-    require(deferred_document_rows([short,long],[(1,1)])=={1},"F2_DEFER_DOC_SCOPE")
-    more=dict(text=long["text"],rows=long["rows"]+[row(2,[([1,2],[3,4])])])
-    require(deferred_document_rows([short,more],[(1,1)])=={1,2},"F2_DEFER_ALL_DOC_ROWS")
-    require(not deferred_document_rows([short,more],[]),"F2_DEFER_COMPLETE_UNCHANGED")
-    emit("V7_F2_LONG_DOCUMENT_DEFER_SELF_TEST_PASS")
+    require(deferred_relation_rows([short,long],[(1,1)])=={1},"F2_DEFER_ROW_SCOPE")
+    more=dict(text=long["text"],rows=long["rows"]+[row(2,[([17,19],[23,25])])])
+    ld2=dict(documents=0,windows=0,unscored_pairs=[])
+    mixed,_=prepare_new([short,more],FakeTokenizer(),saved,12,long_diagnostics=ld2)
+    held=deferred_relation_rows([short,more],ld2["unscored_pairs"])
+    kept=retain_scored_windows(mixed,held)
+    require(held=={1} and {x for w in kept for x in w["ix"]}=={(0,0),(2,0)},"F2_DEFER_KEEP_VALID_ROWS")
+    require(kept[-1]["ids"]==mixed[-1]["ids"] and kept[-1]["structure"].shape[0]==1,"F2_DEFER_ENCODER_UNCHANGED")
+    require(not deferred_relation_rows([short,more],[]),"F2_DEFER_COMPLETE_UNCHANGED")
+    emit("V7_F2_LONG_RELATION_DEFER_SELF_TEST_PASS")
     emit("V7_F2_REVIEW_ALIGNMENT_SELF_TEST_PASS")
     emit("V7_F2_WINDOW_SELF_TEST_PASS")
 
