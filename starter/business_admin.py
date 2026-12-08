@@ -19,7 +19,7 @@ from server_admin.security import (state_dir, read_private, write_private,
 from . import config
 
 router = APIRouter()
-COOKIE = 'rag_business'
+COOKIE = 'rag_business_rebuild' if config.V7_REBUILD_E2E else 'rag_business'
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_ID = 74932106
 USER_COLS = 'u.user_id,u.login_id,u.employee_id,u.role_code,u.status,u.must_change_password,u.last_login_at,u.created_at,u.updated_at,u.can_review_persons'
@@ -65,9 +65,11 @@ def unpack(value):
 
 def current(request, conn, *, manager=False, changing=False):
     payload = unpack(request.cookies.get(COOKIE, ''))
+    if payload.get('db', 'aegisrag_v7_e2e' if config.V7_REBUILD_E2E else config.DB_NAME) != config.DB_NAME:
+        raise HTTPException(401, '현재 데이터베이스에서 다시 로그인해 주세요.')
     user = conn.execute(f'''SELECT {USER_COLS},COALESCE(p.search_scope,'NONE') AS search_scope,COALESCE(p.can_restore,false) AS can_restore,r.can_manage_users,
         p.restore_person,p.restore_phone,p.restore_email,p.restore_address,p.restore_rrn,p.restore_account,p.restore_card,
-        e.team_id,e.position_code,e.verification_status,t.is_active AS team_active
+        e.team_id,e.position_code,e.verification_status,t.team_name,t.is_active AS team_active
         FROM auth.user_info u JOIN auth.role_info r USING(role_code)
         LEFT JOIN auth.employee_info e USING(employee_id)
         LEFT JOIN auth.team_info t USING(team_id)
@@ -87,9 +89,9 @@ def current(request, conn, *, manager=False, changing=False):
     return user, payload
 
 
-def issue(response, user):
+def issue(response, user, *, csrf=None):
     response.set_cookie(COOKIE, pack({'uid': user['user_id'], 'version': str(user['updated_at']),
-        'csrf': secrets.token_urlsafe(32), 'exp': int(time.time()) + 1800}),
+        'csrf': csrf or secrets.token_urlsafe(32), 'exp': int(time.time()) + 1800, 'db': config.DB_NAME}),
         httponly=True, samesite='strict', max_age=1800, path='/',
         secure=os.getenv('BUSINESS_COOKIE_SECURE', '0') == '1')
     response.headers['Cache-Control'] = 'no-store'
@@ -152,6 +154,15 @@ def login(body: Login, request: Request):
         return issue(JSONResponse({'ok': True, 'must_change_password': user['must_change_password']}), user)
 
 
+@router.post('/api/session/refresh')
+def refresh_session(request: Request):
+    # Only a valid, unchanged authenticated session can be renewed.
+    # Keep the conversation-bound CSRF stable.
+    with connection() as conn:
+        user,payload=current(request,conn)
+        return issue(JSONResponse({'ok':True}),user,csrf=payload['csrf'])
+
+
 @router.get('/api/me')
 def me(request: Request):
     with connection() as conn:
@@ -161,9 +172,9 @@ def me(request: Request):
             from .v7_acl_runtime import synthetic_admin_enabled
             synthetic_admin_preview=bool(request.client and request.client.host in ("127.0.0.1","::1") and synthetic_admin_enabled(user))
         return {'synthetic_admin_preview':synthetic_admin_preview, 'login_id': user['login_id'], 'csrf': payload['csrf'], 'must_change_password': user['must_change_password'],
-            'can_manage_users': user['can_manage_users'], 'role_code': user['role_code'], 'team_id': user['team_id'], 'position_code': user['position_code'],
-            'search_scope': user['search_scope'], 'can_restore': user['can_restore'], 'restore': restore_of(user),
-            'can_review_persons': bool(user['can_manage_users'] and user['can_review_persons'])}
+            'can_manage_users': user['can_manage_users'], 'role_code': user['role_code'], 'team_id': user['team_id'], 'team_name': user['team_name'], 'position_code': user['position_code'],
+            'search_scope': 'ALL' if synthetic_admin_preview else user['search_scope'], 'can_restore': bool(synthetic_admin_preview or user['can_restore']), 'restore': {k:'FULL' for k in RESTORE_KINDS} if synthetic_admin_preview else restore_of(user),
+            'can_review_persons': bool(not config.V7_REBUILD_E2E and user['can_manage_users'] and user['can_review_persons'])}
 
 
 @router.post('/api/password')
@@ -633,6 +644,8 @@ def prepare():
         conn.execute('GRANT SELECT,UPDATE ON rag.document_info TO auth_user')
         conn.execute('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA auth TO auth_user')
         count = conn.execute('SELECT count(*) FROM auth.user_info').fetchone()[0]
+        if config.V7_REBUILD_E2E and not conn.execute("SELECT 1 FROM auth.user_info WHERE login_id='businessadmin' AND status='ACTIVE'").fetchone():
+            raise RuntimeError("REBUILD_EXISTING_ADMIN_REQUIRED")
         if count == 0:
             temporary = secrets.token_urlsafe(18)
             uid = conn.execute('''INSERT INTO auth.user_info(login_id,password_hash,role_code) VALUES (%s,%s,'ADMIN') RETURNING user_id''',

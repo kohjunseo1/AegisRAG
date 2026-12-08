@@ -1,0 +1,24 @@
+# Dedicated fresh V7 rebuild sandbox. Never shares the 5545 volume.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: aegisrag_v7_rebuild
+      RAG_PASSWORD: ${RAG_PASSWORD:?set RAG_PASSWORD}
+      VAULT_PASSWORD: ${VAULT_PASSWORD:?set VAULT_PASSWORD}
+      MIGRATION_PASSWORD: ${MIGRATION_PASSWORD:?set MIGRATION_PASSWORD}
+      EMBED_DIM: "1024"
+    ports:
+      - "127.0.0.1:5546:5432"
+    volumes:
+      - ./init:/docker-entrypoint-initdb.d:ro
+      - rebuild_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d aegisrag_v7_rebuild"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  rebuild_data:

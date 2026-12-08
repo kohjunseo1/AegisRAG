@@ -18,6 +18,15 @@ from starlette.concurrency import run_in_threadpool
 os.environ.setdefault("SEARCH_MODE", "v3")
 V7_SYNTHETIC_UI = os.getenv("AEGIS_V7_SYNTHETIC_UI") == "1"
 V7_FINAL_UI = os.getenv("AEGIS_V7_FINAL_UI") == "1"
+V7_REBUILD_REVIEW = os.getenv("AEGIS_V7_REBUILD_REVIEW") == "1"
+V7_REBUILD_E2E = os.getenv("AEGIS_V7_REBUILD_E2E") == "1"
+V7_HOLDOUT2 = os.getenv("AEGIS_V7_HOLDOUT2") == "1"
+if V7_HOLDOUT2 and V7_REBUILD_REVIEW and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1":
+    raise RuntimeError("HOLDOUT2_REVIEW_READ_ONLY")
+if V7_REBUILD_E2E and not (V7_SYNTHETIC_UI and V7_FINAL_UI and (V7_REBUILD_REVIEW or V7_HOLDOUT2)):
+    raise RuntimeError("REBUILD_E2E_REQUIRES_ALL_LOCAL_FLAGS")
+if V7_REBUILD_REVIEW and not V7_SYNTHETIC_UI:
+    raise RuntimeError("REBUILD_REVIEW_REQUIRES_SYNTHETIC_UI")
 if V7_FINAL_UI and not V7_SYNTHETIC_UI:
     raise RuntimeError("FINAL_PREVIEW_REQUIRES_SYNTHETIC_UI")
 
@@ -48,6 +57,29 @@ def _preload_v6():
 
 @asynccontextmanager
 async def lifespan(app):
+    if V7_REBUILD_E2E:
+        from starter.v7_final_ui_preview import preload as final_preload
+        from starter.v7_rebuild_review_backend import preload as review_preload
+        # Validate ordinary least-privilege account connections before serving.
+        def prepare_runtime():
+            from starter.v7_acl_runtime import target_guard
+            from starter.db import rag_conn
+            from starter.v7_ranking import require
+            target_guard()
+            with connection() as c:
+                require(c.execute("SELECT current_database() AS db").fetchone()["db"]==config.DB_NAME,"NATIVE_AUTH_DB")
+            with rag_conn() as c:
+                require(c.execute("SELECT current_database()").fetchone()[0]==config.DB_NAME,"NATIVE_RAG_DB")
+            final_preload()
+            if V7_REBUILD_REVIEW:review_preload()
+        await run_in_threadpool(prepare_runtime)
+        yield
+        return
+    if V7_REBUILD_REVIEW:
+        from starter.v7_rebuild_review_backend import preload
+        await run_in_threadpool(preload)
+        yield
+        return
     if V7_SYNTHETIC_UI:
         # Explicit isolated BUILDING-mode preview. Never migrate, activate, or
         # fall back to legacy V6 on this path.
@@ -66,7 +98,7 @@ async def lifespan(app):
 
 app = FastAPI(title="가명처리 검색 챗봇", lifespan=lifespan)
 app.include_router(business_router)
-if V7_SYNTHETIC_UI:
+if V7_SYNTHETIC_UI and (not V7_HOLDOUT2 or V7_REBUILD_REVIEW):
     from starter.v7_document_review import router as v7_review_router
     app.include_router(v7_review_router)
 if V7_SYNTHETIC_UI:
@@ -123,6 +155,8 @@ def info():
 
 @app.post("/api/chat")
 def chat(req: Ask, request: Request):            # 일반 def → FastAPI가 스레드에서 실행 (탐지·API 호출이 블로킹이라)
+    if V7_REBUILD_REVIEW and not V7_REBUILD_E2E:
+        raise HTTPException(409,"5546 증분 리뷰 검증 모드입니다. 검색은 별도 5546 런타임에서 검증하세요.")
     if V7_SYNTHETIC_UI:
         try:
             if V7_FINAL_UI:
@@ -247,6 +281,10 @@ async def business_headers(request, call_next):
     import psycopg
     if V7_SYNTHETIC_UI and (request.client is None or request.client.host not in ('127.0.0.1','::1')):
         return JSONResponse({'detail':'로컬 합성 테스트 전용입니다.'},status_code=403)
+    if V7_REBUILD_E2E and request.url.path.startswith('/api/admin/person-review/'):
+        return JSONResponse({'detail':'V7 인물 사전은 기존 V6 인물 판정 API로 수정하지 않습니다.'},status_code=409)
+    if V7_REBUILD_REVIEW and not V7_REBUILD_E2E and request.method not in ('GET','HEAD') and request.url.path not in ('/api/login','/api/logout','/api/v7-review/approve','/api/v7-review/batch','/api/chat'):
+        return JSONResponse({'detail':'5546 리뷰 검증 모드에서는 다른 관리 변경을 실행하지 않습니다.'},status_code=403)
     try:
         response = await call_next(request)
     except (psycopg.Error, FileNotFoundError):

@@ -199,7 +199,7 @@ def build(rows, own, t4, token, refine, nodes_for, suffix, model, B):
     return d,base,docs,mapping
 
 
-def train_gb(a,p,model,own,token,refine,nodes_for,t4,suffix,S):
+def train_gb(a,p,model,own,token,refine,nodes_for,t4,suffix,S,*,on_validated=None):
     C,E,R=S.C,S.E,S.R
     # Frozen existing Synth2 training recipe and cached F2 scores.
     # No A187 labels or score cache used for fitting.
@@ -229,6 +229,8 @@ def train_gb(a,p,model,own,token,refine,nodes_for,t4,suffix,S):
     m=E.pair_score(vd["truth"],E.pairs_for(E.cluster(vs[0],sc,.3,True)))["cross_doc"]
     require(tuple(m[k] for k in ("tp","fp","fn"))==(107,1,8),"GB_VALIDATION_DRIFT")
     emit("V7_REER_GB_PARITY", validation=m, training_pairs=len(y))
+    if on_validated is not None:
+        on_validated(fit,vs,sc)
     return fit
 
 

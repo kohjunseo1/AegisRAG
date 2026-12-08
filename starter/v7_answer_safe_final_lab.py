@@ -339,9 +339,10 @@ def rate_limit_self_test():
     require(not waits and info["http_attempts"]==1,"NO_AUTH_RETRY_TEST")
     print("V7_RATE_LIMIT_SELF_TEST_PASS",flush=True)
 
-def hcx_call(session,key,payload):
-    body=dict(messages=[dict(role="system",content=PROMPT),dict(role="user",content=json.dumps(compact(payload),ensure_ascii=False))],
-        temperature=0.0,topP=0.8,maxCompletionTokens=2048,thinking={"effort":"none"},responseFormat={"type":"json","schema":SCHEMA})
+def hcx_call(session,key,payload,*,prompt=None,schema=None,packet=None,max_tokens=2048,plain_text=False):
+    body=dict(messages=[dict(role="system",content=PROMPT if prompt is None else prompt),dict(role="user",content=json.dumps(compact(payload) if packet is None else packet,ensure_ascii=False))],
+        temperature=0.0,topP=0.8,maxCompletionTokens=max_tokens,thinking={"effort":"none"},responseFormat={"type":"json","schema":SCHEMA if schema is None else schema})
+    if plain_text:body.pop("responseFormat")
     t=time.perf_counter()
     r=session.post("https://clovastudio.stream.ntruss.com/v3/chat-completions/HCX-007",
         headers={"Authorization":"Bearer "+key,"X-NCP-CLOVASTUDIO-REQUEST-ID":str(uuid.uuid4()),"Content-Type":"application/json","Accept":"application/json"},
@@ -359,6 +360,7 @@ def hcx_call(session,key,payload):
     data=r.json();result=data.get("result",{});content=result.get("message",{}).get("content")
     require(type(content) is str,"HCX_CONTENT")
     info=dict(seconds=elapsed,usage=result.get("usage",{}),finish_reason=result.get("finishReason"),rate_headers=rate_headers(r))
+    if plain_text:return content,info
     try:return json.loads(content),info
     except (ValueError,TypeError):return None,dict(**info,error="OUTPUT_JSON")
 

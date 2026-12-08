@@ -22,16 +22,60 @@ def scope(key,domain,parts):
     return hmac.new(key,b'aegisrag:identity:v1\0'+domain.encode()+b'\0'+json.dumps(parts,ensure_ascii=False,separators=(',',':')).encode(),hashlib.sha256).hexdigest()[:32]
 
 def paired_chunks(index,view,max_chars=600):
-    # Same line boundary convention as team ingest, paired on index-view line.
+    """Pair index/mention chunks without splitting placeholders.
+
+    Preserve the original line breaks. For overlong single lines insert
+    retrieval-only boundaries, preferentially at whitespace; original source
+    text and typed offsets are immutable. Both paired renderings are checked.
+    """
+    need(type(max_chars) is int and max_chars>0,"CHUNK_LIMIT")
     a,b=index.split('\n'),view.split('\n');need(len(a)==len(b),'VIEW_LINE_PARITY')
-    out=[];x=[];y=[];n=0
+    pattern=re.compile(TOKEN.pattern+"|"+MENTION.pattern)
+    out=[];x=[];y=[];n=m=0
+    def flush():
+        nonlocal x,y,n,m
+        if x:out.append(('\n'.join(x),'\n'.join(y)))
+        x=[];y=[];n=m=0
+    def pieces(u,v):
+        if max(len(u),len(v))<=max_chars:return [(u,v)]
+        left=list(TOKEN.finditer(u));right=list(pattern.finditer(v))
+        need(len(left)==len(right),"CHUNK_TOKEN_PAIR")
+        units=[];i=j=0
+        def plain_units(p,q):
+            need(p==q,"CHUNK_PLAIN_PAIR")
+            for w in re.findall(r'\s+|\S+',p):
+                for k in range(0,len(w),max_chars):
+                    units.append((w[k:k+max_chars],w[k:k+max_chars]))
+        for p,q in zip(left,right):
+            plain_units(u[i:p.start()],v[j:q.start()])
+            units.append((p.group(),q.group()));i=p.end();j=q.end()
+        plain_units(u[i:],v[j:])
+        result=[];p=[];q=[];ln=rn=0
+        for s,t in units:
+            if p and max(ln+len(s),rn+len(t))>max_chars:
+                result.append((''.join(p),''.join(q)));p=[];q=[];ln=rn=0
+            p.append(s);q.append(t);ln+=len(s);rn+=len(t)
+        if p:result.append((''.join(p),''.join(q)))
+        need(''.join(s for s,_ in result)==u and ''.join(t for _,t in result)==v,"CHUNK_LINE_PARITY")
+        return result or [("","")]
     for u,v in zip(a,b):
-        if x and n+1+len(u)>max_chars:
-            out.append(('\n'.join(x),'\n'.join(y)));x=[];y=[];n=0
-        n+=len(u)+(1 if x else 0);x.append(u);y.append(v)
-    if x:out.append(('\n'.join(x),'\n'.join(y)))
-    need('\n'.join(x for x,_ in out)==index and '\n'.join(y for _,y in out)==view,'CHUNK_PARITY')
+        parts=pieces(u,v)
+        if len(parts)>1:
+            flush()
+            out.extend(parts)
+            continue
+        u,v=parts[0]
+        if x and max(n+1+len(u),m+1+len(v))>max_chars:flush()
+        n+=len(u)+(1 if x else 0);m+=len(v)+(1 if y else 0);x.append(u);y.append(v)
+    flush()
+    need(TOKEN.findall('\n'.join(s for s,_ in out))==TOKEN.findall(index)
+        and pattern.findall('\n'.join(t for _,t in out))==pattern.findall(view),"CHUNK_TOKEN_PARITY")
+    # An indivisible placeholder can exceed a tiny caller-provided test cap;
+    # the production 600-character cap is larger than every placeholder.
+    if max_chars>=64:
+        need(all(max(len(s),len(t))<=max_chars for s,t in out),"CHUNK_SIZE")
     return out
+
 
 def blank():return {c:[] for c in COLS}
 
@@ -96,6 +140,15 @@ def self_test():
     s=dict(schema='aegisrag_local_ingestion_v1',scope='A187_DEVELOPMENT_ONLY',external_transfer_approved=False,cross_doc_auto_transfer_enabled=False,documents=[dict(doc_id='A',index_text=p+'\n'+p+' '+q,mention_text=ts[0]+'\n'+ts[1]+' '+q,records=recs,external_transfer_approved=False)],candidate_groups=[dict(candidate_group_id=g,mention_tokens=ts,status='PROVISIONAL')],excluded_documents=[dict(doc_id='B',status='REVIEW_REQUIRED',reason='detector_review')],ownership_evidence=[dict(doc_id='A',label='phone_number',start=8,end=21,value_token=q,owner_mention_candidates=[ts[1]],status='PROVISIONAL',restore_authorized=False)])
     d,c,m,r,n=build(s,raw,key,make_hmac_token);need(n['person_mentions']==2 and n['review']==1 and n['unique_owner_attributes']==1 and r[0]['data1']==[] and r[1]['data1']==[q],'SELF_TEST')
     need(len(paired_chunks(p+'\n'+p,ts[0]+'\n'+ts[1],10))==2,'CHUNK_SELF_TEST')
+    long_index=("업무 검토 내역 "*85)+p+("후속 처리 "*85)+q
+    long_view=long_index.replace(p,ts[0],1)
+    parts=paired_chunks(long_index,long_view)
+    need(len(parts)>1 and all(max(len(x),len(y))<=600 for x,y in parts)
+         and ''.join(x for x,_ in parts)==long_index
+         and ''.join(y for _,y in parts)==long_view,"LONG_LINE_CHUNK_TEST")
+    need(TOKEN.findall(''.join(x for x,_ in parts))==[p,q],"LONG_LINE_TOKEN_TEST")
+    plainlong="가"*1501
+    need(''.join(x for x,_ in paired_chunks(plainlong,plainlong))==plainlong,"LONG_UNBROKEN_TEST")
     s['ownership_evidence'][0]['owner_mention_candidates']=['invalid']
     try:build(s,raw,key,make_hmac_token)
     except RuntimeError:pass

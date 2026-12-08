@@ -15,6 +15,24 @@ def env(name, default=None):
 DB_HOST = env("DB_HOST", "localhost")
 DB_PORT = int(env("DB_PORT", "5432"))
 DB_NAME = env("POSTGRES_DB", "pii_rag")
+V7_REBUILD_E2E = env("AEGIS_V7_REBUILD_E2E", "0") == "1"
+V7_HOLDOUT2 = env("AEGIS_V7_HOLDOUT2", "0") == "1"
+V7_HOLDOUT2_FINAL = env("AEGIS_V7_HOLDOUT2_FINAL", "0") == "1"
+if V7_HOLDOUT2_FINAL and not V7_HOLDOUT2:
+    raise RuntimeError("HOLDOUT2_FINAL_REQUIRES_HOLDOUT2")
+if V7_HOLDOUT2 and not V7_REBUILD_E2E:
+    raise RuntimeError("HOLDOUT2_REQUIRES_REBUILD_MODE")
+if V7_REBUILD_E2E:
+    # This explicit mode changes only this process. Do not rewrite .env or
+    # accept arbitrary destinations from HTTP clients.
+    from dotenv import dotenv_values
+    _source = dotenv_values(ROOT / ".env")
+    if not (ROOT.name == Path.cwd().name == "privacy-rag-e2e"
+            and DB_HOST == _source.get("DB_HOST") == "127.0.0.1"
+            and DB_PORT == 5545 and _source.get("DB_PORT") == "5545"
+            and DB_NAME == _source.get("POSTGRES_DB") == "aegisrag_v7_e2e"):
+        raise RuntimeError("REBUILD_E2E_SOURCE_GUARD")
+    DB_PORT, DB_NAME = (5548, "aegisrag_v7_holdout2_final") if V7_HOLDOUT2_FINAL else (5547, "aegisrag_v7_holdout2") if V7_HOLDOUT2 else (5546, "aegisrag_v7_rebuild")
 RAG_DSN = f"host={DB_HOST} port={DB_PORT} dbname={DB_NAME} user=rag_user password={env('RAG_PASSWORD', '')}"
 VAULT_DSN = f"host={DB_HOST} port={DB_PORT} dbname={DB_NAME} user=vault_user password={env('VAULT_PASSWORD', '')}"
 

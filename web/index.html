@@ -71,7 +71,7 @@
   .top{display:flex;align-items:center;gap:10px;padding:16px 0 12px;border-bottom:2px dashed var(--line);color:var(--ink2);font-size:14px}
   .top b{font-family:'Jua',sans-serif;font-weight:400;font-size:20px;color:var(--ink)}
   .top label{margin-left:auto;display:flex;align-items:center;gap:6px;white-space:nowrap}
-  /* 로그인한 직원 정보 (사번 · 팀 · 직책 · 검색 범위) */
+  /* 로그인 계정 · 소속 팀 */
   #me{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;background:var(--chip);color:var(--chip-ink);font-size:13px;white-space:nowrap}
   #me:empty{display:none}
   select{font:inherit;border:2px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:3px 8px}
@@ -131,7 +131,7 @@
     .speech::after{left:-15px;top:50%;bottom:auto;transform:translateY(-50%) rotate(135deg)}
     .chat{padding:0 16px;min-height:0}
     .top{padding:8px 0}                 /* 좁은 화면: 내 정보만 남김 */
-    .top b,.top label,#info{display:none}
+    .top b,.top label{display:none}
   }
   #adminLink{font:inherit;font-size:13px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:6px;padding:4px 9px;text-decoration:none;white-space:nowrap}
   #adminLink:hover{border-color:var(--accent)}
@@ -193,7 +193,7 @@
   </aside>
 
   <section class="chat">
-    <div class="top"><b>상담 기록 찾기</b><span id="me"></span><span id="info"></span><a id="adminLink" href="/admin" hidden>관리자 페이지</a>
+    <div class="top"><b>상담 기록 찾기</b><span id="me"></span><a id="adminLink" href="/admin" hidden>관리자 페이지</a>
       <label>참고 문서
         <select id="k"><option>1</option><option>2</option><option selected>3</option><option>5</option><option>10</option></select>
       </label>
@@ -335,12 +335,7 @@ EXAMPLES.forEach(s => { const b = document.createElement("button"); b.type = "bu
 row("bot", `<span class="who">🦁 어흥이</span>궁금한 상담 기록을 물어보면 찾아드릴게요.<br>이름이나 전화번호 같은 개인정보는 이름표로 바꿔서 숨긴 다음에 찾아요!`);
 say("어흥! 안녕하세요,\n저는 아기 사자 어흥이예요.\n궁금한 기록을 물어봐 주세요!");
 
-fetch("/api/info").then(r => r.json()).then(i => {
-  document.getElementById("info").textContent = `검색 ${i.search_mode} · 임베딩 ${i.embed_model} · LLM ${i.llm_model}`;
-}).catch(() => {});
-
 // ── 로그인한 직원 정보 · 로그아웃 (로그아웃하면 로그인 화면 /login 으로 이동) ──
-const SCOPE = {OWN: "본인 담당 문서", TEAM: "소속 팀 문서", NONE: "검색 불가"};
 let staffCsrf = "";
 async function loadMe(){
   let r;
@@ -350,8 +345,8 @@ async function loadMe(){
   if (me.must_change_password){ location.replace("/login"); return null; }  // 첫 비밀번호 변경 전
   staffCsrf = me.csrf;
   document.getElementById("adminLink").hidden = !me.can_manage_users;
-  const team = [me.team_id, me.position_code].filter(Boolean).join(" ") || "팀 미지정";
-  document.getElementById("me").textContent = `👤 ${me.login_id} · ${team} · 검색: ${me.synthetic_admin_preview ? "전체 합성 READY 문서 (테스트 전용)" : (SCOPE[me.search_scope] || me.search_scope)}`;
+  const team = me.team_name || me.team_id || (me.role_code === "ADMIN" ? "관리자" : "팀 미지정");
+  document.getElementById("me").textContent = `👤 ${me.login_id} · ${team}`;
   return me;
 }
 // 서버 오류 문구를 직원이 이해하기 쉬운 말로 바꿉니다.

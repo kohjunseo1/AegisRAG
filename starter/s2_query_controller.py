@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import hmac
+import os
 import re
 from .s2_pseudonymizer import (
     READY, REVIEW, BLOCKED, REGION_ALIASES, V7_POLICY, prepare_from_detection,
@@ -36,6 +37,7 @@ class QueryDecision:
     output:object|None=None
     region_keys:tuple[str,...]=()
     external_transfer_approved:bool=False
+    diagnostic_code:str|None=None
     # SEARCH_READY/RECOVERED_LOCAL are NOT retrieval or answer authorization.
 
 def clarify(kind,reason):
@@ -51,6 +53,62 @@ def region_paths(text):
         sub=_SUB.match(text,m.end()) if m.group("city").endswith("시") else None
         out.append((m.start(),sub.end() if sub else m.end(),base+"/"+sub.group("sub") if sub else base))
     return out
+
+def query_region_paths(text):
+    paths=region_paths(text)
+    if os.getenv("AEGIS_V7_QUERY_RECOVERY_V8")!="1":return paths
+    # An otherwise ambiguous metropolitan abbreviation can be used only
+    # with an explicit district suffix, and later an observed scoped key.
+    # No standalone city expansion and no change to stored region keys.
+    aliases={v.removesuffix("광역시"):v for v in set(REGION_ALIASES.values())
+             if v.endswith("광역시") and v.removesuffix("광역시") not in REGION_ALIASES}
+    if not aliases:return paths
+    pattern="|".join(re.escape(x) for x in sorted(aliases,key=len,reverse=True))
+    rx=re.compile(rf"(?<![가-힣])(?P<metro>{pattern})\s+(?P<district>[가-힣0-9]{{1,12}}구)(?=$|\s|[,.(]|에|의|에서|관련|거주)")
+    # Never reinterpret a municipality explicitly qualified by a province.
+    for m in rx.finditer(text):
+        if re.search(r"(?:[가-힣]+도|경기|경남|경북|충남|충북|전남|전북|강원)\s*$",text[:m.start()]):continue
+        if any(a<m.end() and m.start()<b for a,b,_ in paths):continue
+        paths.append((m.start(),m.end(),aliases[m.group("metro")]+"/"+m.group("district")))
+    return sorted(paths)
+
+# Exact, role-marked name recovery from the existing ACL-scoped value index.
+# The role is grammatical context only, never proof of identity or ownership.
+_ROLE_WORD=r"(?:고객(?:님)?|직원|담당자|신청인|계약자|수취인)"
+_NAME_WORD=r"(?P<name>[가-힣]{2,4})"
+_ROLE_BEFORE=re.compile(rf"(?<![가-힣]){_ROLE_WORD}[ \t]+{_NAME_WORD}(?![가-힣])")
+_ROLE_AFTER=re.compile(rf"(?<![가-힣]){_NAME_WORD}[ \t]+{_ROLE_WORD}(?![가-힣])")
+
+def recover_role_name(text,dec,meta,*,key,lookup):
+    if dec.status!="SEARCH_READY" or dec.output is None or dec.region_keys or dec.output.safe_token_manifest:
+        return dec
+    if meta.get("review_events") or meta.get("unmapped_non_o_uncovered_tokens")!=0 or query_region_paths(text):
+        return dec
+    # Reject multi-target and mixed identifier-shaped questions rather than
+    # silently inventing a single name condition. Do not use gold or raw docs.
+    if re.search(r"[0-9@]",text):return dec
+    spans={m.span("name") for rx in (_ROLE_BEFORE,_ROLE_AFTER) for m in rx.finditer(text)}
+    # Prefix/suffix grammatical patterns can overlap when a role appears
+    # between two ordinary words. Require exactly one scoped exact match.
+    matches=[]
+    for a,b in sorted(spans):
+        tok,_=make_hmac_token(key,"person",text[a:b])
+        if lookup(tok):matches.append((a,b))
+    if len(matches)!=1:return dec
+    a,b=matches[0];span=dict(start=a,end=b,label="person")
+    jobs=dec.output.replacement_intervals
+    if any(overlaps(a,b,j) and not a<=j["start"]<j["end"]<=b for j in jobs):return dec
+    # Preserve all prior protections, including role intervals. A previous
+    # residual contained in the exact matched name can become a typed token.
+    if any(overlaps(a,b,j) and j["kind"]=="role" for j in jobs):return dec
+    masks=[dict(start=j["start"],end=j["end"]) for j in jobs]+[dict(start=a,end=b)]
+    roles=[dict(start=j["start"],end=j["end"]) for j in jobs if j["kind"]=="role"]
+    try:
+        output=pseudonymize_local(text,dict(decision=READY,entities=[span],
+            entities_for_pseudonymization=[span],mask_intervals=masks,
+            redaction_intervals=roles),hmac_key=key,include_vault_records=True)
+    except PseudonymizationError:return dec
+    return QueryDecision("RECOVERED_LOCAL","observed_role_name",output=output)
 
 def document_region_keys(text,manifest,key):
     out=set()
@@ -81,12 +139,40 @@ def _rebuild(text,typed,meta,key):
         entities_for_pseudonymization=typed,mask_intervals=effective_masks(text,typed,meta),
         redaction_intervals=[]),hmac_key=key,include_vault_records=True)
 
+def region_recovery(text,typed,meta,key,lookup,region_lookup):
+    """Only locally observed region keys; do not silently drop a detailed
+    address or other identity condition. Expand protection, never unmask."""
+    from .s2_project_projection import has_address_detail
+    from .v7_protection_policy import effective_masks
+    paths=query_region_paths(text)
+    if len(paths)!=1 or meta.get("unmapped_non_o_uncovered_tokens")!=0:return None
+    a,b,path=paths[0];k=_key(key,path)
+    if not region_lookup(k) or has_address_detail(text[b:]):return None
+    events=meta["review_events"]
+    if not isinstance(events,list) or any(not isinstance(e,dict) or type(e.get("start")) is not int or type(e.get("end")) is not int for e in events):return None
+    if any(e.get("label")!="address" or not a<=e["start"]<e["end"]<=b for e in events):return None
+    within=[e for e in typed if overlaps(a,b,e)]
+    if any(e["label"]!="address" or not a<=e["start"]<e["end"]<=b for e in within):return None
+    if not within and not events:return None
+    # An observed exact address token is more specific; preserve it.
+    if any(lookup(make_hmac_token(key,"address",text[e["start"]:e["end"]])[0]) for e in within):return None
+    retained=[e for e in typed if e not in within]
+    if any(e["label"]=="address" or not lookup(make_hmac_token(key,e["label"],text[e["start"]:e["end"]])[0]) for e in retained):return None
+    output=pseudonymize_local(text,dict(decision=READY,entities=retained,
+        entities_for_pseudonymization=retained,
+        mask_intervals=effective_masks(text,typed,meta)+[dict(start=a,end=b)],
+        redaction_intervals=[]),hmac_key=key,include_vault_records=True)
+    return QueryDecision("RECOVERED_LOCAL","observed_region_condition",output=output,region_keys=(k,))
+
 def _plan(text,typed,meta,key,lookup,region_lookup):
     base=prepare_from_detection(text,typed,meta,hmac_key=key,include_vault_records=True)
     if base.decision==BLOCKED and base.reason not in RECOVERABLE:
         if base.reason in {"invalid_text","reserved_marker_in_input","invalid_email_value"}:
             return QueryDecision("INVALID_INPUT",base.reason,MESSAGES["invalid"])
         return QueryDecision("ERROR",base.reason,MESSAGES["error"])
+    if os.getenv("AEGIS_V7_REGION_QUERY_V2")=="1" and (base.decision==READY or base.decision==REVIEW and base.reason=="detector_review"):
+        recovery=region_recovery(text,typed,meta,key,lookup,region_lookup)
+        if recovery is not None:return recovery
     if base.decision==REVIEW:
         events=meta["review_events"]
         if meta["unmapped_non_o_uncovered_tokens"] or not events:
@@ -97,7 +183,7 @@ def _plan(text,typed,meta,key,lookup,region_lookup):
         if _review_kind(events)=="address":
             # Only an observed full regional hierarchy, exact ACL-scoped key,
             # and all unresolved spans inside that hierarchy. No unmasking.
-            paths=region_paths(text)
+            paths=query_region_paths(text)
             if len(paths)!=1:
                 return clarify("address","ambiguous_region_conditions")
             matches=[(a,b,_key(key,p)) for a,b,p in paths
@@ -137,8 +223,11 @@ def _plan(text,typed,meta,key,lookup,region_lookup):
 
 def prepare_query(text,typed,meta,*,key,lookup,region_lookup=lambda _:False):
     try:return _plan(text,typed,meta,key,lookup,region_lookup)
-    except PseudonymizationError:
-        return clarify("generic","recovery_protection_failed")
+    except PseudonymizationError as exc:
+        # Internal fixed error code only, never a raw exception or value.
+        code=str(exc)
+        safe=code if re.fullmatch(r"[a-z_]{1,80}",code) else "unknown"
+        return QueryDecision("CLARIFY","recovery_protection_failed",MESSAGES["generic"],diagnostic_code=safe)
     except Exception:
         return QueryDecision("ERROR","query_processing_failed",MESSAGES["error"])
 
@@ -175,6 +264,36 @@ def self_test():
     assert run(text,[],m).status=="CLARIFY"
     assert run(text,[],{**m,"unmapped_non_o_uncovered_tokens":1},regions=[k]).status=="CLARIFY"
     assert not r.external_transfer_approved
+    # A typed region and its review fragment may be converted only to an
+    # existing regional key; a detailed address is never broadened.
+    e=dict(start=0,end=6,label="address")
+    assert region_recovery(text,[e],meta([e],[e],ev),key,lambda _:False,lambda x:x==k).region_keys==(k,)
+    assert region_recovery(text,[e],meta([e],[e],[ev]),key,lambda _:False,lambda x:x==k) is None
+    assert region_recovery(text,[],m,key,lambda _:False,lambda _:False) is None
+    detail="서울 강남구 가상로 25 상담 사례"
+    assert region_recovery(detail,[],m,key,lambda _:False,lambda x:x==k) is None
+    # Exact role match is local and only adds protection. No fallback for
+    # a bare name-like word, an unknown value or competing name conditions.
+    sample="고객 가상인 건만 보여줘";base=run(sample,[])
+    tok,_=make_hmac_token(key,"person","가상인")
+    r=recover_role_name(sample,base,meta([]),key=key,lookup=lambda t:t==tok)
+    assert r.reason=="observed_role_name" and "가상인" not in r.output.sanitized_text
+    assert r.output.safe_token_manifest[0]["token"]==tok and not r.external_transfer_approved
+    assert recover_role_name(sample,base,meta([]),key=key,lookup=lambda _:False) is base
+    sample="가상인 처리 기록";base=run(sample,[])
+    assert recover_role_name(sample,base,meta([]),key=key,lookup=lambda t:t==tok) is base
+    sample="고객 가상인 직원 다른이";base=run(sample,[])
+    other,_=make_hmac_token(key,"person","다른이")
+    assert recover_role_name(sample,base,meta([]),key=key,lookup=lambda t:t in (tok,other)) is base
+    old=os.environ.get("AEGIS_V7_QUERY_RECOVERY_V8")
+    try:
+        os.environ["AEGIS_V7_QUERY_RECOVERY_V8"]="1"
+        assert query_region_paths("광주 서구 고객")==[(0,5,"광주광역시/서구")]
+        assert not query_region_paths("광주 고객")
+        assert not query_region_paths("경기 광주 서구 고객")
+    finally:
+        if old is None:os.environ.pop("AEGIS_V7_QUERY_RECOVERY_V8",None)
+        else:os.environ["AEGIS_V7_QUERY_RECOVERY_V8"]=old
     print("QUERY_CONTROLLER_SELF_TEST_PASS",flush=True)
 
 if __name__=="__main__":self_test()

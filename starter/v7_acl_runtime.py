@@ -25,10 +25,12 @@ def emit(tag, **kw):
 def target_guard():
     from dotenv import dotenv_values
     env=dotenv_values(config.ROOT/".env")
+    native=getattr(config,"V7_REBUILD_E2E",False)
+    expected=(5548,"aegisrag_v7_holdout2_final") if getattr(config,"V7_HOLDOUT2_FINAL",False) else (5547,"aegisrag_v7_holdout2") if getattr(config,"V7_HOLDOUT2",False) else (5546,"aegisrag_v7_rebuild") if native else (5545,"aegisrag_v7_e2e")
     need(config.ROOT.name==Path.cwd().name=="privacy-rag-e2e"
          and config.DB_HOST==env.get("DB_HOST")=="127.0.0.1"
-         and config.DB_PORT==5545 and env.get("DB_PORT")=="5545"
-         and config.DB_NAME==env.get("POSTGRES_DB")=="aegisrag_v7_e2e"
+         and (config.DB_PORT,config.DB_NAME)==expected
+         and env.get("DB_PORT")=="5545" and env.get("POSTGRES_DB")=="aegisrag_v7_e2e"
          and config.DATA_VERSION=="v1" and config.EMBED_DIM==1024,"DB_TARGET_GUARD")
     need(config.HMAC_KEY==env.get("HMAC_KEY") and len(bytes.fromhex(config.HMAC_KEY))==32,"KEY_GUARD")
     return env

@@ -203,7 +203,7 @@ def partial_admission(block, groups, anchors, facts, scores, names, rev, pending
                              max_gb=round(float(support),6)))
     return eligible[0] if len(eligible)==1 else None
 
-def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
+def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores,*,deferred_docs=(),held_occurrences=()):
     old_groups,old_links,_,old_names,_,old_snap=prior
     old_docs={x["document_id"] for x in old_snap["source_index"]}
     need(all(rev.get(x["document_id"])==x["source_hash"] for x in old_snap["source_index"]),"NOT_APPEND_ONLY")
@@ -214,12 +214,23 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
     old_ref={x["mention_ref"]:(x["document_id"],x["start"],x["end"]) for x in old_snap["mentions"]}
     pending={old_ref[p["mention_ref"]]:dict(p) for p in old_snap["pending"]}
     old_gid={g["group_revision"]:{old_ref[m] for m in g["mention_refs"]} for g in old_snap["groups"]}
+    deferred_docs=set(deferred_docs);held_occurrences=set(held_occurrences)
+    partial_docs={v[0] for v in held_occurrences}-deferred_docs
+    need(deferred_docs<=set(rev) and held_occurrences<=set(attrs),"APPEND_DEFERRED_SCOPE")
+    need(not (held_occurrences & set(old_links)),"APPEND_HELD_PRIOR_OWNERSHIP")
+    need(all(len({m[0] for m in group})==1 for group in old_groups if any(m[0] in partial_docs for m in group)),
+         "APPEND_PARTIAL_PRIOR_GROUP")
+    need(all(m in pending for m in old if m[0] in deferred_docs)
+         and not any(v[0] in deferred_docs for v in old_links),"APPEND_DEFERRED_PRIOR_DRIFT")
     # Old local ownership is immutable in ordinary append; only new local
     # links can enter this transaction.
     proposed_groups,proposed_links,_=proposal
-    links.update({v:tuple(ms) for v,ms in proposed_links.items() if v[0] in new_docs})
-    links,rescued=explicit_field_links(rows,attrs,links,new_docs)
-    facts,negative=structural(rows,names,attrs)
+    links.update({v:tuple(ms) for v,ms in proposed_links.items() if v[0] in new_docs-deferred_docs and v not in held_occurrences})
+    active_rows=[(d,t,[e for e in es if (d,e["label"],e["start"],e["end"]) not in held_occurrences])
+                 for d,t,es in rows if d not in deferred_docs]
+    active_attrs={v:a for v,a in attrs.items() if v not in held_occurrences and v[0] not in deferred_docs}
+    links,rescued=explicit_field_links(active_rows,active_attrs,links,new_docs-deferred_docs)
+    facts,negative=structural(active_rows,names,active_attrs)
     anchors,_=direct_evidence(groups,names,attrs,links,local_pairs)
     # Use local provenance only. Never copy an identity group's attributes
     # to a mention and then count that as independent evidence.
@@ -230,12 +241,17 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
     # New same-document blocks must agree with local and proposed identity.
     # In a multi-actor document do not join across an explicit speaker conflict.
     blocks=[]
-    for m in sorted(new):
+    deferred_new={m for m in new if m[0] in deferred_docs}
+    for m in sorted(new-deferred_new):
         hits=[b for b in blocks if all(x[0]==m[0] and names[x]==names[m] and pair(x,m) in local_pairs and pair(x,m) not in negative for x in b)
               and any(m in q and b<=q for q in proposed_groups)]
         if len(hits)==1:hits[0].add(m)
         else:blocks.append({m})
-    decisions=[];new_pending=set()
+    decisions=[];new_pending=set(deferred_new)
+    groups.extend({m} for m in sorted(deferred_new))
+    if deferred_new:
+        decisions.append(dict(mentions=len(deferred_new),state="UNRESOLVED_LONG_DOCUMENT",
+                              competing_candidates=0,matching_evidence_types=[],partial_evidence=None))
     def values(g):
         return set().union(*(anchors[m] for m in g))
     def by_type(v,lab):return {x for k,x in v if k==lab}
@@ -245,10 +261,17 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
     # Snapshot prior groups are stable during append; new evidence can
     # propose a separate revision but cannot merge two old groups.
     for block in blocks:
+        if any(m[0] in partial_docs for m in block):
+            # Retain complete document-local relationships, but do not use
+            # incomplete evidence for cross-document identity admission.
+            groups.append(set(block))
+            decisions.append(dict(mentions=len(block),state="LOCAL_ONLY_PARTIAL_RELATIONS",
+                                  competing_candidates=0,matching_evidence_types=[],partial_evidence=None))
+            continue
         bv=values(block);bn={names[m] for m in block}
         candidates=[]
         for i,g in enumerate(groups):
-            if not (bn&{names[m] for m in g}) or any(m in pending or m in new_pending for m in g):continue
+            if not (bn&{names[m] for m in g}) or any(m in pending or m in new_pending or m[0] in partial_docs for m in g):continue
             gv=values(g);shared=bv&gv
             types={k for k,v in shared}
             rrn_conflict=different(bv,gv,"resident_registration_number")
@@ -288,6 +311,9 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
                     status="LOCAL_ONLY",cross_document_inheritance=False))
             del links[v]
     need(all(links.get(v)==ms for v,ms in old_links.items()),"OLD_OWNER_MUTATED")
+    need(not any(v[0] in deferred_docs or v in held_occurrences for v in links),"APPEND_DEFERRED_OWNERSHIP")
+    need(all(len({m[0] for m in group})==1 for group in groups if any(m[0] in partial_docs for m in group)),
+         "APPEND_PARTIAL_CROSS_DOCUMENT")
     snap=snapshot(key,rev,groups,(groups,{},{}),(groups,links,{}))
     refs={(x["document_id"],x["start"],x["end"]):x["mention_ref"] for x in snap["mentions"]}
     records={r["group_revision"]:r for r in snap["groups"]}
@@ -314,7 +340,8 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores):
                     max_gb=max((scores.get(pair(m,x),0.) for x in g),default=0.),
                     preferred=False,status="PROVISIONAL_ONLY")
         snap["pending"].append(dict(mention_ref=refs[m],group_revision=gid,
-             reason=pending[m]["reason"] if m in pending else "INSUFFICIENT_INDEPENDENT_APPEND_EVIDENCE",
+             reason=pending[m]["reason"] if m in pending else
+                 "F2_LONG_DOCUMENT_UNAVAILABLE" if m in deferred_new else "INSUFFICIENT_INDEPENDENT_APPEND_EVIDENCE",
              candidates=[targets[x] for x in sorted(targets)],restore_authorized=False,
              local_owner_evidence=pending[m].get("local_owner_evidence",[]) if m in pending else held_local[m]))
     snap["pending"].sort(key=lambda x:x["mention_ref"])
@@ -361,6 +388,20 @@ def guard_self_test():
     try:guarded_append(key,{**rev,"A":"changed"},prior,proposal,attrs,names,rows,set(),{})
     except RuntimeError as ex:need(str(ex)=="NOT_APPEND_ONLY","GUARD_WRONG_ERROR")
     else:raise AssertionError("MUTATION_ACCEPTED")
+    gg,ll,snap,diag=guarded_append(key,rev,prior,proposal,attrs,names,rows,set(),{},deferred_docs={"D"})
+    need(any(g=={d} for g in gg) and not any(v[0]=="D" for v in ll),"GUARD_LONG_DOC_ISOLATED")
+    ref=scoped(key,"mention",["D",rev["D"],d[1],d[2]])
+    need(any(x["mention_ref"]==ref and x["reason"]=="F2_LONG_DOCUMENT_UNAVAILABLE" for x in snap["pending"]),"GUARD_LONG_DOC_PENDING")
+    need(all(ll[v]==ms for v,ms in old_links.items()),"GUARD_LONG_DOC_OLD_OWNER")
+    held={v for v in ad if v[1]=="address"}
+    local_phone=next(v for v in ad if v[1]=="phone_number")
+    pp=([set(names)],{**old_links,local_phone:(d,),**{v:(d,) for v in held}}, {})
+    gg,ll,snap,diag=guarded_append(key,rev,prior,pp,attrs,names,rows,set(),{},held_occurrences=held)
+    need(any(group=={d} for group in gg) and ll.get(local_phone)==(d,)
+         and not held&set(ll),"GUARD_PARTIAL_KEEP_VALID_RELATIONS")
+    need(all(ll[v]==ms for v,ms in old_links.items()),"GUARD_PARTIAL_OLD_OWNER")
+    emit("V7_APPEND_PARTIAL_RELATION_GUARD_SELF_TEST_PASS")
+    emit("V7_APPEND_LONG_DOCUMENT_GUARD_SELF_TEST_PASS")
     emit("V7_APPEND_GUARD_SELF_TEST_PASS",scope="mock_algorithm",db_writes=False)
 
 
@@ -425,6 +466,105 @@ def shadow_db(snapshots):
     emit("V7_APPEND_SHADOW_DB_PASS",transactions=len(snapshots)-1,persistent_db_writes=False,scope="PERSONAL_TEMP_TABLE_ONLY")
 
 
+def locate_review_bundle(ready):
+    """Locate the exact frozen comparison export, not a new fit or gold."""
+    root=Path.home()/"aegis_private_audit"
+    matches={}
+    for path in root.rglob("*.json"):
+        if not path.is_file() or path.stat().st_size>32_000_000:continue
+        if not any(x in path.name.lower() for x in ("compar","dictionary","a187")):continue
+        try:
+            obj=json.loads(path.read_text())
+            if (isinstance(obj,dict) and obj.get("schema")=="v7_a187_comparison_v1"
+                    and obj.get("document_hashes")==ready and
+                    "rank_guard_holder" in obj.get("candidates",{})
+                    and all(obj.get(k) is False for k in ("db_writes","restore_authorized","external_transfer_approved"))):
+                digest=hashlib.sha256(path.read_bytes()).hexdigest()
+                matches.setdefault(digest,path)
+        except (OSError,ValueError,TypeError):continue
+    need(len(matches)==1,"REVIEW_BUNDLE_NOT_UNIQUE_USE_BUNDLE")
+    return next(iter(matches.values()))
+
+
+def pending_scope():
+    from .v7_acl_runtime import target_guard
+    import psycopg
+    env=target_guard()
+    with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
+        user="migration_user",password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        cur.execute("SELECT document_id,source_hash,privacy_status FROM rag.document_info ORDER BY document_id")
+        states=cur.fetchall()
+        cur.execute("""SELECT count(*) FROM rag.chunks c JOIN rag.document_info d ON d.document_id=c.doc_id
+                       WHERE d.privacy_status<>'READY'""")
+        need(cur.fetchone()[0]==0,"REVIEW_NONREADY_CHUNKS")
+        cur.execute("""SELECT count(*) FROM vault.person_mention m JOIN rag.document_info d ON d.document_id=m.doc_id
+                       WHERE d.privacy_status<>'READY'""")
+        need(cur.fetchone()[0]==0,"REVIEW_NONREADY_MENTIONS")
+    return states
+
+
+def real_review_rows(a,ready,states):
+    """Actual detector output for pending documents. Never reviewer approval."""
+    from .v7_document_review import detector_protection,review_items
+    from .v7_model_store import read_manifest,verify,provision,DEFAULT_LOCAL
+    from .v7_context_validated import ContextValidatedOnepass
+    from huggingface_hub import snapshot_download
+    raw={}
+    for line in a.documents.read_text(encoding="utf-8-sig").splitlines():
+        if line.strip():
+            obj=json.loads(line);did=str(obj["id"])
+            need(did not in raw,"REVIEW_DUP_SOURCE")
+            raw[did]=obj["text"]
+    need({d:r for d,r,s in states if s=="READY"}==ready,"REVIEW_BASE_SCOPE_DRIFT")
+    pending=[(d,r) for d,r,s in states if s=="REVIEW_REQUIRED"]
+    need(bool(pending),"NO_PENDING_REVIEW")
+    manifest=read_manifest(Path.cwd()/"models/v7_model_release.json")
+    need(manifest["revision"]=="8ff10e86137c4abb2f402a0fd91264b7c02f6404","REVIEW_MODEL_REV")
+    if a.model_dir:folder=verify(a.model_dir,manifest)
+    else:folder,_=provision(manifest,DEFAULT_LOCAL,fetch=lambda m:snapshot_download(
+        m["repo_id"],revision=m["revision"],allow_patterns=sorted(m["sha256"]),
+        local_files_only=True,token=False))
+    os.environ.update(PII_SPANS_CACHE="",PII_SPANS_FALLBACK="0",PII_SPANS_FILTER="0",
+                      PII_NUM_THREADS=str(a.threads))
+    detector=ContextValidatedOnepass(folder);extra=[]
+    for did,rev in pending:
+        need(did in raw and hashlib.sha256(raw[did].encode()).hexdigest()==rev,"REVIEW_SOURCE_DRIFT")
+        text=raw[did]
+        typed,masks,events=detector_protection(text,detector)
+        items=review_items(text,typed,masks,events)
+        extra.append((did,text,typed))
+        emit("V7_REAL_REVIEW_INPUT",doc_id=did,typed_spans=len(typed),
+             mentions=sum(e["label"]=="person" for e in typed),
+             review_items=len(items),protected_intervals=len(masks),
+             approved=False,persistent_db_writes=False)
+    return extra
+
+
+def validate_append_candidate(key,scope,prior,current):
+    """Check actual serving-index data structures without enabling serving."""
+    from .v7_retrieval_final_v3 import Registry
+    from .v7_evidence_gate_lab import occurrence_index
+    from .v7_reer_eval import pairs
+    old_groups,old_links,_,old_names,_,old_snap=prior
+    groups,links,attrs,names,_,snap=current
+    rev={d:hashlib.sha256(t.encode()).hexdigest() for d,t,_ in scope}
+    try:Registry(snap,scope,key,rev)
+    except RuntimeError as exc:need(str(exc)=="REGISTRY_SCOPE","APPEND_DEFAULT_GUARD")
+    else:raise RuntimeError("APPEND_SERVING_GUARD_MISSING")
+    registry=Registry(snap,scope,key,rev,allow_append_preflight=True)
+    mentions,occurrences=occurrence_index(snap,scope,key,rev)
+    old=set(old_names)
+    need({p for p in pairs(groups) if set(p)<=old}==pairs(old_groups),"APPEND_OLD_PAIR_DRIFT")
+    need(all(links.get(v)==ms for v,ms in old_links.items()),"APPEND_OLD_OWNER_DRIFT")
+    need(sum(map(len,mentions.values()))==len(names) and sum(map(len,occurrences.values()))==len(attrs),"APPEND_OCCURRENCE_DRIFT")
+    return dict(documents=len(rev),groups=len(groups),mentions=len(names),
+                attributes=len(attrs),pending=registry.counts["pending"],
+                old_identity_pairs_preserved=True,old_owners_preserved=True,
+                registry_validated=True,occurrence_index_validated=True,
+                serving_guard_preserved=True)
+
+
 def run(a):
     from . import v7_reer_bridge as J,v7_reer_eval as V
     from .v7_person_profile import profile
@@ -444,6 +584,35 @@ def run(a):
     payload=json.loads(J.locate_payload(a.data).read_text())
     need(payload["base_revision"]==J.REV and payload["source_revision"]==E.REV,"PINNED_PAYLOAD")
     rows,key,ready=J.read_detected(a.documents)
+    approved=None
+    if a.approved_plan:
+        from .v7_review_registry import committed_snapshot,source_index,prior_tuple
+        from .v7_document_review import safe_spans
+        from .v7_acl_runtime import target_guard
+        import psycopg
+        plan=json.loads(a.approved_plan.read_text())
+        doc=plan["doc_id"];states_before=pending_scope()
+        states={d:(r,st) for d,r,st in states_before}
+        need(states.get(doc)==(plan["source_hash"],"REVIEW_REQUIRED"),"APPROVED_PLAN_SOURCE")
+        base_snap=json.loads(a.prior.read_text());base_ready=source_index(base_snap)
+        env=target_guard()
+        with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",user="migration_user",
+                             password=env["MIGRATION_PASSWORD"],connect_timeout=5) as c,c.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+            need(dict(cur.fetchall())==ready,"APPROVED_READY_DRIFT")
+            prior_snap=committed_snapshot(cur,base_snap,rows,key,ready)
+        need(prior_snap["snapshot_revision"]==plan["previous_revision"],"APPROVED_PRIOR_DRIFT")
+        source=[json.loads(line) for line in a.documents.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+        texts=[x["text"] for x in source if str(x["id"])==doc]
+        need(len(texts)==1 and hashlib.sha256(texts[0].encode()).hexdigest()==plan["source_hash"],"APPROVED_TEXT_DRIFT")
+        typed=safe_spans(plan["typed"],len(texts[0]),typed=True)
+        need(typed==plan["typed"],"APPROVED_SPAN_DRIFT")
+        new=(doc,texts[0],[dict(label=e["label"],start=e["start"],end=e["end"]) for e in typed])
+        approved=(plan,base_snap,prior_snap,list(rows),new,states_before)
+        rows=[r for r in rows if r[0] in base_ready]
+        ready=base_ready
+    if a.bundle is None:a.bundle=locate_review_bundle(ready)
     bundle=json.loads(a.bundle.read_text())
     need(bundle["schema"]=="v7_a187_comparison_v1" and bundle["document_hashes"]==ready and
          all(bundle[k] is False for k in ("db_writes","restore_authorized","external_transfer_approved")),"BUNDLE_DRIFT")
@@ -453,10 +622,21 @@ def run(a):
     def token(_,lab,val):return make_hmac_token(key,lab,val)
     own=team_source(False);t4=E.team4_source(J.AUDIT/"source_cache/team4"/E.REV,False)
     from .v7_homonym_audit import audit
-    extra,expected=fixtures(rows,token)
+    if approved is not None:
+        _,_,_,current_rows,new,_=approved
+        extra=[r for r in current_rows if r[0] not in ready]+[new]
+        expected={}
+    elif a.review_preflight:
+        states_before=pending_scope()
+        extra=real_review_rows(a,ready,states_before)
+        expected={}
+        emit("V7_REAL_REVIEW_PREFLIGHT_START",baseline_docs=len(rows),pending_docs=len(extra),
+             synthetic_spans=False,approved=False)
+    else:
+        extra,expected=fixtures(rows,token)
+        emit("V7_APPEND_FIXTURES",baseline_docs=len(rows),new_docs=len(extra),
+             scenarios=[expected[d]["kind"] for d,_,_ in extra],synthetic_spans=True)
     fullrows=sorted(rows+extra,key=lambda x:x[0])
-    emit("V7_APPEND_FIXTURES",baseline_docs=len(rows),new_docs=len(extra),
-         scenarios=[expected[d]["kind"] for d,_,_ in extra],synthetic_spans=True)
     with threadpool_limits(limits=a.threads):
         fit=J.train_gb(a,payload,model,own,token,refine,nodes_for,t4,suffix,S)
         d,b,docs,mapping=J.build(rows,own,t4,token,refine,nodes_for,suffix,model,B)
@@ -518,6 +698,49 @@ def run(a):
             emit("V7_APPEND_SCOPE_COMPLETE",scope=label,documents=len(scope),groups=len(gg),
                  pending=len(snap["pending"]),f2_recomputed=False,graph_recomputed=True)
             return gg,ll,dd["attrs"],names,profiles,snap
+        if approved is not None:
+            plan,base_snap,prior_snap,current_rows,new,states_before=approved
+            base=infer(rows,"baseline")
+            need(base_snap==base[-1],"PRIOR_SNAPSHOT_DRIFT")
+            prev=prior_tuple(prior_snap,current_rows,key)
+            nxt=infer(fullrows,"approved_append",prev)
+            checks=validate_append_candidate(key,fullrows,prev,nxt)
+            need(pending_scope()==states_before,"REVIEW_DB_STATE_CHANGED")
+            atomic_json(a.out,dict(plan=plan,snapshot=nxt[-1],checks=checks,
+                                   db_writes=False,target_gold_read=False))
+            emit("V7_APPROVED_APPEND_RESULT",**checks)
+            return
+        if a.review_preflight:
+            base=infer(rows,"baseline")
+            prior=json.loads(a.prior.read_text())
+            need(prior==base[-1],"PRIOR_SNAPSHOT_DRIFT")
+            def sequence(additions,tag):
+                prev=base;scope=list(rows);snaps=[prior];checks=[]
+                for i,item in enumerate(additions,1):
+                    scope=sorted(scope+[item],key=lambda x:x[0])
+                    label=tag+"_"+str(i)
+                    nxt=infer(scope,label,prev)
+                    checks.append(dict(doc_id=item[0],**validate_append_candidate(key,scope,prev,nxt)))
+                    emit("V7_REAL_REVIEW_APPEND_CHECK",sequence=tag,**checks[-1])
+                    prev=nxt;snaps.append(nxt[-1])
+                return prev,snaps,checks
+            forward,snaps,checks=sequence(extra,"forward")
+            reverse,_,reverse_checks=sequence(list(reversed(extra)),"reverse")
+            parity=(set(map(frozenset,forward[0]))==set(map(frozenset,reverse[0]))
+                    and forward[1]==reverse[1])
+            if a.shadow_db:shadow_db(snaps)
+            need(pending_scope()==states_before,"REVIEW_DB_STATE_CHANGED")
+            result=dict(scope="ACTUAL_PENDING_DETECTOR_APPEND_PREFLIGHT",
+                baseline_docs=len(rows),pending_docs=len(extra),checks=checks,
+                reverse_checks=reverse_checks,order_parity=parity,
+                shadow_db_tested=a.shadow_db,ner_inference_tested=True,new_f2_inference_tested=True,
+                approved=False,actual_incremental_db_writer_tested=False,
+                db_writes=False,serving_changed=False,external_calls=0,target_gold_read=False,
+                append_diagnostics=append_diagnostics)
+            atomic_json(a.out,result)
+            emit("V7_REAL_REVIEW_PREFLIGHT_RESULT",**{k:v for k,v in result.items() if k not in ("append_diagnostics","checks","reverse_checks")})
+            need(parity,"REVIEW_APPEND_ORDER_DRIFT")
+            return
         scopes={
           "baseline":rows,
           "existing_append":sorted(rows+extra[:2],key=lambda x:x[0]),
@@ -642,14 +865,21 @@ def main():
     p.add_argument("--cache",type=Path,default=audit/"epr17/epr18c3_cpu_scores")
     p.add_argument("--root",type=Path,default=audit/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47")
     p.add_argument("--score-cache",type=Path,default=audit/"e2e_runtime/incremental_f2_scores_v1.json")
-    p.add_argument("--out",type=Path,default=audit/"e2e_runtime/v7_er_append_guard_v3.json")
+    p.add_argument("--out",type=Path)
+    p.add_argument("--review-preflight",action="store_true")
+    p.add_argument("--approved-plan",type=Path)
+    p.add_argument("--model-dir",type=Path)
     p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=8)
     p.add_argument("--reference",type=Path)
     p.add_argument("--prior",type=Path,default=audit/"e2e_runtime/v7_er_candidate_snapshot_v1.json")
     p.add_argument("--shadow-db",action="store_true")
     a=p.parse_args();self_test();guard_self_test();partial_self_test()
     if a.self_test:return
-    need(a.bundle is not None and all(x.resolve().is_relative_to(audit.resolve()) for x in (a.bundle,a.out,a.score_cache,a.prior))
+    need(not(a.review_preflight and a.approved_plan),"REVIEW_MODE_CONFLICT")
+    if a.approved_plan:need(a.out is not None and a.approved_plan.resolve().is_relative_to(audit.resolve()) and a.out.resolve()!=a.approved_plan.resolve(),"APPROVED_PLAN_PATH")
+    if a.out is None:a.out=audit/"e2e_runtime"/("v7_real_review_append_preflight.json" if a.review_preflight else "v7_er_append_guard_v3.json")
+    need((a.bundle is not None or a.review_preflight or a.approved_plan is not None) and all(x.resolve().is_relative_to(audit.resolve()) for x in (a.bundle,a.out,a.score_cache,a.prior) if x is not None)
+         and a.out.resolve() not in {x.resolve() for x in (a.bundle,a.score_cache,a.prior) if x is not None}
          and 1<=a.threads<=8 and a.batch>0,"ARGS")
     os.umask(0o077);a.allow_download=False
     os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",TOKENIZERS_PARALLELISM="false")

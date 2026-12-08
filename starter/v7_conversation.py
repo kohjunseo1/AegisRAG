@@ -7,10 +7,17 @@ ID=re.compile(r"[A-Za-z0-9_-]{16,80}\Z")
 RETRY=re.compile(r"(?:이제\s*)?(?:다시|한\s*번\s*더)\s*(?:검색|조회|알려|보여|확인|답변)(?:해)?(?:\s*(?:줘|주세요|봐|줄래))?\s*[?.!]*\Z")
 DETAIL=re.compile(r"(?:그\s*(?:건|고객|기록|문서)(?:의|은|는)?\s*)?(?:적용일|승인일|처리일|접수일|신청일|발급일|날짜|(?:처리|심사|진행|업무|접수|조치|신청|검토)\s*(?:상태|결과)|결과|상태|승인\s*여부|변경\s*한도|기존\s*한도|금액|연회비(?:\s*문의)?)(?:은|는|이|가|도)?\s*(?:언제(?:야|인가요)?|얼마(?:야|인가요)?|어떻게\s*됐(?:어|나요)|뭐(?:야|예요)|알려\s*(?:줘|주세요)|어때|[?])?\s*[?.!]*\Z")
 
+# Explicit source-bound summary follow-ups, not arbitrary conversation history.
+# Existing DETAIL predicates remain unchanged.
+DETAIL=re.compile(r"(?:"+DETAIL.pattern.removesuffix(r"\Z")+r"|(?:그|해당|위의?)\s*(?:문서(?:들)?|기록(?:들)?|보고서(?:들)?)(?:의)?\s*(?:주요\s*)?내용(?:을|를)?\s*(?:요약|정리)\s*해\s*(?:줘|주세요|줄래요?)\s*[?.!]*\Z)\Z")
+
+# Role questions refer to a record, not automatically to the query person.
+# Accept common Korean interrogative endings without broadening to new topics.
+ROLE_DETAIL=re.compile(r"(?:그|해당|앞서\s*조회한|방금\s*본|이)?\s*(?:(?:건|문서|기록|신청|사건|고객)(?:의|에서)?\s*)?(?P<role>담당자|담당\s*직원|담당\s*부서|심사역|신청인|대리인|승인자|처리\s*담당자|승인\s*담당자|처리자)(?:(?:의)?\s*이름)?(?:은|는|이|가|도|를|을)?\s*(?:누구(?:야|였어(?:요)?|였나요|였지|인가(?:요)?|인지|였는지)?|어디(?:야|였어(?:요)?|인가요|인지)?|(?:좀\s*)?(?:알려|말해|확인해)\s*(?:줘|주세요|줄래요?|줘요))?\s*[?.!]*\Z")
 
 # These are schema-level field names, not dataset-specific business rules.
 PRIVACY_FIELDS={"이름":"person","성명":"person","실명":"person","전화번호":"phone",
-    "연락처":"phone","휴대폰번호":"phone","휴대전화번호":"phone","이메일":"email",
+    "연락처":"phone","전번":"phone","휴대폰번호":"phone","휴대전화번호":"phone","이메일":"email",
     "주소":"address","주민번호":"rrn","주민등록번호":"rrn","계좌번호":"account","카드번호":"card"}
 FIELD_PATTERN="|".join(sorted(PRIVACY_FIELDS,key=len,reverse=True))
 PRIVATE_DETAIL=re.compile(r"(?:그\s*(?:사람|고객|직원|인물|분)(?:의|은|는)?\s*)?("+FIELD_PATTERN+r")(?:도|은|는|이|가|을|를)?\s*(?:알려\s*(?:줘|주세요)|보여\s*(?:줘|주세요)|뭐(?:야|예요)|어떻게\s*돼|[?])?\s*[?.!]*\Z")
@@ -168,6 +175,10 @@ def self_test():
     c.clarify(a,"가상민 관련 업무",[],4)
     assert c.resolve(a,"가상연",5,known_names=["가상민","가상연"])[2]=="NEW_TOPIC"
     assert c.resolve(b,"승인 여부는?",5)[2]=="NO_CONTEXT"
+    assert ROLE_DETAIL.fullmatch("담당자는 누구였어?")
+    assert ROLE_DETAIL.fullmatch("해당 문서의 승인자는 누구였나요?")
+    assert ROLE_DETAIL.fullmatch("담당자 이름 알려줘")
+    assert not ROLE_DETAIL.fullmatch("신규 발급 담당자 검색해줘")
     assert private_detail_kind("그 사람 전화번호도 알려줘")=="phone"
     assert identity_sensitive("가상민 연락처")
     assert not identity_sensitive("카드 이용한도 심사")

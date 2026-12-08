@@ -138,7 +138,18 @@ def review_choices(text,typed,protected,events,choices):
         # silently overwrite another adjudication or an unaffected typed span.
         need(a<x["end"] and x["start"]<b,"REVIEW_RANGE_DISJOINT")
         need(not any(y["id"]!=x["id"] and a<y["end"] and y["start"]<b for y in items),"REVIEW_RANGE_CONFLICT")
-        need(not any(a<t["end"] and t["start"]<b for t in final),"REVIEW_RANGE_CONFLICT")
+        # Explicit administrator address-boundary correction may absorb an
+        # entire adjacent typed address. Never truncate or overwrite a
+        # different entity type, or join across lines/other review decisions.
+        touched=[t for t in final if a<t["end"] and t["start"]<b]
+        if touched:
+            need(label=="address" and all(t["label"]=="address" and a<=t["start"]<t["end"]<=b for t in touched)
+                and "\n" not in text[a:b] and "\r" not in text[a:b],"REVIEW_RANGE_CONFLICT")
+            # Only adjacent spans with whitespace/parenthesis separators can
+            # be merged, not arbitrary portions of the document.
+            intervals=sorted([(x["start"],x["end"])]+[(t["start"],t["end"]) for t in touched])
+            need(all(not text[u:v].strip(" \t()") for (_,u),(v,_) in zip(intervals,intervals[1:]) if u<v),"REVIEW_RANGE_CONFLICT")
+            final=[t for t in final if t not in touched]
         need(not any(a<y["end"] and y["start"]<b for y in edited),"REVIEW_RANGE_CONFLICT")
         span=dict(start=a,end=b);edited.append(span)
         # Nonselected portions of a corrected suspect are explicitly classified
@@ -166,17 +177,13 @@ def subtract_protection(protected,excluded):
 
 
 
-def approved_clear_offsets(text,jobs,records,aliases,rendered,excluded):
-    """Translate only explicitly adjudicated, unchanged raw ranges into the
-    final alias view. No global text whitelist or permission to send externally.
-    """
+def unchanged_ranges(text,jobs,records,aliases,rendered):
+    """Exact raw-to-alias unchanged segments; replacement interiors are never mappable."""
     typed={(r["start"],r["end"]):r["view_token"] for r in records}
     pieces=[];ranges=[];cursor=pos=0
     def gap(a,b):
         nonlocal pos
-        for x in excluded:
-            lo=max(a,x["start"]);hi=min(b,x["end"])
-            if lo<hi:ranges.append((pos+lo-a,pos+hi-a))
+        if a<b:ranges.append((a,b,pos,pos+b-a))
         pieces.append(text[a:b]);pos+=b-a
     for job in jobs:
         a,b=job["start"],job["end"];gap(cursor,a)
@@ -191,8 +198,33 @@ def approved_clear_offsets(text,jobs,records,aliases,rendered,excluded):
     return ranges
 
 
-def prepare_document(doc,row,typed,extra,detector,key,*,excluded=()):
-    text=row["text"];_,protected,_=detector_protection(text,detector)
+def approved_clear_offsets(text,jobs,records,aliases,rendered,excluded):
+    ranges=[]
+    for a,b,lo,hi in unchanged_ranges(text,jobs,records,aliases,rendered):
+        for x in excluded:
+            start,end=max(a,x["start"]),min(b,x["end"])
+            if start<end:ranges.append((lo+start-a,lo+end-a))
+    return ranges
+
+
+def residual_raw_offsets(text,jobs,records,aliases,rendered,spans):
+    ranges=unchanged_ranges(text,jobs,records,aliases,rendered)
+    result=[]
+    for a,b in spans:
+        matches=[dict(start=x+a-lo,end=x+b-lo)
+                 for x,y,lo,hi in ranges if lo<=a<b<=hi]
+        if len(matches)!=1:return []
+        r=matches[0]
+        if text[r["start"]:r["end"]]!=rendered[a:b] or not text[r["start"]:r["end"]].strip():return []
+        result.append(r)
+    return safe_spans(result,len(text))
+
+
+
+def prepare_document(doc,row,typed,extra,detector,key,*,excluded=(),original_protection=None,residual_review=None):
+    text=row["text"]
+    if original_protection is None:_,protected,_=detector_protection(text,detector)
+    else:protected=safe_spans(original_protection,len(text))
     typed=safe_spans(typed,len(text),typed=True);extra=safe_spans(extra,len(text))
     # Explicit reviewer decisions only; independent residual scan still applies.
     all_masks=subtract_protection(protected,excluded)+extra+typed
@@ -228,7 +260,7 @@ def prepare_document(doc,row,typed,extra,detector,key,*,excluded=()):
         candidate_groups=[dict(candidate_group_id=gids[g],mention_tokens=ts,status="PROVISIONAL") for g,ts in groups.items()],
         excluded_documents=[],ownership_evidence=[])
     docs,chunks,mapping,mentions,_=build(snap,{doc:row},key,make_hmac_token)
-    need(len(chunks)==1,"REVIEW_MULTI_CHUNK_UNSUPPORTED")
+    need(chunks and [c[2] for c in chunks]==list(range(len(chunks))),"REVIEW_CHUNK_SEQUENCE")
     from .v7_retrieval_evidence import Evidence
     from .v7_answer_replay import inspect_scan, SECRET
     mp={t:(l,n) for t,(l,n,_) in mapping.items()}
@@ -242,6 +274,8 @@ def prepare_document(doc,row,typed,extra,detector,key,*,excluded=()):
         # local ingestion. Any new, overlapping, or unmapped detection fails.
         # The normal chat external-egress scan still runs independently.
         ok=bool(spans) and all(any(x<=a<b<=y for x,y in cleared) for a,b in spans)
+    if not ok and residual_review is not None and rep["reason"]=="PROTECTION_SPANS" and not rep.get("unmapped"):
+        residual_review.extend(residual_raw_offsets(text,p.replacement_intervals,records,aliases,alias_text,spans))
     need(ok,"REVIEW_RESIDUAL_RESCAN_"+rep["reason"])
     return docs,chunks,mapping,mentions
 
@@ -264,6 +298,8 @@ def review_inventory(c):
 
 @router.get("/api/v7-review")
 def list_review(request:Request):
+    from . import v7_rebuild_review_backend as rb
+    if rb.enabled():return JSONResponse(rb.inventory(request),headers={"Cache-Control":"no-store"})
     from .business_admin import connection
     with connection() as c:
         authorize(request,c)
@@ -273,6 +309,8 @@ def list_review(request:Request):
 
 @router.get("/api/v7-review/{doc}")
 def review_detail(doc:str,request:Request):
+    from . import v7_rebuild_review_backend as rb
+    if rb.enabled():return JSONResponse(rb.detail(request,doc),headers={"Cache-Control":"no-store"})
     from .business_admin import connection,log
     from . import v7_ui_preview as ui
     raw,source=source_rows()
@@ -298,11 +336,24 @@ class Approve(BaseModel):
     confirmed:bool=False
 
 
+class BatchApprove(BaseModel):
+    documents:list[Approve]=Field(min_length=1,max_length=16)
+
+
+@router.post("/api/v7-review/batch")
+def approve_batch(body:BatchApprove,request:Request):
+    from . import v7_rebuild_review_backend as rb
+    if not rb.enabled():raise HTTPException(409,"REBUILD_BATCH_NOT_ENABLED")
+    return rb.approve_batch(request,body.documents)
+
+
 @router.post("/api/v7-review/approve")
 def approve(body:Approve,request:Request):
     """Opt-in local synthetic UI: approval + indexing commit together.
     Reuse resident models, never accept raw document text or DB targets from UI.
     """
+    from . import v7_rebuild_review_backend as rb
+    if rb.enabled():return rb.approve(request,body)
     from .business_admin import connection,LOCK_ID
     from . import v7_ui_preview as ui
     from .v7_db_retrieval import plain
@@ -313,8 +364,9 @@ def approve(body:Approve,request:Request):
     raw,source=source_rows()
     with connection() as c:
         authorize(request,c);pending_row(c,body.doc_id,source)
-    if os.getenv("AEGIS_V7_FINAL_UI")=="1":
-        raise HTTPException(409,"현재 최신 엔진 검증 중입니다. 인물사전 증분 갱신을 연결하기 전까지 승인 적재는 비활성화됩니다.")
+    final_mode=os.getenv("AEGIS_V7_FINAL_UI")=="1"
+    if final_mode and os.getenv("AEGIS_V7_REVIEW_APPEND")!="1":
+        raise HTTPException(409,"최신 엔진의 증분 승인 설정이 비활성화되어 있습니다.")
     if os.getenv("AEGIS_V7_AUTO_REVIEW","0")!="1":
         raise HTTPException(503,"합성 자동 적재 설정이 비활성화되어 있습니다.")
     if not body.confirmed or body.source_hash!=source.get(body.doc_id):
@@ -324,13 +376,26 @@ def approve(body:Approve,request:Request):
         text=raw[doc]["text"]
         extra=[]
         # No database writes occur during validation or embedding.
-        with ui.LOCK:
+        from contextlib import nullcontext
+        from . import v7_final_ui_preview as final,v7_chat_history as history
+        # Match history -> final lock order. No query can see a partially
+        # published runtime while the approval transaction is in flight.
+        with (history.LOCK if final_mode else nullcontext()),ui.LOCK:
             need(ui.MODELS is not None,"REVIEW_MODELS_NOT_READY")
+            root=final.RUNTIME if final_mode else None
+            if final_mode:
+                need(root is not None,"REVIEW_FINAL_NOT_READY")
+                root["verify_current"]()
             original,masks,events=detector_protection(text,ui.MODELS["detector"])
             typed,excluded=review_choices(text,original,masks,events,body.choices)
             _,chunks,mapping,mentions=prepare_document(doc,raw[doc],typed,extra,ui.MODELS["detector"],key,excluded=excluded)
             chunk=chunks[0]
             vector=ui.MODELS["dense"].encode([plain(chunk[4])],"review_document")[0]
+            append_record={}
+            if final_mode:
+                from .v7_review_registry import candidate_for_approval,committed_snapshot,FIELD
+                snap,detected=candidate_for_approval(root,doc,text,typed)
+                append_record[FIELD]=dict(previous_revision=root["snapshot"]["snapshot_revision"],snapshot=snap)
             # Deliberately isolated maintenance connection, never a generic
             # SQL endpoint; production needs a separate scoped writer role.
             with psycopg.connect(host="127.0.0.1",port=5545,dbname="aegisrag_v7_e2e",
@@ -343,17 +408,31 @@ def approve(body:Approve,request:Request):
                 need(cur.fetchall()==[("0008",)],"SCHEMA_GUARD")
                 cur.execute("SELECT status,key_fingerprint FROM auth.data_version WHERE version='v1'")
                 need(cur.fetchall()==[("BUILDING",fingerprint(config.HMAC_KEY))],"VERSION_GUARD")
-                audit_storage(cur,raw,source)
+                before=audit_storage(cur,raw,source)
+                if final_mode:
+                    need(before["ready"]==len(root["ready"]),"REVIEW_READY_COUNT_DRIFT")
+                    cur.execute("SELECT document_id,source_hash FROM rag.document_info WHERE privacy_status='READY'")
+                    need(dict(cur.fetchall())==root["ready"],"REVIEW_READY_SCOPE_DRIFT")
+                    need(committed_snapshot(cur,root["base_snapshot"],root["detected"],key,root["ready"])==root["snapshot"],"REVIEW_PRIOR_CAS")
                 cur.execute("SELECT privacy_status,source_hash FROM rag.document_info WHERE document_id=%s FOR UPDATE",(doc,))
                 need(cur.fetchall()==[("REVIEW_REQUIRED",source[doc])],"REVIEW_STATE_CHANGED")
                 cur.execute("""INSERT INTO auth.permission_change_log
                     (actor_user_id,target_role_code,action,reason,after_value)
                     VALUES (%s,'ADMIN',%s,%s,%s) RETURNING log_id""",
                     (user["user_id"],APPROVAL,"원문 전체 및 보호 범위 검토 완료",
-                    Jsonb(dict(doc_id=doc,source_hash=body.source_hash,typed=typed,extra_masks=extra,excluded=excluded,choices=body.choices,confirmed=True))))
+                    Jsonb(dict(doc_id=doc,source_hash=body.source_hash,typed=typed,extra_masks=extra,excluded=excluded,choices=body.choices,confirmed=True,**append_record))))
                 approval_id=cur.fetchone()[0]
                 persist_prepared(cur,doc,chunk,mapping,mentions,vector,approval_id,raw,source,key)
-            # Commit completed: next chat loads the fresh DB scope.
+                if final_mode:
+                    # Validate/build before commit; any exception rolls back
+                    # approval audit, chunks, mentions and token map together.
+                    from .v7_final_live_smoke import refresh_append
+                    replacement=refresh_append(root,cur,snap,detected)
+            # The connection context committed successfully. Publish only now.
+            if final_mode:
+                final.RUNTIME=replacement
+                final.TURNS.clear()
+                print("V7_REVIEW_RUNTIME_PUBLISHED",len(replacement["ready"]),flush=True)
     except HTTPException:
         raise
     except Exception as e:
@@ -525,12 +604,31 @@ def self_test():
     fixed,clear=review_choices(sample,t,t,t,{"1":dict(start=0,end=3,label="person")})
     assert fixed==[dict(start=0,end=3,label="person")] and clear==[dict(start=3,end=4)]
     assert subtract_protection(t,clear)==[dict(start=0,end=3)]
+    # Synthetic independent address correction: combine a reviewed prefix
+    # with the complete already typed adjacent address, without unmasking.
+    addr="(12345) 가상시 가람로 1"
+    aa=addr.index("가상시")
+    typed_addr=[dict(label="address",start=aa,end=len(addr))]
+    events_addr=[dict(start=0,end=7)]
+    fixed,_=review_choices(addr,typed_addr,typed_addr+events_addr,events_addr,{"1":dict(start=0,end=len(addr),label="address")})
+    assert fixed==[dict(label="address",start=0,end=len(addr))]
+    try:review_choices(addr,typed_addr,typed_addr+events_addr,events_addr,{"1":dict(start=0,end=aa+2,label="address")})
+    except RuntimeError:pass
+    else:raise AssertionError("PARTIAL_ADDRESS_OVERWRITE")
     try:review_choices(sample,t,t,t,{"1":dict(start=5,end=7,label="person")})
     except RuntimeError:pass
     else:raise AssertionError("DISJOINT_REVIEW_RANGE")
     try:review_choices(text,typed,masks,events,{})
     except RuntimeError:pass
     else:raise AssertionError("REVIEW_INCOMPLETE")
+    jobs=[dict(start=0,end=3,kind="hmac")]
+    records=[dict(start=0,end=3,view_token="t")]
+    aliases={"t":("[D1_P1]","인물")}
+    rendered="[D1_P1](인물) 업무 접수"
+    assert residual_raw_offsets(text,jobs,records,aliases,rendered,[(12,14)])==[dict(start=4,end=6)]
+    assert residual_raw_offsets(text,jobs,records,aliases,rendered,[(0,2)])==[]
+    assert residual_raw_offsets(text,jobs,records,aliases,rendered,[(10,14)])==[]
+    assert residual_raw_offsets(text,jobs,records,aliases,rendered,[(12,14),(0,1)])==[]
     print("V7_DOCUMENT_REVIEW_SELF_TEST_PASS",flush=True)
 
 

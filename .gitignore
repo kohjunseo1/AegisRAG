@@ -64,11 +64,11 @@ server_admin/**/agent.json
 business-runtime.json
 business-initial-login.txt
 
-# Private evaluation data and temporary developer outputs
-**/local_eval/
-**/aegis_private_audit/
-*.bak
+# Private local V7 evaluation outputs and backups (never publish)
+report.json
+report(20*.json
+responses.md
+aegis_private_audit/
+private_audit/
 *.dump
 *.sql.gz
-*.sqlite
-*.sqlite3
