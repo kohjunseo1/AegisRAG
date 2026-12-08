@@ -5,7 +5,7 @@ Keep strict output separately. Gold, QIDs, and dataset words are not inputs.
 from dataclasses import dataclass
 import re
 from .s2_pseudonymizer import READY,pseudonymize_local
-from .s2_query_controller import region_paths,_key
+from .s2_query_controller import query_region_paths,_key
 from .v7_context_validated import ROLE
 from . import v7_frozen as F
 
@@ -81,7 +81,7 @@ def project(text,strict,meta,*,key,query=False,region_lookup=lambda _:False,case
     for j in jobs:bits[j["start"]:j["end"]]=b"\x01"*(j["end"]-j["start"])
     pending=meta.get("review_events",[])
     audit=meta.get("audit_events",[])
-    paths=region_paths(text) if query else []
+    paths=query_region_paths(text) if query else []
     region=None
     if len(paths)==1:
         a,b,p=paths[0]

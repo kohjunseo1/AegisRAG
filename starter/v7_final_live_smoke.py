@@ -289,15 +289,23 @@ def query_packet(text,rt):
     passages,indices=rt["passages"],rt["indices"]
     cap=rt["Capture"]()
     dec=from_detector(text,cap,key=key,lookup=corpus.index.__contains__,region_lookup=corpus.regions.__contains__)
+    if os.getenv("AEGIS_V7_QUERY_RECOVERY_V8")=="1" and dec.output is not None:
+        from .s2_query_controller import recover_role_name
+        dec=recover_role_name(text,dec,cap.meta,key=key,lookup=corpus.index.__contains__)
     phase("query_detection_gate")
     if dec.output is None or dec.status not in ("SEARCH_READY","RECOVERED_LOCAL"):
-        return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0,query_gate_reason=dec.reason,phase_seconds=timings)
+        return dict(question="[QUERY_DEFERRED]",identity_state="DEFERRED",query_placeholders=[],documents=[]),set(),dict(route="DEFERRED",candidate_count=0,query_gate_reason=dec.reason,query_gate_detail=dec.diagnostic_code,phase_seconds=timings)
     require(dec.external_transfer_approved is False,"QUERY_EGRESS")
     manifest=dec.output.safe_token_manifest
     names=list(dict.fromkeys(canonicalize("person",text[e["start"]:e["end"]]) for e in manifest if e["label"]=="person"))
     proj=project(text,dec.output,cap.meta,key=key,query=True,region_lookup=corpus.regions.__contains__)
     regs=tuple(sorted(set(dec.region_keys)|set(proj.region_keys)))
-    mask=cap.meta["mask_intervals"];record={"mask_intervals":mask,"entities":cap.typed}
+    mask=cap.meta["mask_intervals"]
+    if os.getenv("AEGIS_V7_QUERY_RECOVERY_V8")=="1" and dec.status=="RECOVERED_LOCAL":
+        # Newly protected source positions must also be absent from the
+        # local semantic representation. Retain all original detector masks.
+        mask=list(mask)+list(dec.output.replacement_intervals)
+    record={"mask_intervals":mask,"entities":cap.typed}
     qp_=" ".join("".join(" " if any(e["start"]<=j<e["end"] for e in mask) else ch for j,ch in enumerate(text)).split())
     qm=marked_view(text,record,names)
     if needs_partial_name_refinement(registry,corpus.names,names,manifest,regs):
