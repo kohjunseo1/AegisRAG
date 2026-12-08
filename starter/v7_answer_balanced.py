@@ -182,6 +182,8 @@ def neutralize(text,docs,query_placeholders,keep=()):
     q={p["alias"] for p in query_placeholders}
     require(set(A.ALIAS.findall(text))<=allowed|q,"BALANCED_UNKNOWN_ALIAS")
     rest=A.ALIAS.sub("",text)
+    # Display aliases are server-generated only; prevent forged placeholders.
+    require(not re.search(r"\[D\d+_(?:P|V)\d+\]",rest),"BALANCED_FORGED_DISPLAY_ALIAS")
     require("[[" not in rest and "]]" not in rest and not BARE_ALIAS.search(rest),"BALANCED_MALFORMED_ALIAS")
     text=A.ALIAS.sub(lambda m:m.group() if m.group() in keep else PLACEHOLDER,text)
     return text
@@ -407,6 +409,9 @@ def self_test():
     try:neutralize("[[P2]]",s["documents"],p["query_placeholders"])
     except RuntimeError:pass
     else:raise RuntimeError("BALANCED_FOREIGN_ALIAS_ACCEPTED")
+    try:neutralize("[D1_P1](인물) 대리", [d],p["query_placeholders"])
+    except RuntimeError as e:require(str(e)=="BALANCED_FORGED_DISPLAY_ALIAS","BALANCED_DISPLAY_ALIAS_ERROR")
+    else:raise RuntimeError("BALANCED_DISPLAY_ALIAS_ACCEPTED")
     role_doc=dict(d,text="담당: [[P1]] 대리 | [[P2]] 과장")
     require(role_bound_people("[[P1]] 대리에게 문의", [role_doc],p)=={"[[P1]]"},"BALANCED_ROLE_ALIAS")
     require(not role_bound_people("[[P1]] 과장에게 문의", [role_doc],p),"BALANCED_ROLE_ALIAS_WRONG")
