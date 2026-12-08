@@ -605,7 +605,7 @@ async function bindV7Detect(){
     busy=true;render();let ok=0,failed=0;
     const started=Date.now();const timer=setInterval(()=>{if(alive()&&busy){const n=$('dNote');if(n){const base=n.textContent.replace(/ · 경과 \d+초$/,'');n.textContent=base+' · 경과 '+Math.floor((Date.now()-started)/1000)+'초'}}},1000);
     function record(id,res){
-      if(res.indexed&&res.privacy_status==="READY"){ok++;results.set(id,res.relation_status==="UNRESOLVED_LONG_DOCUMENT"?"승인 및 적재 완료 · 장문 인물 관계 미확정 (문서 검색 가능)":"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY"}
+      if(res.indexed&&res.privacy_status==="READY"){ok++;results.set(id,res.relation_status==="UNRESOLVED_LONG_DOCUMENT"?"승인 및 적재 완료 · 장문 인물 관계 미확정 (문서 검색 가능)":res.relation_status==="PARTIAL_LONG_RELATIONS"?"승인 및 적재 완료 · 평가 가능한 문서 내 관계 유지, 일부 관계 보류":"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY"}
       else{failed++;results.set(id,errorText(new Error(res.error||"적재 완료를 확인하지 못했습니다.")))}
     }
     const payload=id=>{const d=drafts.get(id);return {doc_id:id,source_hash:d.source_hash,choices:d.choices,confirmed:true}};

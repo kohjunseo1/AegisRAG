@@ -12,7 +12,7 @@ from . import v7_reer_bridge as J
 from .v7_acl_runtime import target_guard
 from .v7_rebuild_store import connect,guard,LOCK,DB,PORT,sha
 from .v7_rebuild_append_preflight import (
-    state,identity,seal,unseal,record_rows,validate_rows,deferred_docs,DEFAULT_CACHE,
+    state,identity,seal,unseal,record_rows,validate_rows,deferred_docs,deferred_occurrences,project_graph_rows,remap_scored_rows,DEFAULT_CACHE,
 )
 from .v7_gb_store import DEFAULT_ARTIFACT,read_private,load
 from .v7_raw_ingestion import load_relation_policies,load_detector,read_source
@@ -131,16 +131,15 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
         scope_ids={d for d,_,_ in scope}
         scoped_records=[r for r in all_records if r["occurrence"][0] in scope_ids]
         if single_complete:require(len(scoped_records)==len(all_records),"APPEND_F2_SCOPE")
-        deferred=deferred_docs(scoped_records)
-        active=[r for r in scope if r[0] not in deferred]
-        if deferred:
-            _,_,held_docs,held_map=build([r for r in scope if r[0] in deferred])
-            validate_rows(key,[r for r in scoped_records if r["occurrence"][0] in deferred],
-                          held_docs,held_map,allow_deferred=True)
-        dd,bb,ds,mp=build(active)
+        deferred=deferred_docs(scoped_records);held=deferred_occurrences(scoped_records)
+        full,base_features,ds,mp=build(scope)
         build_seconds=time.perf_counter()-t;t=time.perf_counter()
-        relevant=[r for r in scoped_records if r["occurrence"][0] not in deferred]
-        probs=validate_rows(key,relevant,ds,mp)
+        probs=validate_rows(key,scoped_records,ds,mp,allow_deferred=True)
+        active=project_graph_rows(scope,held,deferred)
+        if held:
+            dd,bb,_,projected=build(active)
+            probs=remap_scored_rows(mp,probs,projected);mp=projected
+        else:dd,bb=full,base_features
         validation_seconds=time.perf_counter()-t;t=time.perf_counter()
         ranked=B.fill(dd,mp,probs)
         nn,ps,fs=C.design(dd,bb,suffix,"confidence")
@@ -164,16 +163,14 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
         graph_seconds=time.perf_counter()-t;t=time.perf_counter()
         _,proposal=resolve(gs,names,dd["attrs"],ls,scores,local,active)
         resolve_seconds=time.perf_counter()-t;t=time.perf_counter()
-        attrs=dict(dd["attrs"])
+        attrs=dict(full["attrs"])
         for d,text,es in scope:
             if d not in deferred:continue
             for e in es:
-                a,b,lab=e["start"],e["end"],e["label"]
-                tok,norm=token(None,lab,text[a:b])
-                if lab=="person":names[d,a,b]=norm
-                else:attrs[d,lab,a,b]=(lab,tok)
+                if e["label"]=="person":
+                    names[d,e["start"],e["end"]]=token(None,"person",text[e["start"]:e["end"]])[1]
         rev={d:hashlib.sha256(t.encode()).hexdigest() for d,t,_ in scope}
-        gg,ll,snap,diag=guarded_append(key,rev,prior,proposal,attrs,names,scope,local,scores,deferred_docs=deferred)
+        gg,ll,snap,diag=guarded_append(key,rev,prior,proposal,attrs,names,scope,local,scores,deferred_docs=deferred,held_occurrences=held)
         validate(gg,ll,set(names),attrs)
         emit('V7_APPEND_RELATION_PROFILE',documents=len(scope),build_seconds=round(build_seconds,4),score_validation_seconds=round(validation_seconds,4),gb_seconds=round(gb_seconds,4),graph_seconds=round(graph_seconds,4),resolve_seconds=round(resolve_seconds,4),append_guard_seconds=round(time.perf_counter()-t,4),old_f2_inference=0)
         return (gg,ll,attrs,names,{},snap),diag
@@ -191,12 +188,24 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
             from . import config
             from .v7_f2_inference import score_checked, inference
             if edocs and config.V7_HOLDOUT2:
-                # A document with pairs beyond the 512-token window is
-                # indexable only as independently protected, unresolved evidence.
-                # No model forward or fabricated relation scores for that doc.
+                # Score all complete owner-candidate rows. Never fabricate
+                # probabilities for attributes with unavailable competitors.
                 ld=dict(documents=0,windows=0,unscored_pairs=[])
+                def check_row_plan(deferred_indices):
+                    if not deferred_indices:return
+                    held={emp[i][0] for i in deferred_indices}
+                    full_docs={v[0] for v in held}-{v[0] for i,(v,_,_) in emp.items() if i not in deferred_indices}
+                    projected_rows=project_graph_rows(extra,held,full_docs)
+                    _,_,_,projected=build(projected_rows)
+                    # Check the actual remaining candidate universe before
+                    # loading or running F2, without inventing any scores.
+                    expected={v:set(ms) for i,(v,ms,_) in emp.items() if i not in deferred_indices}
+                    actual={v:set(ms) for v,ms,_ in projected.values()}
+                    require(actual==expected,"F2_PROJECTED_CANDIDATE_DRIFT")
+                    emit("V7_APPEND_F2_PLAN_VALIDATED",scorable_rows=len(expected),deferred_rows=len(held),
+                         model_inference=False,db_writes=False)
                 probs=inference(a,S,payload,edocs,long_diagnostics=ld,review_boundary_alignment=True,
-                                defer_unscored_documents=True)
+                                defer_unscored_rows=True,on_row_plan=check_row_plan)
             else:
                 probs=score_checked(a,S,payload,edocs) if edocs else []
             new_records=record_rows(key,edocs,emp,probs,allow_deferred=True)
@@ -227,8 +236,10 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
                         if lab=="person":names[d,a0,b0]=norm
                         else:attrs[d,lab,a0,b0]=(lab,tok)
                     rev={d:hashlib.sha256(t.encode()).hexdigest() for d,t,_ in scope}
-                    held=deferred_docs([r for r in combined if r["occurrence"][0] in rev])
-                    gg,ll,snap,diag=guarded_append(key,rev,previous,([],{},{}),attrs,names,scope,set(),{},deferred_docs=held)
+                    scoped=[r for r in combined if r["occurrence"][0] in rev]
+                    held=deferred_docs(scoped)
+                    gg,ll,snap,diag=guarded_append(key,rev,previous,([],{},{}),attrs,names,scope,set(),{},
+                                                  deferred_docs=held,held_occurrences=deferred_occurrences(scoped))
                     validate(gg,ll,set(names),attrs)
                     nxt=(gg,ll,attrs,names,{},snap)
                     emit("V7_APPEND_LONG_DOCUMENT_ISOLATED",doc_id=d,ownership_asserted=False,
