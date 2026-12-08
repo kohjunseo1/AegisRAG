@@ -138,7 +138,18 @@ def review_choices(text,typed,protected,events,choices):
         # silently overwrite another adjudication or an unaffected typed span.
         need(a<x["end"] and x["start"]<b,"REVIEW_RANGE_DISJOINT")
         need(not any(y["id"]!=x["id"] and a<y["end"] and y["start"]<b for y in items),"REVIEW_RANGE_CONFLICT")
-        need(not any(a<t["end"] and t["start"]<b for t in final),"REVIEW_RANGE_CONFLICT")
+        # Explicit administrator address-boundary correction may absorb an
+        # entire adjacent typed address. Never truncate or overwrite a
+        # different entity type, or join across lines/other review decisions.
+        touched=[t for t in final if a<t["end"] and t["start"]<b]
+        if touched:
+            need(label=="address" and all(t["label"]=="address" and a<=t["start"]<t["end"]<=b for t in touched)
+                and "\n" not in text[a:b] and "\r" not in text[a:b],"REVIEW_RANGE_CONFLICT")
+            # Only adjacent spans with whitespace/parenthesis separators can
+            # be merged, not arbitrary portions of the document.
+            intervals=sorted([(x["start"],x["end"])]+[(t["start"],t["end"]) for t in touched])
+            need(all(not text[u:v].strip(" \t()") for (_,u),(v,_) in zip(intervals,intervals[1:]) if u<v),"REVIEW_RANGE_CONFLICT")
+            final=[t for t in final if t not in touched]
         need(not any(a<y["end"] and y["start"]<b for y in edited),"REVIEW_RANGE_CONFLICT")
         span=dict(start=a,end=b);edited.append(span)
         # Nonselected portions of a corrected suspect are explicitly classified
@@ -593,6 +604,17 @@ def self_test():
     fixed,clear=review_choices(sample,t,t,t,{"1":dict(start=0,end=3,label="person")})
     assert fixed==[dict(start=0,end=3,label="person")] and clear==[dict(start=3,end=4)]
     assert subtract_protection(t,clear)==[dict(start=0,end=3)]
+    # Synthetic independent address correction: combine a reviewed prefix
+    # with the complete already typed adjacent address, without unmasking.
+    addr="(12345) 가상시 가람로 1"
+    aa=addr.index("가상시")
+    typed_addr=[dict(label="address",start=aa,end=len(addr))]
+    events_addr=[dict(start=0,end=7)]
+    fixed,_=review_choices(addr,typed_addr,typed_addr+events_addr,events_addr,{"1":dict(start=0,end=len(addr),label="address")})
+    assert fixed==[dict(label="address",start=0,end=len(addr))]
+    try:review_choices(addr,typed_addr,typed_addr+events_addr,events_addr,{"1":dict(start=0,end=aa+2,label="address")})
+    except RuntimeError:pass
+    else:raise AssertionError("PARTIAL_ADDRESS_OVERWRITE")
     try:review_choices(sample,t,t,t,{"1":dict(start=5,end=7,label="person")})
     except RuntimeError:pass
     else:raise AssertionError("DISJOINT_REVIEW_RANGE")
