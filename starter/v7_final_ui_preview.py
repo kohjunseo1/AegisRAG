@@ -315,7 +315,7 @@ def access(request,rt,principal=None,*,details=False):
         allowed=ready_scope(cur,user,set(rt["ready"]) if admin else set(ids),synthetic_admin=admin)
     from .restore import PARTIAL_ONLY
     from .v7_restore import KINDS
-    levels={k:"PARTIAL" if k in PARTIAL_ONLY else "FULL" for k in KINDS.values()} if admin else restore_of(user)
+    levels={k:"FULL" for k in KINDS.values()} if admin else restore_of(user)
     state=dict(user_id=user["user_id"],allowed=frozenset(allowed),admin=admin,
         policy=(admin,eligible_scope(user),user.get("team_id"),user.get("position_code"),tuple(sorted(levels.items()))),levels=levels)
     return state if details else user["user_id"]
@@ -366,7 +366,7 @@ def render(payload,out,timing,*,local_bindings=None):
         restored={},document_restored={},restored_documents=[],restore_authorized=False,answer_restore_authorized=False,answer_authorized=False,
         restore_status="PREVIEW_DISABLED",conversation_mode="INDEPENDENT",timing=timing)
 
-def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False):
+def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False,admin_full=False):
     """Document display follows ACL and per-field policy independently.
     Answer aliases still require nonprovisional evidence and identity checks.
     Both maps preserve the exact source occurrence; never infer a token from ER."""
@@ -393,7 +393,7 @@ def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False):
             doc,display,label=bindings[alias]
             require(doc==did and token in rt["mapping"] and rt["mapping"][token][0]==label,"RESTORE_BINDING_DRIFT")
             kind=KINDS[label];level=levels.get(kind,"NONE")
-            if kind in PARTIAL_ONLY and level=="FULL":level="PARTIAL"
+            if kind in PARTIAL_ONLY and level=="FULL" and not admin_full:level="PARTIAL"
             if level not in ("FULL","PARTIAL"):continue
             value=rt["mapping"][token][1]
             shown=value if level=="FULL" else partial(kind,value,value)
@@ -413,8 +413,8 @@ def restore_final(request,root,rt,state,payload,out,bindings,response):
             now=access(request,root,state["user_id"],details=True)
             if now!=state:raise HTTPException(409,"접근 권한이 변경되었습니다. 다시 질문해 주세요.")
             root["verify_current"]()
-            released,answer_tokens,answer_docs=restoration_plan(rt,payload,out,bindings,now["levels"])
-            doc_released,doc_tokens,doc_docs=restoration_plan(rt,payload,out,bindings,now["levels"],document_view=True)
+            released,answer_tokens,answer_docs=restoration_plan(rt,payload,out,bindings,now["levels"],admin_full=now["admin"])
+            doc_released,doc_tokens,doc_docs=restoration_plan(rt,payload,out,bindings,now["levels"],document_view=True,admin_full=now["admin"])
             require(all(doc_released.get(k)==v for k,v in released.items()),"RESTORE_VIEW_BINDING_DRIFT")
             tokens=answer_tokens|doc_tokens;docs=answer_docs|doc_docs
             if not doc_released:
@@ -665,6 +665,21 @@ def self_test():
         require(release==doc_release,"RESTORE_ANSWER_DOCUMENT_POLICY_PARITY")
     require(restoration_plan(fixture,rp,common,bindings,both)[0]["[D1_V1]"]["value"]==an,"RESTORE_ANSWER_PHONE_FULL")
     require(restoration_plan(fixture,rp,common,bindings,{"phone":"PARTIAL"})[0]["[D1_V1]"]["value"]=="010-****-5678","RESTORE_ANSWER_PHONE_PARTIAL")
+    for lab,kind,value in (("card_number","card","4111111111111111"),
+                           ("account_number","account","12345678901234"),
+                           ("resident_registration_number","rrn","900101-1234567")):
+        token,norm=make_hmac_token(key,lab,value)
+        packet=dict(rp,documents=[dict(rp["documents"][0],text="[[P1]] 식별번호 [[A1]]",
+                    attributes=[dict(alias="[[A1]]",label=lab)])])
+        fixture2=dict(fixture,mapping={pt:("person",pn),token:(lab,norm)},
+                      corpus=SimpleNamespace(text={"D":pt+" 식별번호 "+token}))
+        binding2={};render(packet,common,{},local_bindings=binding2)
+        for docview in (False,True):
+            full=restoration_plan(fixture2,packet,common,binding2,{kind:"FULL"},document_view=docview,admin_full=True)[0]
+            staff=restoration_plan(fixture2,packet,common,binding2,{kind:"FULL"},document_view=docview)[0]
+            require(full["[D1_V1]"]["value"]==norm and full["[D1_V1]"]["level"]=="FULL","RESTORE_ADMIN_FINANCIAL_FULL")
+            require(staff["[D1_V1]"]["value"]!=norm and staff["[D1_V1]"]["level"]=="PARTIAL","RESTORE_STAFF_FINANCIAL_CAP")
+    emit("V7_ADMIN_FINANCIAL_RESTORE_SELF_TEST_PASS")
     emit("V7_ANSWER_DOCUMENT_ACL_PARITY_SELF_TEST_PASS")
     require(not restoration_plan(fixture,rp,dict(restricted,suppress_answer_restore=True),bindings,both)[0],"RESTORE_SUPPRESSION")
     vals,_,_=restoration_plan(fixture,rp,o,bindings,{"phone":"PARTIAL"})

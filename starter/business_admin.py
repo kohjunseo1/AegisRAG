@@ -89,9 +89,9 @@ def current(request, conn, *, manager=False, changing=False):
     return user, payload
 
 
-def issue(response, user):
+def issue(response, user, *, csrf=None):
     response.set_cookie(COOKIE, pack({'uid': user['user_id'], 'version': str(user['updated_at']),
-        'csrf': secrets.token_urlsafe(32), 'exp': int(time.time()) + 1800, 'db': config.DB_NAME}),
+        'csrf': csrf or secrets.token_urlsafe(32), 'exp': int(time.time()) + 1800, 'db': config.DB_NAME}),
         httponly=True, samesite='strict', max_age=1800, path='/',
         secure=os.getenv('BUSINESS_COOKIE_SECURE', '0') == '1')
     response.headers['Cache-Control'] = 'no-store'
@@ -154,6 +154,15 @@ def login(body: Login, request: Request):
         return issue(JSONResponse({'ok': True, 'must_change_password': user['must_change_password']}), user)
 
 
+@router.post('/api/session/refresh')
+def refresh_session(request: Request):
+    # Only a valid, unchanged authenticated session can be renewed.
+    # Keep the conversation-bound CSRF stable.
+    with connection() as conn:
+        user,payload=current(request,conn)
+        return issue(JSONResponse({'ok':True}),user,csrf=payload['csrf'])
+
+
 @router.get('/api/me')
 def me(request: Request):
     with connection() as conn:
@@ -164,7 +173,7 @@ def me(request: Request):
             synthetic_admin_preview=bool(request.client and request.client.host in ("127.0.0.1","::1") and synthetic_admin_enabled(user))
         return {'synthetic_admin_preview':synthetic_admin_preview, 'login_id': user['login_id'], 'csrf': payload['csrf'], 'must_change_password': user['must_change_password'],
             'can_manage_users': user['can_manage_users'], 'role_code': user['role_code'], 'team_id': user['team_id'], 'team_name': user['team_name'], 'position_code': user['position_code'],
-            'search_scope': user['search_scope'], 'can_restore': user['can_restore'], 'restore': restore_of(user),
+            'search_scope': 'ALL' if synthetic_admin_preview else user['search_scope'], 'can_restore': bool(synthetic_admin_preview or user['can_restore']), 'restore': {k:'FULL' for k in RESTORE_KINDS} if synthetic_admin_preview else restore_of(user),
             'can_review_persons': bool(not config.V7_REBUILD_E2E and user['can_manage_users'] and user['can_review_persons'])}
 
 

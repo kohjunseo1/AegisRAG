@@ -111,6 +111,7 @@ def review_rows(a,summary,ready):
 def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_only=False,precomputed=None,forward_only=False):
     import json
     import hashlib
+    import time
     from threadpoolctl import threadpool_limits
     from tools.benchmark_s2_ownership_o4 import refine,nodes_for
     from tools.benchmark_s2_identity_graph import team_source,suffix
@@ -124,14 +125,18 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
     def token(_,lab,val):return make_hmac_token(key,lab,val)
     own=team_source(False);t4=E.team4_source(J.AUDIT/"source_cache/team4"/E.REV,False)
     def build(scope):return J.build(scope,own,t4,token,refine,nodes_for,suffix,model,B)
+    single_complete=single and len(extra)==1 and not score_only
     def infer(scope,prior,all_records):
-        dd,bb,ds,mp=build(scope)
+        t=time.perf_counter();dd,bb,ds,mp=build(scope)
+        build_seconds=time.perf_counter()-t;t=time.perf_counter()
         wanted={v for v,_,_ in mp.values()}
         relevant=[r for r in all_records if tuple(r["occurrence"]) in wanted]
-        probs=validate_rows(key,relevant,ds,mp)
+        probs=validate_rows(key,all_records if single_complete else relevant,ds,mp)
+        validation_seconds=time.perf_counter()-t;t=time.perf_counter()
         ranked=B.fill(dd,mp,probs)
         nn,ps,fs=C.design(dd,bb,suffix,"confidence")
         sc=C.scores_for(fit,(nn,ps,fs)) if ps else {}
+        gb_seconds=time.perf_counter()-t;t=time.perf_counter()
         _,_,flags=D.repair(dd,ranked,suffix)
         flags["union"].update(set(dd["attrs"])-set(ranked))
         ev=F.Fusion(dd,suffix,flags["union"],nn,sc=sc,t=.3)
@@ -147,14 +152,21 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
                for d,t,es in scope for e in es if e["label"]=="person"}
         scores={pair(*p):float(v) for p,v in sc.items()}
         local=pairs(dd["local"].values())
+        graph_seconds=time.perf_counter()-t;t=time.perf_counter()
         _,proposal=resolve(gs,names,dd["attrs"],ls,scores,local,scope)
+        resolve_seconds=time.perf_counter()-t;t=time.perf_counter()
         rev={d:hashlib.sha256(t.encode()).hexdigest() for d,t,_ in scope}
         gg,ll,snap,diag=guarded_append(key,rev,prior,proposal,dd["attrs"],names,scope,local,scores)
         validate(gg,ll,set(names),dd["attrs"])
+        emit('V7_APPEND_RELATION_PROFILE',documents=len(scope),build_seconds=round(build_seconds,4),score_validation_seconds=round(validation_seconds,4),gb_seconds=round(gb_seconds,4),graph_seconds=round(graph_seconds,4),resolve_seconds=round(resolve_seconds,4),append_guard_seconds=round(time.perf_counter()-t,4),old_f2_inference=0)
         return (gg,ll,dd["attrs"],names,{},snap),diag
     with threadpool_limits(limits=a.threads):
-        _,_,docs,mp=build(rows)
-        validate_rows(key,records,docs,mp)
+        if not single_complete:
+            _,_,docs,mp=build(rows)
+            validate_rows(key,records,docs,mp)
+        else:
+            require(all(r['occurrence'][0] in ready for r in records),'APPEND_F2_SCOPE')
+            emit('V7_APPEND_REDUNDANT_BASE_BUILD_SKIPPED',combined_manifest_validation=True)
         _,_,edocs,emp=build(extra)
         emit("V7_REBUILD_APPEND_F2_START",new_documents=len(extra),
              new_relation_rows=len(emp),reused_relation_rows=len(records))

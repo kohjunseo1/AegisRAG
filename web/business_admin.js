@@ -186,6 +186,36 @@ const originalDrawMembers=drawMembers;
 drawMembers=function(){originalDrawMembers();const tiles=$('mTiles').children;for(const i of [2,3]){tiles[i].querySelector('.n').textContent='미연결';tiles[i].querySelector('.d').textContent='가입 승인·인사 대조 흐름 협의 필요'}for(const key of ['PENDING','IDENTITY_PENDING']){const tab=$('mTabs').querySelector(`[data-tab="${key}"]`);if(tab){tab.disabled=true;tab.title='DB 처리 기준 협의 후 연결';tab.querySelector('.c').textContent='—'}}const options=$('mIdentity').options;for(const o of options){if(o.value==='HR_VERIFIED')o.textContent='직원 확정';if(o.value==='DOC_CONFIRMED'){o.disabled=true;o.textContent='문서 대조 (미연결)'}}};
 const originalDrawRoles=drawRoles;
 drawRoles=function(){originalDrawRoles();document.querySelectorAll('#pBody .diffMark').forEach(n=>n.remove());const stat=$('pStats');if(stat){const last=stat.lastElementChild;last.querySelector('.t').textContent='정책이 없는 회원';last.querySelector('.n').textContent=MEMBERS.filter(m=>!m.policyExists).length}};
+function memberPolicyBox(m){
+  const p=livePolicy(m.team,m.position),team=(LIVE_DB?.teams||[]).find(t=>t.team_id===m.team);
+  const admin=!!(LIVE_ME?.synthetic_admin_preview&&m.role==='ADMIN'&&m.db.status==='ACTIVE'&&!m.db.must_change_password);
+  const scope=admin?'ALL':p?.search_scope||'NONE',levels=admin?Object.fromEntries(RESTORE_KINDS.map(k=>[k,'FULL'])):restoreLevels(p);
+  const blocked=admin?'':m.db.status!=='ACTIVE'?'계정 사용 중지 상태입니다.':!m.employee_id?'직원 정보가 연결되지 않아 검색·복원이 모두 막혀 있어요.'
+    :m.identity!=='HR_VERIFIED'?'직원 확인 상태가 확정이 아니라 검색·복원이 막혀 있어요.'
+    :!m.team?'소속 팀이 없어 검색·복원이 모두 막혀 있어요.'
+    :team&&!team.is_active?'소속 팀이 미사용 상태라 검색·복원이 막혀 있어요.'
+    :!p?'이 팀·직책 정책이 없어 검색·복원이 모두 막혀 있어요.':'';
+  if(blocked||scope==='NONE')for(const k of RESTORE_KINDS)levels[k]='NONE';
+  const cell=k=>{const v=levels[k];const color=v==='FULL'?'#1F6B3A':v==='PARTIAL'?'#8A5A00':'var(--ink3)';
+    return `<div style="display:flex;justify-content:space-between;gap:6px;padding:4px 8px;border:1px solid var(--line,#e3e3e3);border-radius:6px;font-size:13px"><span>${RESTORE_KIND_LABEL[k]}</span><b style="color:${color}">${RESTORE_LEVEL_LABEL[v]}</b></div>`};
+  return `<fieldset id="memberPolicy"><legend>현재 적용 권한 <small style="font-weight:400;color:var(--ink3)">(팀·직책 정책)</small></legend>
+    <dl class="dl"><dt>소속 팀 · 직책</dt><dd>${esc(m.team?(TEAMS[m.team]||m.team):'미지정')} · ${esc(m.position||'미지정')}</dd>
+    <dt>문서 검색 범위</dt><dd>${esc(scope==='ALL'?'전체 적재 완료 문서':TEAM_SCOPE_LABEL[scope]||scope)} <small style="color:var(--ink3)">(${esc(scope)})</small></dd></dl>
+    <div class="lbl" style="margin-top:6px">개인정보 복원 범위</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px">${RESTORE_KINDS.map(cell).join('')}</div>
+    ${admin?'<div class="fhint">합성 실험 환경 관리자: 전체 READY 문서 및 7종 전체 복원. 감사 기록을 남깁니다.</div>':blocked?`<div class="fhint warn">${esc(blocked)}</div>`:''}
+    <div class="fhint">검색 범위와 복원 범위는 회원별로 바꾸지 않고 <b>팀 관리 → 팀 목록 → 권한 설정</b>에서 팀·직책 단위로 정합니다.
+      같은 팀·직책의 회원은 모두 같은 권한을 받아요. 이 회원만 다르게 하려면 직원 정보에서 직책을 바꾸세요.</div>
+    ${m.team&&LIVE_DB?.teams?.some(t=>t.team_id===m.team)?`<button type="button" class="ghostBtn" id="goTeamPolicy" style="margin-top:6px">${esc(TEAMS[m.team]||m.team)} 권한 설정 열기</button>`:''}
+  </fieldset>`;
+}
+function showMemberPolicy(m,form){
+  const scopeSet=form.querySelector('input[name=scope]')?.closest('fieldset'),restoreSet=form.querySelector('input[name=restore]')?.closest('fieldset');
+  // 기존 선택지는 화면 코드가 값을 읽으므로 지우지 않고 숨깁니다.
+  if(scopeSet)scopeSet.style.display='none';
+  if(restoreSet){restoreSet.style.display='none';restoreSet.insertAdjacentHTML('afterend',memberPolicyBox(m))}
+  const go=$('goTeamPolicy');if(go)go.onclick=()=>editTeamPolicy(m.team);
+}
 const originalOpenPermEdit=openPermEdit;
 openPermEdit=function(m){
   originalOpenPermEdit(m);const form=$('pForm');
@@ -195,7 +225,7 @@ openPermEdit=function(m){
   if(m.login===LIVE_ME.login_id)form.querySelectorAll('input[name=role]').forEach(n=>{if(n.value!=='ADMIN')n.disabled=true});
   $('roleHint').textContent='역할은 계정 관리 권한을 구분합니다. 검색 범위는 소속 팀·직책의 정책으로 정해집니다.';
   $('teamHint').textContent='소속 팀 변경은 직원 정보 변경과 연결돼 있어 이 화면에서는 연결을 보류했습니다.';
-  $('restoreHint').textContent='복원은 설정값만 존재하며 실제 복원 기능은 미연결입니다.';
+  showMemberPolicy(m,form);
   form.onsubmit=async e=>{e.preventDefault();const role=form.querySelector('input[name=role]:checked').value,reason=form.reason.value.trim();if(reason.length<3){$('pErr').textContent='변경 사유를 3자 이상 입력하세요.';return}if(role===m.role){$('pErr').textContent='역할 변경 내용이 없습니다.';return}
     try{await liveSave('users',m.id,{role_code:role},reason,m.db.updated_at);closeDetail();toast('계정 역할을 DB에 저장했습니다.')}catch(error){if($('pErr'))$('pErr').textContent=error.message;else toast(error.message)}};
 };
@@ -377,7 +407,9 @@ editTeamPolicy=function(id){
   if(!$('sheet').classList.contains('open'))sheetReturn=document.activeElement;
   const rows=teamPolicyRowsFromData(id);
   const editor={teamId:id,rows,nextKey:rows.length,saving:false};teamPolicyEditor=editor;
-  $('sheetBody').innerHTML=`<h3 id="sheetTitle">${esc(team.team_name)} · 팀 권한 설정<button class="x" type="button" data-sheet-close aria-label="닫기">×</button></h3><p class="fhint">각 직책의 검색 범위를 따로 설정합니다. 직원 정보의 소속 팀·직책과 일치하는 정책이 적용되며, 미설정 직책은 검색할 수 없습니다.</p>${team.is_active?'':'<div class="warnBox">현재 미사용 팀입니다. 정책을 저장해도 팀을 사용 상태로 바꾸기 전에는 검색할 수 없습니다.</div>'}<form id="teamPolicyForm" class="pform"><div id="tpRows">${rows.map(row=>teamPolicyRowMarkup(row,id)).join('')}</div><button type="button" class="ghostBtn" id="tpAdd">＋ 직책 추가</button><div><label class="lbl" for="tpReason">변경 사유 (필수)</label><textarea id="tpReason" rows="2" maxlength="500" placeholder="예: 팀 내 직책별 업무 범위 설정"></textarea></div><p class="fhint">검색은 확정된 직원·사용 중인 팀·확정된 문서에 한해 적용됩니다. 복원 항목은 챗봇 답변에 바로 적용되고, 복원할 때마다 기록이 남습니다. 주민번호·계좌·카드는 일부까지만 허용하며, 검색 불가로 바꾸면 해당 직책의 복원 설정도 모두 꺼집니다.</p><div id="tpError" class="ferr" role="alert"></div></form><div class="sheetActs"><button type="button" class="ghostBtn" data-sheet-close>취소</button><button type="submit" class="primaryBtn" form="teamPolicyForm" id="tpSave">직책별 권한 저장</button></div>`;
+  $('sheetBody').innerHTML=`<h3 id="sheetTitle">${esc(team.team_name)} · 팀 권한 설정<button class="x" type="button" data-sheet-close aria-label="닫기">×</button></h3><p class="fhint">각 직책의 검색 범위를 따로 설정합니다. 직원 정보의 소속 팀·직책과 일치하는 정책이 적용되며, 미설정 직책은 검색할 수 없습니다.</p>${team.is_active?'':'<div class="warnBox">현재 미사용 팀입니다. 정책을 저장해도 팀을 사용 상태로 바꾸기 전에는 검색할 수 없습니다.</div>'}<form id="teamPolicyForm" class="pform"><div id="tpRows">${rows.map(row=>teamPolicyRowMarkup(row,id)).join('')}</div><button type="button" class="ghostBtn" id="tpAdd">＋ 직책 추가</button><div><label class="lbl" for="tpReason">변경 사유 (필수)</label><textarea id="tpReason" rows="2" maxlength="500" placeholder="예: 팀 내 직책별 업무 범위 설정"></textarea></div><p class="fhint">검색은 확정된 직원·사용 중인 팀·확정된 문서에 한해 적용됩니다. 복원 항목은 챗봇 답변에 바로 적용되고, 복원할 때마다 기록이 남습니다. 일반 직원의 주민번호·계좌·카드는 일부까지만 허용하며, 검색 불가로 바꾸면 해당 직책의 복원 설정도 모두 꺼집니다. 합성 실험 관리자는 7종 전체 복원입니다.</p><div id="tpError" class="ferr" role="alert"></div></form><div class="sheetActs"><button type="button" class="ghostBtn" data-sheet-close>취소</button><button type="submit" class="primaryBtn" form="teamPolicyForm" id="tpSave">직책별 권한 저장</button></div>`;
+  $('tpAdd').insertAdjacentHTML('afterend','<button type="button" class="ghostBtn" id="tpPreset">실험 기본 권한 적용 (저장 전 검토)</button>');
+  $('tpPreset').onclick=()=>{editor.rows=collectTeamPolicyRows(editor);for(const row of editor.rows){if(!['팀장','과장','사원'].includes(row.position))continue;row.scope=row.position==='사원'?'OWN':'TEAM';row.restore=Object.fromEntries(RESTORE_KINDS.map(k=>[k,RESTORE_PARTIAL_ONLY.includes(k)?'PARTIAL':row.position==='팀장'?'FULL':row.position==='과장'&&['person','phone'].includes(k)?'FULL':'PARTIAL']));}$('tpRows').innerHTML=editor.rows.map(row=>teamPolicyRowMarkup(row,id)).join('');$('tpReason').value='실험 직책별 기본 권한 적용';};
   $('tpAdd').onclick=()=>{editor.rows=collectTeamPolicyRows(editor);if(editor.rows.length>=100)return toast('직책은 한 번에 100개까지 설정할 수 있습니다.');const row={key:editor.nextKey++,position:'',scope:'NONE',version:null,existing:false,fixed:false,originalScope:null,restore:restoreLevels(null),originalRestore:JSON.stringify(restoreLevels(null))};editor.rows.push(row);$('tpRows').insertAdjacentHTML('beforeend',teamPolicyRowMarkup(row,id));$('tpRows').querySelector(`[data-tp-row="${row.key}"] [data-tp-position]`).focus()};
   $('tpRows').onchange=e=>{const sel=e.target.closest('[data-tp-scope]');if(!sel)return;const box=sel.closest('[data-tp-row]');for(const r of box.querySelectorAll('[data-tp-restore]')){r.disabled=sel.value==='NONE';if(sel.value==='NONE')r.value='NONE'}};
   $('tpRows').onclick=e=>{const b=e.target.closest('[data-tp-remove]');if(!b||editor.saving)return;editor.rows=collectTeamPolicyRows(editor).filter(r=>r.key!==Number(b.dataset.tpRemove));b.closest('[data-tp-row]').remove()};
@@ -403,7 +435,7 @@ editTeamPolicy=function(id){
 openTeamSheet=function(id){
   sheetReturn=document.activeElement;const team=LIVE_DB.teams.find(t=>t.team_id===id);if(!team)return;
   const rows=LIVE_DB.policies.filter(p=>p.team_id===id);
-  $('sheetBody').innerHTML=`<h3 id="sheetTitle">🏢 ${esc(team.team_name)}<button class="x" type="button" data-sheet-close aria-label="닫기">×</button></h3><dl class="dl"><dt>팀 코드</dt><dd>${esc(id)}</dd><dt>사용 여부</dt><dd>${team.is_active?'사용':'미사용'}</dd><dt>직원 수</dt><dd>${EMPLOYEES.filter(e=>e.team_id===id).length}명</dd></dl><div><h4>저장된 직책별 정책</h4><table class="roleGrid"><thead><tr><th>직책</th><th>검색 범위</th><th>복원 설정</th></tr></thead><tbody>${rows.map(p=>`<tr><td>${esc(p.position_code)}</td><td>${esc(p.search_scope)}</td><td>${esc(restoreSummary(restoreLevels(p))||'안 함')}${p.can_restore?' (기능 미연결)':''}</td></tr>`).join('')||'<tr><td colspan="3">등록된 정책 없음 · 검색 차단</td></tr>'}</tbody></table></div><p>권한 설정에서 팀장·과장·사원 등 직책별 검색 범위를 수정할 수 있습니다. 정책이 없는 직책은 검색이 차단됩니다.</p><div class="sheetActs"><button class="ghostBtn" data-sheet-close>닫기</button><button class="primaryBtn" id="sheetPolicy">이 팀 권한 설정</button></div>`;
+  $('sheetBody').innerHTML=`<h3 id="sheetTitle">🏢 ${esc(team.team_name)}<button class="x" type="button" data-sheet-close aria-label="닫기">×</button></h3><dl class="dl"><dt>팀 코드</dt><dd>${esc(id)}</dd><dt>사용 여부</dt><dd>${team.is_active?'사용':'미사용'}</dd><dt>직원 수</dt><dd>${EMPLOYEES.filter(e=>e.team_id===id).length}명</dd></dl><div><h4>저장된 직책별 정책</h4><table class="roleGrid"><thead><tr><th>직책</th><th>검색 범위</th><th>복원 설정</th></tr></thead><tbody>${rows.map(p=>`<tr><td>${esc(p.position_code)}</td><td>${esc(p.search_scope)}</td><td>${esc(restoreSummary(restoreLevels(p))||'안 함')}</td></tr>`).join('')||'<tr><td colspan="3">등록된 정책 없음 · 검색 차단</td></tr>'}</tbody></table></div><p>권한 설정에서 팀장·과장·사원 등 직책별 검색 범위를 수정할 수 있습니다. 정책이 없는 직책은 검색이 차단됩니다.</p><div class="sheetActs"><button class="ghostBtn" data-sheet-close>닫기</button><button class="primaryBtn" id="sheetPolicy">이 팀 권한 설정</button></div>`;
   $('sheetPolicy').onclick=()=>editTeamPolicy(id);$('sheet').classList.add('open');$('sheet').setAttribute('aria-hidden','false');$('sheetBody').querySelector('.x').focus();
 };
 createTeam=async function(){
@@ -566,7 +598,9 @@ async function bindV7Detect(){
   bulk.onclick=async()=>{
     if(busy)return;const ids=[...chosen].filter(id=>ready(drafts.get(id))&&rows.some(r=>r.document_id===id&&r.privacy_status==="REVIEW_REQUIRED"));if(!ids.length)return;
     if(!window.confirm("선택한 "+ids.length+"건의 검토 결과를 확정하고 자동 적재할까요?"))return;
+    try{await liveApi('/api/session/refresh',{})}catch(e){toast(e.message);return}
     busy=true;render();let ok=0,failed=0;
+    const started=Date.now();const timer=setInterval(()=>{if(alive()&&busy){const n=$('dNote');if(n){const base=n.textContent.replace(/ · 경과 \d+초$/,'');n.textContent=base+' · 경과 '+Math.floor((Date.now()-started)/1000)+'초'}}},1000);
     function record(id,res){
       if(res.indexed&&res.privacy_status==="READY"){ok++;results.set(id,"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY"}
       else{failed++;results.set(id,errorText(new Error(res.error||"적재 완료를 확인하지 못했습니다.")))}
@@ -577,6 +611,7 @@ async function bindV7Detect(){
         const part=ids.slice(n,n+16);
         if(alive())$('dNote').textContent=(n+1)+"~"+(n+part.length)+"/"+ids.length+" · 일괄 추론 및 순차 저장 중…";
         try{
+          await liveApi('/api/session/refresh',{});
           const res=await liveApi("/api/v7-review/batch",{documents:part.map(payload)});
           const by=new Map((res.results||[]).map(x=>[x.doc_id,x]));
           for(const id of part)record(id,by.get(id)||{error:"적재 결과 누락 · 새로고침하여 확인하세요."});
@@ -585,11 +620,11 @@ async function bindV7Detect(){
     }else{
       for(let n=0;n<ids.length;n++){
         const id=ids[n];if(alive())$('dNote').textContent=(n+1)+"/"+ids.length+" · "+id+" 가명처리 및 적재 중…";
-        try{record(id,await liveApi("/api/v7-review/approve",payload(id)))}
+        try{await liveApi('/api/session/refresh',{});record(id,await liveApi("/api/v7-review/approve",payload(id)))}
         catch(e){record(id,{error:errorText(e)})}
       }
     }
-    busy=false;if(alive()){tab="all";try{await refresh()}catch(e){render()}$('dNote').textContent="일괄 처리 완료 · 성공 "+ok+"건 · 실패 "+failed+"건. 실패 문서는 검토 대기로 남아 있습니다.";toast("적재 완료 "+ok+"건 / 실패 "+failed+"건")}
+    clearInterval(timer);busy=false;if(alive()){tab="all";try{await refresh()}catch(e){render()}$('dNote').textContent="일괄 처리 완료 · 성공 "+ok+"건 · 실패 "+failed+"건. 실패 문서는 검토 대기로 남아 있습니다.";toast("적재 완료 "+ok+"건 / 실패 "+failed+"건")}
   };
   $('dQ').oninput=()=>{if(!busy)render()};
   try{await refresh();if(alive())$('dNote').textContent="검토 대기 "+rows.filter(x=>x.privacy_status==="REVIEW_REQUIRED").length+"건 · 검토한 문서를 선택 후 일괄 적재"}catch(e){if(alive())$('dNote').textContent=errorText(e)}
@@ -1010,7 +1045,7 @@ function exportDocuments(){liveCsv([['문서 ID','문서 유형','담당 팀 코
 
 // CSV는 실제 조회된 값만 내보내며 수식으로 실행될 수 있는 셀을 일반 텍스트로 만듭니다.
 function liveCsv(rows,name){const text=rows.map(r=>r.map(v=>{let s=String(v??'');if(/^[\s]*[=+@-]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'}).join(',')).join('\r\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['\ufeff'+text],{type:'text/csv;charset=utf-8'}));a.download=name;a.click();URL.revokeObjectURL(a.href)}
-exportPerms=function(){liveCsv([['아이디','역할','팀','직책','검색 범위','복원 설정','계정 DB 상태'],...MEMBERS.map(m=>[m.login,m.role,teamName(m.team),m.position,m.scope,m.restore?'허용(기능 미연결)':'거부',m.db.status])],'회원권한.csv')};
+exportPerms=function(){liveCsv([['아이디','역할','팀','직책','검색 범위','복원 설정','계정 DB 상태'],...MEMBERS.map(m=>[m.login,m.role,teamName(m.team),m.position,m.scope,restoreSummary(restoreLevels(livePolicy(m.team,m.position)))||'안 함',m.db.status])],'회원권한.csv')};
 exportEmployees=function(){liveCsv([['사번','팀','직책','DB 확인 상태','연결 계정'],...EMPLOYEES.map(e=>[e.id,teamName(e.team_id),e.position,e.db.verification_status,linkedMember(e)?.login||''])],'직원목록.csv')};
 exportAudit=function(){if(aState.tab==='restore')return unlinked('실제 복원 이력 수집 기능은 미연결입니다.');liveCsv([['기록번호','일시','작업자','작업','대상','변경 전','변경 후','사유'],...filteredAudit().map(r=>[r.id,r.at.toISOString(),r.actor,r.action,r.target,r.before,r.after,r.reason])],'활동기록.csv')};
 exportRestore=function(){unlinked('실제 복원 이력 수집 기능은 미연결입니다.')};
