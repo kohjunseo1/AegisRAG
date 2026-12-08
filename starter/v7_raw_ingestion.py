@@ -301,11 +301,18 @@ def main():
             emit("V7_RAW_TYPED_PREDICTIONS_SAVED",documents=len(predictions),gate_summary=str(gate_path))
         need(rows,"RAW_NO_READY_DOCUMENTS")
         del detector
-        registry=infer_registry(a,rows,key,fit=fit)
+        # Persist the scores from the original inference, rather than repeat
+        # F2 to initialize incremental ingestion after the first load.
+        from .v7_rebuild_append_preflight import capture_batch,identity,seal
+        f2_records=[]
+        registry=infer_registry(a,rows,key,fit=fit,
+            on_f2=lambda docs,mapping,probs:capture_batch(key,f2_records,docs,mapping,probs))
+        f2_records.sort(key=lambda r:tuple(r["occurrence"]))
+        f2_seed=json.loads(seal(key,dict(meta=identity(a,S,registry,None),records=f2_records)))
     ingestion,counts=storage_plan(raw,prepared,excluded,rows,registry,key)
     need(J.sha(a.documents)==before,"RAW_SOURCE_CHANGED")
     atomic_json(a.out,dict(schema="v7_raw_initial_candidate_v1",source_sha256=before,states=states,
-        counts=counts,registry=registry,ingestion=ingestion,
+        counts=counts,registry=registry,ingestion=ingestion,f2_seed=f2_seed,
         target_gold_read=False,target_snapshot_read=False,target_score_cache_read=False,
         db_writes=False,external_transfer_approved=False))
     emit("V7_RAW_INGESTION_RESULT",states=states,counts=counts,groups=len(registry["groups"]),

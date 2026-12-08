@@ -99,6 +99,9 @@ def build_candidate(a,d,origin,key):
     require(states["READY"]==counts["ready"] and sum(states.values())==756,"H2_RECOVERY_COUNT")
     final=dict(old,registry=registry,ingestion=plan,counts=counts,states=states,
         holdout2_informed_improvement=True,old_identity_graph_preserved=True)
+    # An old batch seed cannot describe a separately rebuilt recovery graph.
+    # Historical Holdout2 recovery uses its explicit batch replay bootstrap.
+    final.pop('f2_seed',None)
     H.jsonout(d/"candidate.json",final)
     H.jsonlout(d/"detection_predictions.jsonl",pred)
     bytype=Counter((str(raw[r["id"]]["doc_type"]),r["gate_status"]) for r in pred)

@@ -52,42 +52,47 @@ def read_scores(cur,key):
     return payload,digest
 
 
-def install(a,env,key,meta,ready,fp):
+def install_payload(cur,key,payload,ready):
+    """Publish F2 scores in the caller's transaction, including first load."""
     import json
     from psycopg.types.json import Jsonb
-    data=read_private(a.f2_cache)
-    payload=unseal(key,data)
-    require(payload["meta"]==meta,"F2_INSTALL_META")
-    records=payload["records"]
+    records=payload["records"];meta=payload["meta"]
     require(all(r["occurrence"][0] in ready for r in records),"F2_INSTALL_SCOPE")
-    tag=json.loads(data)["tag"]
+    data=seal(key,payload);tag=json.loads(data)["tag"]
     created=False
+    if not table_state(cur):
+        cur.execute("""CREATE TABLE vault.v7_f2_meta (
+            version text PRIMARY KEY REFERENCES auth.data_version(version),
+            manifest jsonb NOT NULL,auth_tag text NOT NULL,artifact_sha256 text NOT NULL)""")
+        cur.execute("""CREATE TABLE vault.v7_f2_score (
+            doc_id text NOT NULL REFERENCES rag.document_info(document_id),
+            label text NOT NULL,start_offset integer NOT NULL CHECK(start_offset>=0),
+            end_offset integer NOT NULL CHECK(end_offset>start_offset),
+            input_hmac text NOT NULL,probabilities jsonb NOT NULL,
+            PRIMARY KEY(doc_id,label,start_offset,end_offset))""")
+        cur.execute("INSERT INTO vault.v7_f2_meta VALUES ('v1',%s,%s,%s)",
+                    (Jsonb(meta),tag,sha(data)))
+        cur.executemany("INSERT INTO vault.v7_f2_score VALUES (%s,%s,%s,%s,%s,%s)",
+            [(*r["occurrence"],r["input_hmac"],Jsonb(r["probabilities"])) for r in records])
+        created=True
+    require(read_scores(cur,key)==(payload,sha(data)),"F2_INSTALL_READBACK")
+    cur.execute("""SELECT count(*) FROM vault.v7_f2_score f
+        JOIN rag.document_info d ON d.document_id=f.doc_id
+        WHERE d.privacy_status<>'READY'""")
+    require(cur.fetchone()[0]==0,"F2_NONREADY_SCORE")
+    return created,sha(data)
+
+
+def install(a,env,key,meta,ready,fp):
+    payload=unseal(key,read_private(a.f2_cache))
+    require(payload["meta"]==meta,"F2_INSTALL_META")
     with connect(env) as conn,conn.cursor() as cur:
         guard(cur)
         cur.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK,))
         require(state(a,env,key)[4]==fp,"F2_INSTALL_STATE_DRIFT")
-        if not table_state(cur):
-            cur.execute("""CREATE TABLE vault.v7_f2_meta (
-                version text PRIMARY KEY REFERENCES auth.data_version(version),
-                manifest jsonb NOT NULL,auth_tag text NOT NULL,artifact_sha256 text NOT NULL)""")
-            cur.execute("""CREATE TABLE vault.v7_f2_score (
-                doc_id text NOT NULL REFERENCES rag.document_info(document_id),
-                label text NOT NULL,start_offset integer NOT NULL CHECK(start_offset>=0),
-                end_offset integer NOT NULL CHECK(end_offset>start_offset),
-                input_hmac text NOT NULL,probabilities jsonb NOT NULL,
-                PRIMARY KEY(doc_id,label,start_offset,end_offset))""")
-            cur.execute("INSERT INTO vault.v7_f2_meta VALUES ('v1',%s,%s,%s)",
-                        (Jsonb(meta),tag,sha(data)))
-            cur.executemany("INSERT INTO vault.v7_f2_score VALUES (%s,%s,%s,%s,%s,%s)",
-                [(*r["occurrence"],r["input_hmac"],Jsonb(r["probabilities"])) for r in records])
-            created=True
-        require(read_scores(cur,key)==(payload,sha(data)),"F2_INSTALL_READBACK")
-        cur.execute("""SELECT count(*) FROM vault.v7_f2_score f
-            JOIN rag.document_info d ON d.document_id=f.doc_id
-            WHERE d.privacy_status<>'READY'""")
-        require(cur.fetchone()[0]==0,"F2_NONREADY_SCORE")
-    emit("V7_REBUILD_F2_DB_INSTALLED",db=DB,port=PORT,relation_rows=len(records),
-         created=created,db_writes=created,document_state_changed=False,artifact_sha256=sha(data))
+        created,digest=install_payload(cur,key,payload,ready)
+    emit("V7_REBUILD_F2_DB_INSTALLED",db=DB,port=PORT,relation_rows=len(payload["records"]),
+         created=created,db_writes=created,document_state_changed=False,artifact_sha256=digest)
 
 
 def review_rows(a,summary,ready):

@@ -31,27 +31,31 @@ DEFAULT_CACHE=J.AUDIT/"e2e_runtime"/"models"/"rebuild_f2_baseline_v1.json"
 def state(a,env,key):
     with connect(env) as c,c.cursor() as cur:
         cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        snap,meta,source=read_base(cur,a.documents,key)
-        rows,ready=read_detected(cur,a.documents,key)
-        require(source_index(snap)==ready,"REBUILD_APPEND_INITIAL_SCOPE")
-        prior_tuple(snap,rows,key)
-        cur.execute("SELECT document_id,privacy_status FROM rag.document_info ORDER BY document_id")
-        states=dict(cur.fetchall())
-        cur.execute("SELECT doc_id,kind,ordinal,input_sha256,model_fingerprint,vector_sha256 FROM rag.v7_embedding ORDER BY doc_id,kind,ordinal")
-        vectors=cur.fetchall()
-        require(all(d in ready and k in ("document","passage") for d,k,*_ in vectors),"APPEND_VECTOR_SCOPE")
-        require({d for d,k,i,*_ in vectors if k=="document" and i==0}==set(ready)
-                and sum(k=="document" for _,k,*_ in vectors)==len(ready),"APPEND_DOCUMENT_VECTOR_SCOPE")
-        require({d for d,k,*_ in vectors if k=="passage"}==set(ready),"APPEND_PASSAGE_SCOPE")
-        cur.execute("SELECT count(*) FROM rag.chunks WHERE embedding IS NULL")
-        require(cur.fetchone()[0]==0,"APPEND_CHUNK_VECTOR_MISSING")
-        cur.execute("SELECT count(*) FROM vault.person")
-        require(cur.fetchone()[0]==0,"APPEND_CONFIRMED_PID")
-        cur.execute("SELECT count(*) FROM rag.chunks")
-        chunks=cur.fetchone()[0]
-        cur.execute("SELECT count(*) FROM auth.permission_change_log WHERE action='V7_DOCUMENT_REVIEW_APPROVE'")
-        approvals=cur.fetchone()[0]
-        require(approvals==0,"APPEND_EXISTING_APPROVALS")
+        return state_from_cursor(a,cur,key)
+
+
+def state_from_cursor(a,cur,key):
+    snap,meta,source=read_base(cur,a.documents,key)
+    rows,ready=read_detected(cur,a.documents,key)
+    require(source_index(snap)==ready,"REBUILD_APPEND_INITIAL_SCOPE")
+    prior_tuple(snap,rows,key)
+    cur.execute("SELECT document_id,privacy_status FROM rag.document_info ORDER BY document_id")
+    states=dict(cur.fetchall())
+    cur.execute("SELECT doc_id,kind,ordinal,input_sha256,model_fingerprint,vector_sha256 FROM rag.v7_embedding ORDER BY doc_id,kind,ordinal")
+    vectors=cur.fetchall()
+    require(all(d in ready and k in ("document","passage") for d,k,*_ in vectors),"APPEND_VECTOR_SCOPE")
+    require({d for d,k,i,*_ in vectors if k=="document" and i==0}==set(ready)
+            and sum(k=="document" for _,k,*_ in vectors)==len(ready),"APPEND_DOCUMENT_VECTOR_SCOPE")
+    require({d for d,k,*_ in vectors if k=="passage"}==set(ready),"APPEND_PASSAGE_SCOPE")
+    cur.execute("SELECT count(*) FROM rag.chunks WHERE embedding IS NULL")
+    require(cur.fetchone()[0]==0,"APPEND_CHUNK_VECTOR_MISSING")
+    cur.execute("SELECT count(*) FROM vault.person")
+    require(cur.fetchone()[0]==0,"APPEND_CONFIRMED_PID")
+    cur.execute("SELECT count(*) FROM rag.chunks")
+    chunks=cur.fetchone()[0]
+    cur.execute("SELECT count(*) FROM auth.permission_change_log WHERE action='V7_DOCUMENT_REVIEW_APPROVE'")
+    approvals=cur.fetchone()[0]
+    require(approvals==0,"APPEND_EXISTING_APPROVALS")
     summary=dict(db=DB,port=PORT,states=dict(Counter(states.values())),
         pending_ids=sorted(d for d,s in states.items() if s=="REVIEW_REQUIRED"),
         chunks=chunks,groups=len(snap["groups"]),mentions=len(snap["mentions"]),

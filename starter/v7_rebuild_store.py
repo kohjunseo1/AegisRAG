@@ -164,10 +164,41 @@ def check(cur,a,key,plan):
          nonready_chunks=0,nonready_mentions=0,registry_validated=True,embedding_readback=True)
 
 
+def validate_initial_seed(a,key,plan):
+    c=plan[0]
+    if "f2_seed" not in c:
+        # Only historical research/recovery artifacts predate this contract.
+        need(config.V7_HOLDOUT2,"REBUILD_INITIAL_F2_SEED_REQUIRED")
+        return None
+    import tempfile
+    from . import v7_reer_bridge as J
+    from .v7_rebuild_append_preflight import identity,unseal,validate_rows
+    from .v7_raw_ingestion import load_relation_policies
+    seed=unseal(key,canonical(c["f2_seed"]))
+    raw=read_source(a.documents)
+    rows=[(d["doc_id"],raw[d["doc_id"]]["text"],
+           [{k:r[k] for k in ("label","start","end")} for r in d["records"]])
+          for d in c["ingestion"]["documents"]]
+    with tempfile.TemporaryDirectory(prefix="v7-initial-seed-check-") as td:
+        J.install_imports(a.source,Path(td))
+        import benchmark_a187_scope as S
+        from tools.benchmark_s2_ownership_o4 import refine,nodes_for
+        from tools.benchmark_s2_identity_graph import team_source,suffix
+        need(seed["meta"]==identity(a,S,c["registry"],None),"INITIAL_F2_META_DRIFT")
+        def token(_,lab,val):return make_hmac_token(key,lab,val)
+        _,_,docs,mapping=J.build(rows,team_source(False),
+            S.E.team4_source(J.AUDIT/"source_cache/team4"/S.E.REV,False),token,
+            refine,nodes_for,suffix,{"locked_policies":load_relation_policies(a)},S.B)
+        validate_rows(key,seed["records"],docs,mapping)
+    emit("V7_INITIAL_F2_SEED_VALIDATED",relation_rows=len(seed["records"]),f2_model_inference=0)
+    return seed
+
+
 def apply(a,env,key,plan,*,reuse_vectors=None):
     from psycopg.types.json import Jsonb
     from .data_version import fingerprint
     c,docs,chunks,mapping,mentions,counts,inputs=plan
+    seed=validate_initial_seed(a,key,plan)
     with connect(env) as conn,conn.cursor() as cur:
         cur.execute("SET TRANSACTION READ ONLY")
         empty(cur)
@@ -202,6 +233,15 @@ def apply(a,env,key,plan,*,reuse_vectors=None):
         cur.execute("INSERT INTO vault.v7_registry_base VALUES ('v1',%s,%s,%s,%s)",(c["source_sha256"],digest(a.candidate),Jsonb(c["registry"]),Jsonb(meta)))
         cur.executemany("INSERT INTO rag.v7_embedding VALUES (%s,%s,%s,%s,%s,%s,%s::vector)",[(d,k,i,sha(t.encode()),fp,vec_hash(vectors[t]),vec_sql(vectors[t])) for d,k,i,t in inputs])
         check(cur,a,key,plan)
+        if seed is not None:
+            from .v7_rebuild_append_preflight import state_from_cursor
+            from .v7_rebuild_append_lab import install_payload
+            base,rows,ready,summary,state_fp=state_from_cursor(a,cur,key)
+            need(base==c["registry"],"INITIAL_F2_REGISTRY_DRIFT")
+            payload=dict(meta=dict(seed["meta"],state_fingerprint=state_fp),records=seed["records"])
+            install_payload(cur,key,payload,ready)
+            emit("V7_INITIAL_F2_ATOMIC_READBACK",relation_rows=len(seed["records"]),
+                 f2_model_inference=0,transaction_committed=False)
     emit("V7_REBUILD_COMMITTED",db=DB,port=PORT,ready=counts["ready"],review=counts.get("review",0),db_writes=True)
 
 
@@ -222,6 +262,10 @@ def main():
     g.add_argument("--self-test",action="store_true");g.add_argument("--migrate",action="store_true")
     g.add_argument("--apply",action="store_true");g.add_argument("--check",action="store_true")
     p.add_argument("--candidate",type=Path)
+    from .v7_gb_store import DEFAULT_ARTIFACT
+    p.add_argument('--source',type=Path,default=HOME/'Downloads/a187_finish')
+    p.add_argument('--checkpoint',type=Path,default=AUDIT/'epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123')
+    p.add_argument('--gb-artifact',type=Path,default=DEFAULT_ARTIFACT)
     p.add_argument("--documents",type=Path,default=HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
     p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=4)
     a=p.parse_args();self_test()
