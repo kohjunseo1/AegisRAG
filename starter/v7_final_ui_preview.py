@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from . import v7_final_live_smoke as live
 from . import v7_ui_preview as old
 from .v7_acl_runtime import target_guard, synthetic_admin_enabled
-from .v7_conversation import ID, DETAIL, RETRY, PRIVATE_DETAIL, REFERENCE, STANDALONE, identity_sensitive, known_subject_spans
+from .v7_conversation import ID, DETAIL, RETRY, PRIVATE_DETAIL, REFERENCE, STANDALONE, ROLE_DETAIL, identity_sensitive, known_subject_spans
 from .v7_ranking import suffix
 from .v7_answer_safe_final_lab import ALIAS, TOKEN, hcx_call, require, emit
 
@@ -36,7 +36,6 @@ FRAGMENT_QUESTION=re.compile(r"알려|보여|찾아|검색해|조회해|설명�
 # Closed follow-up grammar. No arbitrary new name or identifier can be
 # concatenated into the prior subject. The prior user/assistant prose is not
 # sent to the provider; only masked query and previously displayed sources.
-ROLE_DETAIL=re.compile(r"(?:그\s*(?:건|문서|신청|사건|고객)(?:의)?\s*)?(?:담당자|담당\s*직원|담당\s*부서|심사역|신청인|대리인|승인자|처리\s*담당자)(?:은|는|이|가|도)?\s*(?:누구(?:야|인가요|인지)?|어디(?:야|인가요)?|알려\s*(?:줘|주세요))?\s*[?.!]*\Z")
 def refine_condition(text,prior,known_names):
     """Bounded local rewrite; never infer identity or carry raw chat history.
     A complete new request starts a new topic unless explicitly marked as
@@ -162,8 +161,8 @@ def resolve_topic(text,s,known_names):
         if number is None:number=int(n.removesuffix("번째"))
         effective=m["tail"].strip()
         # Do not pass free-form historical references to the provider.
-        if PRIVATE_DETAIL.fullmatch(effective):return "PRIVATE_DETAIL",effective,None,None
         previous=s["topics"].get(number) if s else None
+        if PRIVATE_DETAIL.fullmatch(effective):return "PRIVATE_DETAIL",effective,previous,number if previous else None
         if previous is None:return "NO_CONTEXT",effective,None,None
         if DETAIL.fullmatch(effective) or ROLE_DETAIL.fullmatch(effective) or RETRY.fullmatch(effective):
             return "DETAIL",effective,previous,number
@@ -377,6 +376,17 @@ def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False,admin_
     released={};tokens=set();docs=set()
     if not document_view and out.get("suppress_answer_restore"):return released,tokens,docs
     evidence=set(out["display_source_ids"])
+    record_display=False
+    if not document_view and payload["identity_state"]=="AMBIGUOUS_OR_PENDING_NAME":
+        from .v7_answer_balanced import record_scoped_display_allowed
+        cited=set(out.get("source_ids",[]))
+        selected=[d for d in payload["documents"] if d["document_id"] in cited]
+        # Only validated source aliases, never candidate-only documents,
+        # excerpt-only results, or a guessed query-to-person binding.
+        record_display=(out.get("status")=="CITED_TEXT_UNVERIFIED"
+                        and len(cited)==1 and evidence==cited
+                        and bool(out.get("answer_restore_aliases"))
+                        and record_scoped_display_allowed(payload,selected))
     for d in payload["documents"]:
         did=d["document_id"]
         require(did in rt["allowed"],"RESTORE_DOC_SCOPE")
@@ -388,7 +398,7 @@ def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False,admin_
         require(ALIAS.sub(lambda m:source[m.group()],d["text"])==masked,"RESTORE_OCCURRENCE_TEXT")
         # Document text is an independently authorized record, not a claim
         # that every displayed record belongs to the requested person.
-        if not document_view and payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED"):
+        if not document_view and payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") and not record_display:
             continue
         for alias,token in source.items():
             if not document_view and "answer_restore_aliases" in out and alias not in out["answer_restore_aliases"]:continue
@@ -432,6 +442,40 @@ def restore_final(request,root,rt,state,payload,out,bindings,response):
     except Exception as e:
         emit("V7_FINAL_RESTORE_FAILED",error=type(e).__name__)
         response.update(restored={},document_restored={},restored_documents=[],restore_authorized=False,answer_restore_authorized=False,restore_status="RESTORE_NOT_RELEASED")
+
+def private_record_plan(prior,kind):
+    """Only a single previously cited record and an unambiguous local subject.
+    A pronoun in a multi-person record cannot establish a private owner.
+    No cross-document inheritance and no raw values are used here.
+    """
+    from .v7_restore import KINDS
+    if not prior or not prior.get("payload") or len(prior.get("sources",()))!=1:return "UNRESOLVED",None
+    p=prior["payload"]
+    ds=[d for d in p["documents"] if d["document_id"] in prior["sources"]]
+    if len(ds)!=1 or ds[0].get("partial_condition"):return "UNRESOLVED",None
+    d=ds[0]
+    groups=d["local_person_groups"]
+    people={m for g in groups for m in g["mentions"]}
+    if kind=="person":
+        if not people:return "MISSING",None
+        if len(groups)!=1 or len(people)!=1:return "UNRESOLVED",None
+        alias=next(iter(people))
+    else:
+        attrs=[a for a in d["attributes"] if KINDS.get(a["label"])==kind]
+        if not attrs:return "MISSING",None
+        if len(groups)!=1 or groups[0].get("state")!="ER_HYPOTHESIS":return "UNRESOLVED",None
+        # Do not use an unowned or competing attribute as a personal fact.
+        if len(attrs)!=1:return "UNRESOLVED",None
+        attr=attrs[0];owners=set(attr.get("owner_mentions",[]))
+        if not owners or not owners<=people or attr.get("ownership")!="LOCAL_HYPOTHESIS":return "UNRESOLVED",None
+        alias=attr["alias"]
+    if alias not in ALIAS.findall(d["text"]):return "UNRESOLVED",None
+    if p.get("identity_state") not in ("NO_SUBJECT_CONDITION","NAME_ONLY_HYPOTHESIS","EXACT_ANCHOR","OWNER_ANCHORED_HYPOTHESIS"):
+        from .v7_answer_balanced import record_scoped_display_allowed
+        if not record_scoped_display_allowed(p,ds):return "UNRESOLVED",None
+    label=next(k for k,v in KINDS.items() if v==kind)
+    return "FOUND",dict(kind="ANSWER",answer="해당 문서에 기록된 "+LABELS[label]+" 정보는 "+alias+"입니다.",source_ids=[d["document_id"]])
+
 
 def chat(request,text,conversation_id=None):
     with LOCK:
@@ -477,17 +521,25 @@ def chat(request,text,conversation_id=None):
             mode,effective,prior,topic_number="COMBINE" if comparison_payload else "COMBINE_UNAVAILABLE",text,None,None
         else:mode,effective,prior,topic_number=resolve_topic(text,memory,tuple(rt["corpus"].names))
         t=time.perf_counter()
+        private_obj=None;private_result=None
+        if dialogue_v2 and mode=="PRIVATE_DETAIL":
+            from .v7_conversation import private_detail_kind
+            kind=private_detail_kind(effective)
+            if os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" and state["levels"].get(kind,"NONE") in ("PARTIAL","FULL"):
+                private_result,private_obj=private_record_plan(prior,kind)
+                if private_result=="FOUND":mode="DETAIL"
         if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE","CLARIFY_RESTATE","COMBINE_UNAVAILABLE"):
             from .v7_conversation import private_detail_kind
             kind=private_detail_kind(effective)
             permitted=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" and state["levels"].get(kind,"NONE") in ("PARTIAL","FULL")
             privacy_msg=("후속 질문만으로 개인정보의 소유 관계를 확정하기 어렵습니다. 앞서 조회한 문서에서 확인해 주세요." if permitted else "현재 계정 또는 조회 모드에서는 요청하신 개인정보를 제공할 수 없습니다.")
+            if permitted and private_result=="MISSING":privacy_msg="앞서 조회한 문서에서 요청하신 개인정보를 확인하지 못했습니다."
             msg={"PRIVATE_DETAIL":privacy_msg,
                  "NO_CONTEXT":"어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요.",
                  "COMBINE_UNAVAILABLE":"비교할 조회 기록이 없거나 안전한 비교 범위를 초과했습니다. 서로 다른 조회 기록 두세 건을 먼저 확인한 뒤 다시 비교해 주세요.",
                  "UNSUPPORTED_REFERENCE":"어떤 기록을 말씀하시는지 확인할 수 있도록 대상과 궁금한 내용을 조금 더 구체적으로 알려주세요.",
                  "CLARIFY_RESTATE":"조회할 대상과 업무 또는 문서 유형을 포함해 질문을 조금 더 구체적으로 다시 알려주세요."}[mode]
-            response=old.empty("CLARIFY_CONTEXT")
+            response=old.empty("NO_RELEVANT_EVIDENCE" if mode=="PRIVATE_DETAIL" and private_result=="MISSING" else "CLARIFY_CONTEXT")
             response.update(answer=msg,conversation_mode=mode,restore_status="PREVIEW_DISABLED")
             # Only an initial context-free detail request is eligible for
             # target clarification; never attach missing historical topics.
@@ -510,6 +562,15 @@ def chat(request,text,conversation_id=None):
             if dialogue_v2 and mode=="REFINE_CONDITIONS" and payload["identity_state"]=="AMBIGUOUS_OR_PENDING_NAME":
                 # This is a record-scoped answer, not a global identity upgrade.
                 payload["record_scope"]=True
+                diag["record_scope_reason"]="FOLLOWUP_CONDITIONS"
+            elif dialogue_v2 and mode=="NEW_TOPIC" and payload["identity_state"]=="AMBIGUOUS_OR_PENDING_NAME":
+                from .v7_record_scope import dated_record_scope
+                subjects={n for _,_,n in known_subject_spans(effective,tuple(rt["corpus"].names))}
+                narrowed=dated_record_scope(payload,subjects,rt["corpus"],rt["allowed"],
+                    record_allowed=v2.record_scoped_display_allowed,project_documents=v2.project_documents)
+                if narrowed is not None:
+                    payload=narrowed
+                    diag["record_scope_reason"]="EXACT_VISIBLE_DATE"
         retrieval=time.perf_counter()-t
         provider_trace=[]
         def measured_call(p,*,review_draft=None):
@@ -517,7 +578,15 @@ def chat(request,text,conversation_id=None):
             for attempt in info.get("http_attempt_details",[info]):
                 provider_trace.append(dict(stage="review" if review_draft is not None else "generation",ok=not bool(attempt.get("error")),seconds=attempt.get("seconds"),error=attempt.get("error"),finish_reason=attempt.get("finish_reason"),rate_headers=attempt.get("rate_headers",{}),retry_after_seconds=attempt.get("retry_after_seconds"),provider_code=attempt.get("provider_code")))
             return obj,info
-        if balanced:
+        if private_obj is not None:
+            # The exact source alias still passes the normal masked-answer
+            # validation and fresh audited ACL release; no provider call.
+            try:
+                out=live.normalize_display(payload,v2.validate(private_obj,payload,rt["detector"]))
+            except RuntimeError:
+                out=live.normalize_display(payload,v2.empty("NO_RELEVANT_EVIDENCE",
+                    "앞서 조회한 문서에서 요청하신 정보를 안전하게 확인하지 못했습니다.","PRIVATE_SOURCE_VALIDATION","NO_EVIDENCE"))
+        elif balanced:
             reviewer=(lambda p,d:measured_call(p,review_draft=d)) if CALL is not None and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1" else None
             out=v2.run(payload,aliases,measured_call if CALL is not None else None,rt["detector"],review=reviewer,repair_only=os.getenv("AEGIS_V7_ANSWER_REPAIR_ONLY")=="1")
         elif v2_enabled:
@@ -560,7 +629,7 @@ def chat(request,text,conversation_id=None):
         response["conversation_mode"]=mode
         # Local synthetic evaluation metadata; never include raw provider text.
         response["answer_diagnostics"]=dict(policy=v2.POLICY if v2_enabled else "baseline",verification_enabled=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1"),repair_only=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1" and os.getenv("AEGIS_V7_ANSWER_REPAIR_ONLY")=="1"),evidence_lines=out.get("evidence_lines",[]),model_shape=out.get("model_shape",{}),output_redacted=out.get("output_redacted",False),output_scan_reports=out.get("output_scan_reports",[]),retrieval_ids=retrieval_ids,route=diag["route"],identity_state=payload["identity_state"],
-            reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),competing_groups=payload.get("competing_groups"),record_scope=bool(payload.get("record_scope")),comparison_topics=comparison if mode=="COMBINE" else None,
+            reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),competing_groups=payload.get("competing_groups"),record_scope=bool(payload.get("record_scope")),record_scope_reason=diag.get("record_scope_reason"),comparison_topics=comparison if mode=="COMBINE" else None,
             retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False,
             relevance_signals=diag.get("relevance_signals",{}),relevance_rejected=diag.get("relevance_rejected",False),
             query_gate_reason=diag.get("query_gate_reason"),query_gate_detail=diag.get("query_gate_detail"),
@@ -587,6 +656,10 @@ def chat(request,text,conversation_id=None):
             require(set(out["display_source_ids"])<=set(topic_sources),"TURN_SOURCE_WIDENED")
             remember_turn(key,dict(payload=original,aliases=aliases,sources=topic_sources,access_state=state),
                 new_topic=mode=="NEW_TOPIC",topic_number=topic_number,access_state=state)
+        elif mode=="DETAIL" and prior and prior.get("sources") and out["status"] in ("NO_RELEVANT_EVIDENCE","CLARIFY_CONDITIONS","ANSWER_UNAVAILABLE","OUT_OF_SCOPE"):
+            # A failed follow-up is not a new topic. Preserve only the already
+            # authorized prior evidence; do not archive failed/candidate docs.
+            pass
         else:
             remember_turn(key,None,new_topic=mode=="NEW_TOPIC",topic_number=topic_number,access_state=state)
         emit("V7_FINAL_UI_ANSWER",route=diag["route"],status=out["status"],
@@ -617,6 +690,9 @@ def self_test():
     require(resolve_turn("그 문서의 내용을 요약해 주세요.",prior,names)[0]=="DETAIL","TURN_SUMMARY_DETAIL")
     require(resolve_turn("그 문서의 내용을 요약해 주세요.",None,names)[0]=="NO_CONTEXT","TURN_SUMMARY_NO_CONTEXT")
     require(resolve_turn("담당자는?",prior,names)[0]=="DETAIL","TURN_ROLE")
+    require(resolve_turn("담당자는 누구였어?",prior,names)[0]=="DETAIL","TURN_ROLE_PAST")
+    require(resolve_turn("해당 문서의 승인자는 누구였나요?",prior,names)[0]=="DETAIL","TURN_ROLE_EXPLICIT")
+    require(resolve_turn("담당자는 누구였어?",None,names)[0]=="NO_CONTEXT","TURN_ROLE_NO_CONTEXT")
     require(resolve_turn("그 사람 전화번호도 알려줘",prior,names)[0]=="PRIVATE_DETAIL","TURN_PRIVACY")
     require(resolve_turn("적용일은 언제야?",None,names)[0]=="NO_CONTEXT","TURN_NO_CONTEXT")
     cp=dict(clarification=True,base="처리 결과는?",depth=0)
@@ -695,6 +771,64 @@ def self_test():
     vals,tokens,docs=restoration_plan(fixture,ambiguous,o,bindings,partial_levels,document_view=True)
     require(vals["[D1_P1]"]["value"]=="가*민" and vals["[D1_V1]"]["value"]=="010-****-5678" and docs=={"D"} and tokens=={pt,at},"RESTORE_AMBIGUOUS_DOC_ONLY")
     require(not restoration_plan(fixture,ambiguous,o,bindings,partial_levels)[0],"RESTORE_AMBIGUOUS_ANSWER_DENIED")
+    # Match generation's refined-record exception without granting a
+    # permission, changing identity state, or allowing unbound query aliases.
+    record_doc=dict(rp["documents"][0],
+        matching_occurrences=[dict(query_alias="[[Q1]]",occurrence="[[P1]]",match="EXACT_NAME_TOKEN",line_number=1,group="G1")],
+        local_person_groups=[dict(group="G1",mentions=["[[P1]]"])])
+    refined=dict(ambiguous,record_scope=True,documents=[record_doc])
+    card_token,card_norm=make_hmac_token(key,"card_number","4111111111111111")
+    record_doc=dict(record_doc,text="[[P1]] 대상 카드 [[A1]]",attributes=[dict(alias="[[A1]]",label="card_number")])
+    refined=dict(refined,documents=[record_doc])
+    card_rt=dict(fixture,mapping={pt:("person",pn),card_token:("card_number",card_norm)},
+                 corpus=SimpleNamespace(text={"D":pt+" 대상 카드 "+card_token}))
+    card_out=dict(o,answer="대상 카드 [[A1]]",answer_restore_aliases=["[[A1]]"],suppress_answer_restore=False)
+    card_bindings={};render(refined,card_out,{},local_bindings=card_bindings)
+    for policy,admin,expected in (({"card":"FULL"},True,card_norm),({"card":"PARTIAL"},False,"****-****-****-1111"),({},False,None)):
+        released=restoration_plan(card_rt,refined,card_out,card_bindings,policy,admin_full=admin)[0]
+        require((released.get("[D1_V1]") or {}).get("value")==expected and "[D1_P1]" not in released,"RESTORE_REFINED_CARD_POLICY")
+    for denied in (dict(refined,record_scope=False),dict(refined,identity_state="MULTI_SUBJECT"),
+                   dict(refined,documents=[dict(record_doc,partial_condition=True)]),
+                   dict(refined,documents=[dict(record_doc,matching_occurrences=[])])):
+        require(not restoration_plan(card_rt,denied,card_out,card_bindings,{"card":"FULL"},admin_full=True)[0],"RESTORE_REFINED_DENY")
+    emit("V7_REFINED_RECORD_ACL_SELF_TEST_PASS")
+    from .v7_record_scope import dated_record_scope
+    from . import v7_answer_balanced as record_validator
+    dated_doc=dict(document_id="D",text="[[P1]] 업무 처리 완료\n날짜: 2025.03.07",
+        partial_condition=False,attributes=[],
+        matching_occurrences=[dict(query_alias="[[Q1]]",occurrence="[[P1]]",match="EXACT_NAME_TOKEN",line_number=1,group="G1")],
+        local_person_groups=[dict(group="G1",mentions=["[[P1]]"])])
+    dated_payload=dict(question="[[Q1]] 2025년 3월 7일 처리 결과",identity_state="AMBIGUOUS_OR_PENDING_NAME",
+        query_placeholders=[dict(alias="[[Q1]]",label="person")],documents=[dated_doc])
+    corpus=SimpleNamespace(names={"가상민":{"D","E"}},text={"D":"날짜: 2025.03.07","E":"날짜: 2025-03-08"})
+    def dated(p=dated_payload,c=corpus,allowed=("D","E"),subjects=("가상민",)):
+        return dated_record_scope(p,subjects,c,allowed,record_allowed=record_validator.record_scoped_display_allowed,
+            project_documents=record_validator.project_documents)
+    selected=dated()
+    require(selected is not None and selected["record_scope"] and selected["identity_state"]==dated_payload["identity_state"]
+        and not dated_payload.get("record_scope"),"DATED_RECORD_SCOPE_POSITIVE")
+    for q in ("2025년 3월 8일","2025년 2월 30일","2025년 3월 7일과 2025년 3월 8일","2025년 3월"):
+        require(dated(dict(dated_payload,question=q)) is None,"DATED_RECORD_DATE_DENIED")
+    collision=SimpleNamespace(names=corpus.names,text=dict(corpus.text,E="2025/03/07"))
+    require(dated(c=collision) is None and dated(c=collision,allowed=("D",)) is not None,"DATED_RECORD_ACL_COLLISION")
+    require(dated(allowed=("E",)) is None and dated(subjects=()) is None,"DATED_RECORD_SCOPE_DENIED")
+    for bad in (dict(dated_payload,documents=[]),dict(dated_payload,identity_state="MULTI_SUBJECT"),
+                dict(dated_payload,documents=[dict(dated_doc,partial_condition=True)]),
+                dict(dated_payload,documents=[dict(dated_doc,matching_occurrences=[])]),
+                dict(dated_payload,documents=[dict(dated_doc,text="[[P1]] 업무 처리 완료")])):
+        require(dated(bad) is None,"DATED_RECORD_EVIDENCE_DENIED")
+    emit("V7_DATED_RECORD_SCOPE_SELF_TEST_PASS")
+    phone_doc=dict(record_doc,text="[[P1]] 연락처 [[A1]]",
+        local_person_groups=[dict(group="G1",mentions=["[[P1]]"],state="ER_HYPOTHESIS")],
+        attributes=[dict(alias="[[A1]]",label="phone_number",owner_mentions=["[[P1]]"],ownership="LOCAL_HYPOTHESIS")])
+    phone_prior=dict(payload=dict(rp,documents=[phone_doc]),sources={"D"})
+    found,obj=private_record_plan(phone_prior,"phone")
+    require(found=="FOUND" and "[[A1]]" in obj["answer"],"TURN_PRIVATE_BOUND")
+    require(private_record_plan(dict(phone_prior,payload=dict(rp,documents=[dict(phone_doc,attributes=[])])),"phone")==("MISSING",None),"TURN_PRIVATE_MISSING")
+    require(private_record_plan(dict(phone_prior,payload=dict(rp,documents=[dict(phone_doc,local_person_groups=phone_doc["local_person_groups"]+[dict(group="G2",mentions=["[[P2]]"])] )])),"phone")==("UNRESOLVED",None),"TURN_PRIVATE_MULTIPERSON")
+    require(private_record_plan(dict(phone_prior,payload=dict(rp,documents=[dict(phone_doc,attributes=[dict(phone_doc["attributes"][0],owner_mentions=[])])])),"phone")==("UNRESOLVED",None),"TURN_PRIVATE_UNOWNED")
+    require(private_record_plan(None,"phone")==("UNRESOLVED",None),"TURN_PRIVATE_NO_CONTEXT")
+    emit("V7_PRIVATE_RECORD_FOLLOWUP_SELF_TEST_PASS")
     candidate=dict(o,display_source_ids=[])
     require(not restoration_plan(fixture,rp,candidate,bindings,partial_levels)[0],"RESTORE_CANDIDATE_ANSWER_DENIED")
     require(restoration_plan(fixture,rp,candidate,bindings,partial_levels,document_view=True)[0]==vals,"RESTORE_CANDIDATE_DOC_ALLOWED")

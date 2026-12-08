@@ -263,13 +263,16 @@ def main():
     g.add_argument("--apply",action="store_true");g.add_argument("--check",action="store_true")
     p.add_argument("--candidate",type=Path)
     from .v7_gb_store import DEFAULT_ARTIFACT
-    p.add_argument('--source',type=Path,default=HOME/'Downloads/a187_finish')
+    from .v7_relation_assets import RELATION_SOURCE
+    p.add_argument('--source',type=Path,default=RELATION_SOURCE)
     p.add_argument('--checkpoint',type=Path,default=AUDIT/'epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123')
     p.add_argument('--gb-artifact',type=Path,default=DEFAULT_ARTIFACT)
     p.add_argument("--documents",type=Path,default=HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
     p.add_argument("--threads",type=int,default=4);p.add_argument("--batch",type=int,default=4)
     a=p.parse_args();self_test()
     if a.self_test:return
+    from .v7_team_paths import configure_paths
+    configure_paths(a,relation=True)
     env=target_guard()  # validates existing local .env, not a DB connection
     key=bytes.fromhex(env["HMAC_KEY"])
     os.umask(0o077)

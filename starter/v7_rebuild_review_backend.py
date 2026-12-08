@@ -18,6 +18,7 @@ from .v7_rebuild_review_ui import state,auth_row,permitted,build_approval_backen
 from .v7_gb_store import DEFAULT_ARTIFACT
 from .v7_raw_ingestion import read_source,load_detector
 from . import v7_reer_bridge as J
+from .v7_relation_assets import RELATION_SOURCE, relation_payload
 from .v7_ranking import require,emit
 
 _CONTEXT=None
@@ -44,7 +45,7 @@ def preload(*,worker=False):
     require(native or (os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1"
             and os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1"),"REBUILD_REVIEW_EXTERNAL_GUARD")
     a=SimpleNamespace(documents=J.HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl",
-        source=J.HOME/"Downloads/a187_finish",data=None,
+        source=RELATION_SOURCE,data=relation_payload(),
         checkpoint=J.AUDIT/"epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123",
         cache=J.AUDIT/"epr17/epr18c3_cpu_scores",
         root=J.AUDIT/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47",
