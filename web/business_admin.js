@@ -122,9 +122,12 @@ drawSecurity=async function(){
 effective=function(m,over={}){
   const v={...m,...over},p=livePolicy(v.team,v.position);
   const enabled=v.db?.status==='ACTIVE'&&v.identity==='HR_VERIFIED'&&LIVE_DB.teams.find(t=>t.team_id===v.team)?.is_active;
-  return {scope:enabled?(p?.search_scope||'NONE'):'NONE',restore:false,kinds:[],financial:false,manage:v.role==='ADMIN',scopeCapped:!enabled,restoreCapped:!!p?.can_restore,restoreWhy:p?.can_restore?'복원 기능 미연결':''};
+  const admin=!!(LIVE_ME?.synthetic_admin_preview&&v.role==='ADMIN'&&v.db?.status==='ACTIVE'&&!v.db?.must_change_password);
+  const scope=admin?'ALL':enabled?(p?.search_scope||'NONE'):'NONE';
+  const levels=admin?Object.fromEntries(RESTORE_KINDS.map(k=>[k,'FULL'])):scope==='NONE'?restoreLevels(null):restoreLevels(p);
+  return {scope,restore:Object.values(levels).some(x=>x!=='NONE'),kinds:RESTORE_KINDS.filter(k=>levels[k]!=='NONE'),financial:false,manage:v.role==='ADMIN',scopeCapped:!admin&&!enabled,restoreCapped:false,restoreWhy:restoreSummary(levels),levels};
 };
-canDoList=function(e,team){return [[e.scope!=='NONE',e.scope==='TEAM'?`${team}의 확정 문서 검색`:e.scope==='OWN'?'본인 담당 확정 문서 검색':'현재 검색 권한 없음'],[false,'금융 문서별 세부 정책은 연결 보류'],[false,'복원 여부는 팀 권한 설정의 7종 항목을 따름'],[e.manage,e.manage?'계정·팀 관리 권한 있음':'계정 관리 권한 없음']]};
+canDoList=function(e,team){return [[e.scope!=='NONE',e.scope==='ALL'?'전체 적재 완료 문서 검색':e.scope==='TEAM'?`${team}의 확정 문서 검색`:e.scope==='OWN'?'본인 담당 확정 문서 검색':'현재 검색 권한 없음'],[false,'금융 문서별 세부 정책은 연결 보류'],[e.restore,e.restore?('복원: '+restoreSummary(e.levels)):'개인정보 복원 권한 없음'],[e.manage,e.manage?'계정·팀 관리 권한 있음':'계정 관리 권한 없음']]};
 lockReason=function(m){return m.db.status==='ACTIVE'?'':'현재 '+STATUS[m.status].label+' 상태입니다.'};
 // 계정 상태 변경: 정지(LOCKED)·퇴사(RETIRED)·다시 사용(ACTIVE). DB가 허용하는 상태값만 씁니다.
 // 일반 직원 계정은 DB 규칙상 직원 연결을 끊을 수 없어서, '연결 해제' 대신 퇴사 처리로 로그인을 막습니다.
@@ -204,7 +207,7 @@ function memberPolicyBox(m){
     <div class="lbl" style="margin-top:6px">개인정보 복원 범위</div>
     <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px">${RESTORE_KINDS.map(cell).join('')}</div>
     ${admin?'<div class="fhint">합성 실험 환경 관리자: 전체 READY 문서 및 7종 전체 복원. 감사 기록을 남깁니다.</div>':blocked?`<div class="fhint warn">${esc(blocked)}</div>`:''}
-    <div class="fhint">검색 범위와 복원 범위는 회원별로 바꾸지 않고 <b>팀 관리 → 팀 목록 → 권한 설정</b>에서 팀·직책 단위로 정합니다.
+    <div class="fhint">일반 직원의 검색 범위와 복원 범위는 회원별로 바꾸지 않고 <b>팀 관리 → 팀 목록 → 권한 설정</b>에서 팀·직책 단위로 정합니다.
       같은 팀·직책의 회원은 모두 같은 권한을 받아요. 이 회원만 다르게 하려면 직원 정보에서 직책을 바꾸세요.</div>
     ${m.team&&LIVE_DB?.teams?.some(t=>t.team_id===m.team)?`<button type="button" class="ghostBtn" id="goTeamPolicy" style="margin-top:6px">${esc(TEAMS[m.team]||m.team)} 권한 설정 열기</button>`:''}
   </fieldset>`;
