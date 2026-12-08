@@ -605,7 +605,7 @@ async function bindV7Detect(){
       for(const j of state.jobs||[]){
         if(seen.has(j.doc_id))continue;seen.add(j.doc_id);
         if(j.state==="QUEUED"||j.state==="RUNNING"){activeJobs.add(j.doc_id);chosen.delete(j.doc_id);opened.delete(j.doc_id)}
-        results.set(j.doc_id,j.state==="QUEUED"?"적재 대기":j.state==="RUNNING"?"서버 적재 처리 중":j.state==="SUCCEEDED"?(j.relation_status==="UNRESOLVED_LONG_DOCUMENT"?"적재 완료 · 장문 인물 관계 미확정":"승인 및 적재 완료"):"적재 실패 · "+(j.error||"상태 확인 필요"));
+        results.set(j.doc_id,j.state==="QUEUED"?"적재 대기":j.state==="RUNNING"?"서버 적재 처리 중":j.state==="SUCCEEDED"?(j.relation_status==="UNRESOLVED_LONG_DOCUMENT"?"적재 완료 · 장문 인물 관계 미확정":j.relation_status==="PARTIAL_LONG_RELATIONS"?"적재 완료 · 일부 인물 관계 보류":"승인 및 적재 완료"):"적재 실패 · "+(j.error||"상태 확인 필요"));
       }
     }
     for(const r of rows)if(r.privacy_status==="READY"){chosen.delete(r.document_id);drafts.delete(r.document_id);opened.delete(r.document_id)}
@@ -617,7 +617,7 @@ async function bindV7Detect(){
     if(!window.confirm("선택한 "+ids.length+"건의 검토 결과를 확정하고 자동 적재할까요?"))return;
     busy=true;render();let ok=0,failed=0;
     function record(id,res){
-      if(res.indexed&&res.privacy_status==="READY"){ok++;results.set(id,res.relation_status==="UNRESOLVED_LONG_DOCUMENT"?"승인 및 적재 완료 · 장문 인물 관계 미확정":"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY"}
+      if(res.indexed&&res.privacy_status==="READY"){ok++;results.set(id,res.relation_status==="UNRESOLVED_LONG_DOCUMENT"?"승인 및 적재 완료 · 장문 인물 관계 미확정":res.relation_status==="PARTIAL_LONG_RELATIONS"?"승인 및 적재 완료 · 일부 인물 관계 보류":"승인 및 적재 완료");chosen.delete(id);drafts.delete(id);opened.delete(id);const row=rows.find(x=>x.document_id===id);if(row)row.privacy_status="READY"}
       else{failed++;results.set(id,errorText(new Error(res.error||"적재 완료를 확인하지 못했습니다.")))}
     }
     const payload=id=>{const d=drafts.get(id);return {doc_id:id,source_hash:d.source_hash,choices:d.choices,confirmed:true}};

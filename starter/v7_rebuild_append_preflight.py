@@ -90,19 +90,44 @@ def record_rows(key,docs,mapping,probs,*,allow_deferred=False):
     return result
 
 
-def deferred_docs(records):
-    states={}
+def deferred_occurrences(records):
+    held=set()
     for r in records:
         p=r["probabilities"]
-        flag=isinstance(p,dict)
-        if flag:
+        if isinstance(p,dict):
             require(set(p)=={"status","pair_count"} and p["status"]==DEFERRED_SCORE_STATUS
                     and type(p["pair_count"]) is int and p["pair_count"]>0,"F2_DEFERRED_FORMAT")
+            held.add(tuple(r["occurrence"]))
         else:require(isinstance(p,list),"F2_RECORD_FORMAT")
-        d=r["occurrence"][0]
-        require(d not in states or states[d]==flag,"F2_DEFERRED_MIXED_DOCUMENT")
-        states[d]=flag
-    return {d for d,v in states.items() if v}
+    return held
+
+
+def deferred_docs(records):
+    # Only a document with NO scored rows uses the full isolation path.
+    held=deferred_occurrences(records)
+    return {v[0] for v in held}-{r["occurrence"][0] for r in records
+                                  if tuple(r["occurrence"]) not in held}
+
+
+def project_graph_rows(rows,held,fully_deferred):
+    # Keep the complete document text and all person spans for partial
+    # documents. Exclude unavailable attributes from ALL graph features.
+    return [(d,t,[e for e in es if (d,e["label"],e["start"],e["end"]) not in held])
+            for d,t,es in rows if d not in fully_deferred]
+
+
+def remap_scored_rows(original,probs,projected):
+    # Graph projection can change grouping or candidate ordering. Neural
+    # scores belong to individual mention/attribute pairs, not group indices.
+    available={v:(ms,probs[i]) for i,(v,ms,_) in original.items() if probs[i] is not None}
+    require({v for v,_,_ in projected.values()}==set(available),"F2_PROJECTED_ATTRIBUTE_SCOPE")
+    out=[]
+    for i in range(len(projected)):
+        v,ms,_=projected[i];old,pp=available[v]
+        require(len(old)==len(set(old))==len(ms)==len(set(ms)) and set(old)==set(ms),
+                "F2_PROJECTED_CANDIDATE_DRIFT")
+        by=dict(zip(old,pp));out.append([by[m] for m in ms])
+    return out
 
 
 def validate_rows(key,records,docs,mapping,*,allow_deferred=False):
@@ -111,18 +136,18 @@ def validate_rows(key,records,docs,mapping,*,allow_deferred=False):
     by={tuple(r["occurrence"]):r for r in records}
     require(len(by)==len(records) and set(by)==set(manifest),"F2_BASELINE_COVERAGE")
     result=[None]*len(mapping)
-    deferred=deferred_docs(records)
+    deferred=deferred_occurrences(records)
     require(allow_deferred or not deferred,"F2_DEFERRED_NOT_SCORED")
     for v,(i,sig) in manifest.items():
         r=by[v];pp=r["probabilities"]
         require(r["input_hmac"]==scoped(key,"f2_row_v1",sig),"F2_BASELINE_INPUT_DRIFT")
-        if v[0] in deferred:
+        if v in deferred:
             require(pp["pair_count"]==len(mapping[i][1]),"F2_DEFERRED_PAIR_COUNT")
         else:
             require(isinstance(pp,list) and len(pp)==len(mapping[i][1]) and
                     all(type(x) in (int,float) and 0<=x<=1 for x in pp),"F2_BASELINE_SCORE_SHAPE")
             result[i]=pp
-    require(all((result[i] is None)==(v[0] in deferred) for i,(v,_,_) in mapping.items()),"F2_BASELINE_ORDER")
+    require(all((result[i] is None)==(v in deferred) for i,(v,_,_) in mapping.items()),"F2_BASELINE_ORDER")
     return result
 
 
@@ -316,9 +341,18 @@ def self_test():
         try:validate_rows(key,bad,docs2,mapping2)
         except RuntimeError as e:require(str(e)==code,"F2_DEFERRED_DENY_CODE")
         else:raise RuntimeError("F2_DEFERRED_AS_SCORE_ACCEPTED")
-    try:deferred_docs(deferred+[dict(deferred[0],probabilities=[.7])])
-    except RuntimeError as e:require(str(e)=="F2_DEFERRED_MIXED_DOCUMENT","F2_DEFERRED_MIXED_CODE")
-    else:raise RuntimeError("F2_DEFERRED_MIXED_ACCEPTED")
+    v3=("B","email",10,15)
+    scored=dict(deferred[0],occurrence=list(v3),probabilities=[.8])
+    require(deferred_occurrences(deferred+[scored])=={v2} and not deferred_docs(deferred+[scored]),"F2_PARTIAL_DOC_STATUS")
+    projected=project_graph_rows([("B","synthetic",[
+        dict(label="person",start=0,end=4),dict(label="phone_number",start=5,end=9),
+        dict(label="email",start=10,end=15)])],{v2},set())
+    require([e["label"] for e in projected[0][2]]==["person","email"],"F2_PROJECT_ONLY_HELD")
+    require(remap_scored_rows({0:(v2,[m2],[]),1:(v3,[m2,m],[])},[None,[.8,.2]],
+                {0:(v3,[m,m2],[])})==[[.2,.8]],"F2_PROJECTED_SCORE_ORDER")
+    try:remap_scored_rows({0:(v2,[m2],[])},[None],{0:(v2,[m2],[])})
+    except RuntimeError as e:require(str(e)=="F2_PROJECTED_ATTRIBUTE_SCOPE","F2_PROJECTED_REJECT_CODE")
+    else:raise RuntimeError("F2_PROJECTED_HELD_ACCEPTED")
     emit("V7_F2_DEFERRED_RECORD_SELF_TEST_PASS")
     bad=[dict(records[0],input_hmac="wrong")]
     try:validate_rows(key,bad,docs,mapping)

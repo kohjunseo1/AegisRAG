@@ -156,9 +156,10 @@ def committed(cur,row):
             and audit[1]["source_hash"]==row["source_hash"] and audit[1]["choices"]==row["choices"]
             and audit[1]["confirmed"] is True and audit[1]["rollback_rehearsal_only"] is False,
             "V7_JOB_OTHER_APPROVAL")
-    cur.execute("SELECT EXISTS (SELECT 1 FROM vault.v7_f2_score WHERE doc_id=%s AND jsonb_typeof(probabilities)='object')",
+    cur.execute("SELECT count(*), count(*) FILTER (WHERE jsonb_typeof(probabilities)='object') FROM vault.v7_f2_score WHERE doc_id=%s",
                 (row["doc_id"],))
-    return "UNRESOLVED_LONG_DOCUMENT" if cur.fetchone()[0] else "EVALUATED"
+    total,held=cur.fetchone()
+    return ("UNRESOLVED_LONG_DOCUMENT" if held==total else "PARTIAL_LONG_RELATIONS") if held else "EVALUATED"
 
 
 def claim(ctx):
