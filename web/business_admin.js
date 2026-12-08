@@ -25,9 +25,9 @@ const PERSON_ACTION_TEXT={link:'기존 PID에 연결',create:'새 PID 생성',di
 // 화면에는 "검색 범위 본인 담당 문서 → 소속 팀 문서"처럼 바뀐 항목만 보여 줍니다. DB 기록 자체는 바꾸지 않습니다.
 const LOG_FIELD={search_scope:'검색 범위',can_restore:'실명 복원',team_id:'소속 팀',position_code:'직책',verification_status:'확인 상태',
   team_name:'팀 이름',is_active:'사용 여부',role_code:'역할',status:'계정 상태',employee_id:'직원(사번)',owner_employee_id:'담당 직원',
-  metadata_status:'문서 상태',login_id:'아이디',invited:'발급 방식',restore:'복원 항목'};
+  metadata_status:'문서 상태',document_type:'문서 유형',login_id:'아이디',invited:'발급 방식',restore:'복원 항목'};
 const LOG_VALUE={
-  search_scope:{OWN:'본인 담당 문서',TEAM:'소속 팀 문서',NONE:'검색 불가'},
+  search_scope:{OWN:'본인 담당 문서',TEAM:'소속 팀 문서',ALL:'전체 확정 문서',NONE:'검색 불가'},
   can_restore:{true:'허용',false:'불가'},is_active:{true:'사용',false:'미사용'},invited:{true:'회원 초대',false:'직접 발급'},
   verification_status:{PENDING:'확인 전',CONFIRMED:'직원 확정',REVIEW_REQUIRED:'검토 필요'},
   metadata_status:{PENDING:'미확정',CONFIRMED:'확정',REVIEW_REQUIRED:'검토 필요'},
@@ -78,7 +78,7 @@ function applyLiveData(d){
       employee_id:u.employee_id||'',team:e?.team_id||'',position:e?.position_code||'',joined:new Date(u.created_at),lastLogin:u.last_login_at?new Date(u.last_login_at):null,
       scope:p?.search_scope||'NONE',restore:p?.can_restore||false,policyExists:!!p,history:[],db:u});
   }
-  const actionNames={BOOTSTRAP:'최초 업무 관리자 생성',PASSWORD_RECOVERY:'운영자 비밀번호 복구',PASSWORD_RESET:'초기 비밀번호 재발급',PASSWORD_CHANGED:'본인 비밀번호 변경',LOGIN_FAILED:'로그인 인증 실패',USER_CREATED:'계정 발급',USERS_SAVED:'계정 정보 변경',EMPLOYEES_SAVED:'직원 정보 변경',TEAMS_SAVED:'팀 정보 변경',DOCUMENTS_SAVED:'문서 권한 정보 변경',TEAM_POSITION_POLICY_SAVED:'팀·직책 정책 변경',TEST_DATA_DELETED:'테스트 데이터 삭제',PERSON_REVIEW_VIEW:'인물 검토 원문 열람',PERSON_REVIEW_LINK:'인물 검토 · 기존 PID 연결',PERSON_REVIEW_CREATE:'인물 검토 · 새 PID 생성',PERSON_REVIEW_DISMISS:'인물 검토 · 제외',PERSON_REVIEW_ASSIGN:'인물 검토 · 정보 귀속',PERSON_REVIEW_SHARED:'인물 검토 · 공유 값 표시',PERSON_REVIEW_UNDO:'인물 검토 · 되돌리기'};
+  const actionNames={BOOTSTRAP:'최초 업무 관리자 생성',PASSWORD_RECOVERY:'운영자 비밀번호 복구',PASSWORD_RESET:'초기 비밀번호 재발급',PASSWORD_CHANGED:'본인 비밀번호 변경',LOGIN_FAILED:'로그인 인증 실패',USER_CREATED:'계정 발급',USERS_SAVED:'계정 정보 변경',EMPLOYEES_SAVED:'직원 정보 변경',TEAMS_SAVED:'팀 정보 변경',DOCUMENTS_SAVED:'문서 권한 정보 변경',DOCUMENT_ADDED:'신규 문서 추가',TEAM_POSITION_POLICY_SAVED:'팀·직책 정책 변경',TEST_DATA_DELETED:'테스트 데이터 삭제',PERSON_REVIEW_VIEW:'인물 검토 원문 열람',PERSON_REVIEW_LINK:'인물 검토 · 기존 PID 연결',PERSON_REVIEW_CREATE:'인물 검토 · 새 PID 생성',PERSON_REVIEW_DISMISS:'인물 검토 · 제외',PERSON_REVIEW_ASSIGN:'인물 검토 · 정보 귀속',PERSON_REVIEW_SHARED:'인물 검토 · 공유 값 표시',PERSON_REVIEW_UNDO:'인물 검토 · 되돌리기'};
   for(const l of d.logs){
     const target=MEMBERS.find(m=>m.id===l.target_user_id);
     const person=l.action.startsWith('PERSON_REVIEW_');
@@ -124,7 +124,7 @@ effective=function(m,over={}){
   const enabled=v.db?.status==='ACTIVE'&&v.identity==='HR_VERIFIED'&&LIVE_DB.teams.find(t=>t.team_id===v.team)?.is_active;
   return {scope:enabled?(p?.search_scope||'NONE'):'NONE',restore:false,kinds:[],financial:false,manage:v.role==='ADMIN',scopeCapped:!enabled,restoreCapped:!!p?.can_restore,restoreWhy:p?.can_restore?'복원 기능 미연결':''};
 };
-canDoList=function(e,team){return [[e.scope!=='NONE',e.scope==='TEAM'?`${team}의 확정 문서 검색`:e.scope==='OWN'?'본인 담당 확정 문서 검색':'현재 검색 권한 없음'],[false,'금융 문서별 세부 정책은 연결 보류'],[false,'복원 여부는 팀 권한 설정의 7종 항목을 따름'],[e.manage,e.manage?'계정·팀 관리 권한 있음':'계정 관리 권한 없음']]};
+canDoList=function(e,team){return [[e.scope!=='NONE',e.scope==='ALL'?'모든 팀의 확정 문서 검색':e.scope==='TEAM'?`${team}의 확정 문서 검색`:e.scope==='OWN'?'본인 담당 확정 문서 검색':'현재 검색 권한 없음'],[false,'금융 문서별 세부 정책은 연결 보류'],[false,'복원 여부는 팀 권한 설정의 7종 항목을 따름'],[e.manage,e.manage?'계정·팀 관리 권한 있음':'계정 관리 권한 없음']]};
 lockReason=function(m){return m.db.status==='ACTIVE'?'':'현재 '+STATUS[m.status].label+' 상태입니다.'};
 // 계정 상태 변경: 정지(LOCKED)·퇴사(RETIRED)·다시 사용(ACTIVE). DB가 허용하는 상태값만 씁니다.
 // 일반 직원 계정은 DB 규칙상 직원 연결을 끊을 수 없어서, '연결 해제' 대신 퇴사 처리로 로그인을 막습니다.
@@ -186,6 +186,36 @@ const originalDrawMembers=drawMembers;
 drawMembers=function(){originalDrawMembers();const tiles=$('mTiles').children;for(const i of [2,3]){tiles[i].querySelector('.n').textContent='미연결';tiles[i].querySelector('.d').textContent='가입 승인·인사 대조 흐름 협의 필요'}for(const key of ['PENDING','IDENTITY_PENDING']){const tab=$('mTabs').querySelector(`[data-tab="${key}"]`);if(tab){tab.disabled=true;tab.title='DB 처리 기준 협의 후 연결';tab.querySelector('.c').textContent='—'}}const options=$('mIdentity').options;for(const o of options){if(o.value==='HR_VERIFIED')o.textContent='직원 확정';if(o.value==='DOC_CONFIRMED'){o.disabled=true;o.textContent='문서 대조 (미연결)'}}};
 const originalDrawRoles=drawRoles;
 drawRoles=function(){originalDrawRoles();document.querySelectorAll('#pBody .diffMark').forEach(n=>n.remove());const stat=$('pStats');if(stat){const last=stat.lastElementChild;last.querySelector('.t').textContent='정책이 없는 회원';last.querySelector('.n').textContent=MEMBERS.filter(m=>!m.policyExists).length}};
+// 회원 권한 수정 화면: 검색 범위·복원은 회원별로 바꾸지 않고 '팀 관리 → 팀 목록 → 권한 설정'의 팀·직책 정책을 따릅니다.
+// 비활성 선택지 대신 지금 실제로 적용되는 값과, 바꾸는 곳을 보여 줍니다.
+function memberPolicyBox(m){
+  const p=livePolicy(m.team,m.position),team=(LIVE_DB?.teams||[]).find(t=>t.team_id===m.team);
+  const scope=p?.search_scope||'NONE',levels=restoreLevels(p);
+  const blocked=!m.employee_id?'직원 정보가 연결되지 않아 검색·복원이 모두 막혀 있어요.'
+    :m.identity!=='HR_VERIFIED'?'직원 확인 상태가 확정이 아니라 검색·복원이 막혀 있어요.'
+    :!m.team?'소속 팀이 없어 검색·복원이 모두 막혀 있어요.'
+    :team&&!team.is_active?'소속 팀이 미사용 상태라 검색·복원이 막혀 있어요.'
+    :!p?'이 팀·직책 정책이 없어 검색·복원이 모두 막혀 있어요.':'';
+  const cell=k=>{const v=levels[k];const color=v==='FULL'?'#1F6B3A':v==='PARTIAL'?'#8A5A00':'var(--ink3)';
+    return `<div style="display:flex;justify-content:space-between;gap:6px;padding:4px 8px;border:1px solid var(--line,#e3e3e3);border-radius:6px;font-size:13px"><span>${RESTORE_KIND_LABEL[k]}</span><b style="color:${color}">${RESTORE_LEVEL_LABEL[v]}</b></div>`};
+  return `<fieldset id="memberPolicy"><legend>현재 적용 권한 <small style="font-weight:400;color:var(--ink3)">(팀·직책 정책)</small></legend>
+    <dl class="dl"><dt>소속 팀 · 직책</dt><dd>${esc(m.team?(TEAMS[m.team]||m.team):'미지정')} · ${esc(m.position||'미지정')}</dd>
+    <dt>문서 검색 범위</dt><dd>${esc(TEAM_SCOPE_LABEL[scope]||scope)} <small style="color:var(--ink3)">(${esc(scope)})</small></dd></dl>
+    <div class="lbl" style="margin-top:6px">개인정보 복원 범위</div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px">${RESTORE_KINDS.map(cell).join('')}</div>
+    ${blocked?`<div class="fhint warn">${esc(blocked)}</div>`:''}
+    <div class="fhint">검색 범위와 복원 범위는 회원별로 바꾸지 않고 <b>팀 관리 → 팀 목록 → 권한 설정</b>에서 팀·직책 단위로 정합니다.
+      같은 팀·직책의 회원은 모두 같은 권한을 받아요. 이 회원만 다르게 하려면 직원 정보에서 직책을 바꾸세요.</div>
+    ${m.team&&LIVE_DB?.teams?.some(t=>t.team_id===m.team)?`<button type="button" class="ghostBtn" id="goTeamPolicy" style="margin-top:6px">${esc(TEAMS[m.team]||m.team)} 권한 설정 열기</button>`:''}
+  </fieldset>`;
+}
+function showMemberPolicy(m,form){
+  const scopeSet=form.querySelector('input[name=scope]')?.closest('fieldset'),restoreSet=form.querySelector('input[name=restore]')?.closest('fieldset');
+  // 기존 선택지는 화면 코드가 값을 읽으므로 지우지 않고 숨깁니다.
+  if(scopeSet)scopeSet.style.display='none';
+  if(restoreSet){restoreSet.style.display='none';restoreSet.insertAdjacentHTML('afterend',memberPolicyBox(m))}
+  const go=$('goTeamPolicy');if(go)go.onclick=()=>editTeamPolicy(m.team);
+}
 const originalOpenPermEdit=openPermEdit;
 openPermEdit=function(m){
   originalOpenPermEdit(m);const form=$('pForm');
@@ -195,7 +225,7 @@ openPermEdit=function(m){
   if(m.login===LIVE_ME.login_id)form.querySelectorAll('input[name=role]').forEach(n=>{if(n.value!=='ADMIN')n.disabled=true});
   $('roleHint').textContent='역할은 계정 관리 권한을 구분합니다. 검색 범위는 소속 팀·직책의 정책으로 정해집니다.';
   $('teamHint').textContent='소속 팀 변경은 직원 정보 변경과 연결돼 있어 이 화면에서는 연결을 보류했습니다.';
-  $('restoreHint').textContent='복원은 설정값만 존재하며 실제 복원 기능은 미연결입니다.';
+  showMemberPolicy(m,form);
   form.onsubmit=async e=>{e.preventDefault();const role=form.querySelector('input[name=role]:checked').value,reason=form.reason.value.trim();if(reason.length<3){$('pErr').textContent='변경 사유를 3자 이상 입력하세요.';return}if(role===m.role){$('pErr').textContent='역할 변경 내용이 없습니다.';return}
     try{await liveSave('users',m.id,{role_code:role},reason,m.db.updated_at);closeDetail();toast('계정 역할을 DB에 저장했습니다.')}catch(error){if($('pErr'))$('pErr').textContent=error.message;else toast(error.message)}};
 };
@@ -256,7 +286,7 @@ function employeeFields(e){
     +reasonField(e?'예: 인사팀 확인 후 소속 팀 변경':'예: 신규 입사자 등록');
 }
 // ── 소속 팀·직책·확인 상태를 바꿀 때의 영향 (allowed_documents 와 같은 규칙으로 계산) ──
-const SCOPE_TEXT={OWN:'본인 담당 문서',TEAM:'소속 팀 문서',NONE:'검색 불가'};
+const SCOPE_TEXT={OWN:'본인 담당 문서',TEAM:'소속 팀 문서',ALL:'전체 확정 문서',NONE:'검색 불가'};
 const ownedDocs=empId=>(LIVE_DB?.documents||[]).filter(d=>d.owner_employee_id===empId);
 function scopeFor(teamId,pos,status){
   if(status!=='CONFIRMED'||!teamId||!(LIVE_DB?.teams||[]).find(t=>t.team_id===teamId)?.is_active)return 'NONE';
@@ -336,10 +366,10 @@ async function openEmployeeForm(e){
 }
 const originalDrawTeamList=drawTeamList;
 drawTeamList=function(){originalDrawTeamList();for(const tr of $('tTeamBody').querySelectorAll('tr')){const id=tr.children[1]?.textContent.trim(),team=LIVE_DB.teams.find(t=>t.team_id===id);if(tr.children[5])tr.children[5].textContent=team?ymd(new Date(team.created_at)):'—'}};
-policyChips=function(p){const positions=p.positions||[];return `<span class="pchip scope">직책 정책 ${positions.length}개</span><span class="pchip">금융 미연결</span><span class="pchip">복원 미연결</span>`};
-policyText=function(p){return `직책별 정책 ${(p.positions||[]).length}개 · 금융 문서·개별 복원 항목은 미연결`};
+policyChips=function(p){const positions=p.positions||[];return `<span class="pchip scope">직책 정책 ${positions.length}개</span><span class="pchip">금융 미연결</span><span class="pchip">복원 허용 직책 ${positions.filter(x=>x.can_restore&&x.search_scope!=='NONE').length}개</span>`};
+policyText=function(p){return `직책별 정책 ${(p.positions||[]).length}개 · 금융 문서 정책은 미연결`};
 let teamPolicyEditor=null;
-const TEAM_SCOPE_LABEL={TEAM:'소속 팀 전체 문서',OWN:'본인 담당 문서',NONE:'검색 불가'};
+const TEAM_SCOPE_LABEL={ALL:'모든 팀의 확정 문서',TEAM:'소속 팀 전체 문서',OWN:'본인 담당 문서',NONE:'검색 불가'};
 // 개인정보 7종 복원 수준. 마킹은 항상 7종 모두 하며, 여기서는 화면에 되돌려 보여줄 범위만 정합니다.
 const RESTORE_KINDS=['person','phone','email','address','rrn','account','card'];
 const RESTORE_KIND_LABEL={person:'이름',phone:'전화번호',email:'이메일',address:'주소',rrn:'주민번호',account:'계좌',card:'카드'};
@@ -403,7 +433,7 @@ editTeamPolicy=function(id){
 openTeamSheet=function(id){
   sheetReturn=document.activeElement;const team=LIVE_DB.teams.find(t=>t.team_id===id);if(!team)return;
   const rows=LIVE_DB.policies.filter(p=>p.team_id===id);
-  $('sheetBody').innerHTML=`<h3 id="sheetTitle">🏢 ${esc(team.team_name)}<button class="x" type="button" data-sheet-close aria-label="닫기">×</button></h3><dl class="dl"><dt>팀 코드</dt><dd>${esc(id)}</dd><dt>사용 여부</dt><dd>${team.is_active?'사용':'미사용'}</dd><dt>직원 수</dt><dd>${EMPLOYEES.filter(e=>e.team_id===id).length}명</dd></dl><div><h4>저장된 직책별 정책</h4><table class="roleGrid"><thead><tr><th>직책</th><th>검색 범위</th><th>복원 설정</th></tr></thead><tbody>${rows.map(p=>`<tr><td>${esc(p.position_code)}</td><td>${esc(p.search_scope)}</td><td>${esc(restoreSummary(restoreLevels(p))||'안 함')}${p.can_restore?' (기능 미연결)':''}</td></tr>`).join('')||'<tr><td colspan="3">등록된 정책 없음 · 검색 차단</td></tr>'}</tbody></table></div><p>권한 설정에서 팀장·과장·사원 등 직책별 검색 범위를 수정할 수 있습니다. 정책이 없는 직책은 검색이 차단됩니다.</p><div class="sheetActs"><button class="ghostBtn" data-sheet-close>닫기</button><button class="primaryBtn" id="sheetPolicy">이 팀 권한 설정</button></div>`;
+  $('sheetBody').innerHTML=`<h3 id="sheetTitle">🏢 ${esc(team.team_name)}<button class="x" type="button" data-sheet-close aria-label="닫기">×</button></h3><dl class="dl"><dt>팀 코드</dt><dd>${esc(id)}</dd><dt>사용 여부</dt><dd>${team.is_active?'사용':'미사용'}</dd><dt>직원 수</dt><dd>${EMPLOYEES.filter(e=>e.team_id===id).length}명</dd></dl><div><h4>저장된 직책별 정책</h4><table class="roleGrid"><thead><tr><th>직책</th><th>검색 범위</th><th>복원 설정</th></tr></thead><tbody>${rows.map(p=>`<tr><td>${esc(p.position_code)}</td><td>${esc(p.search_scope)}</td><td>${esc(restoreSummary(restoreLevels(p))||'안 함')}</td></tr>`).join('')||'<tr><td colspan="3">등록된 정책 없음 · 검색 차단</td></tr>'}</tbody></table></div><p>권한 설정에서 팀장·과장·사원 등 직책별 검색 범위를 수정할 수 있습니다. 정책이 없는 직책은 검색이 차단됩니다.</p><div class="sheetActs"><button class="ghostBtn" data-sheet-close>닫기</button><button class="primaryBtn" id="sheetPolicy">이 팀 권한 설정</button></div>`;
   $('sheetPolicy').onclick=()=>editTeamPolicy(id);$('sheet').classList.add('open');$('sheet').setAttribute('aria-hidden','false');$('sheetBody').querySelector('.x').focus();
 };
 createTeam=async function(){
@@ -418,7 +448,6 @@ linkEmployee=async function(e){
 // 직원 카드의 '연결 해제': 일반 계정은 DB 규칙상 직원 연결이 필수라 끊지 않고, 계정 퇴사 처리로 안내합니다.
 unlinkEmployee=function(e){const m=e&&linkedMember(e);if(!m)return toast('연결된 계정이 없어요.');act('retire',m.id)};
 saveFix=dSuggest=dKeep=dEdit=dBulk=function(){unlinked('탐지 수정 결과를 저장·재가명처리하는 기준이 없어 연결을 보류했습니다.')};
-
 const originalBindDetect=bindDetect;
 const V7_REVIEW_LABELS=[["person","이름"],["phone_number","전화번호"],["email","이메일"],["address","주소"],["resident_registration_number","주민등록번호"],["account_number","계좌번호"],["card_number","카드번호"],["NOT_PII","개인정보 아님"],["MASK","유형 미확정 · 가림 유지"]];
 const V7_REVIEW_ERRORS={
@@ -594,7 +623,7 @@ async function bindV7Detect(){
   $('dQ').oninput=()=>{if(!busy)render()};
   try{await refresh();if(alive())$('dNote').textContent="검토 대기 "+rows.filter(x=>x.privacy_status==="REVIEW_REQUIRED").length+"건 · 검토한 문서를 선택 후 일괄 적재"}catch(e){if(alive())$('dNote').textContent=errorText(e)}
 }
-bindDetect=function(){if(LIVE_ME?.synthetic_admin_preview){void bindV7Detect();return}originalBindDetect();if($('dSource'))$('dSource').textContent='실제 탐지 검토 데이터 연결 보류';};
+bindDetect=function(){if(LIVE_ME?.v7_review_available){void bindV7Detect();return}originalBindDetect();if($('dSource'))$('dSource').textContent='실제 탐지 검토 데이터 연결 보류';};
 exportFixes=function(){unlinked('탐지 수정 저장 기능을 연결한 뒤 내보내기를 제공합니다.')};
 // ── 문서 담당자·팀 확정 (관리자 연결 4단계) ─────────────────────────────────
 // 기존 저장 API(/api/admin/save, kind=documents)를 그대로 씁니다. 서버가 '확정 = 확정된 담당 직원 + 그 직원의 사용 중인 팀' 조건,
@@ -639,12 +668,13 @@ function drawDocumentsPage(){
   // 타일에 없는 필터(예: 퇴사·정지 직원 담당)로 들어왔을 때 안내
   const extra=docState.status&&!(docState.status in n)?`<p class="dnote">🔎 지금 <b>${esc(DOC_FILTER_LABEL[docState.status]||docState.status)}</b> 문서만 보고 있어요. <button type="button" class="linkBtn" data-dtile="${esc(docState.status)}">필터 해제</button></p>`:'';
   $('view').innerHTML=`<div class="pageHead"><div class="crumb">관리자센터 · 문서 관리</div><h1>문서 관리</h1>
-    <p>문서마다 <b>담당 팀</b>과 <b>담당 직원</b>을 정하고 확정합니다. <b>확정된 문서만</b> 챗봇에서 검색되며, 누가 볼 수 있는지는 팀·직책 정책으로 정해집니다. 문서 본문과 개인정보는 이 화면에서 다루지 않습니다.</p></div>
+    <p>문서마다 <b>담당 팀</b>과 <b>담당 직원</b>을 정하고 확정합니다. <b>담당자 확정 및 개인정보 처리 완료 문서만</b> 챗봇에서 검색되며, 누가 볼 수 있는지는 팀·직책 정책으로 정해집니다. 본문은 접근 권한에 따라 가명 또는 복원된 형태로 조회합니다.</p></div>
     <div class="stiles docTiles">${tile('','전체 문서')}${tile('CONFIRMED','확정 (검색됨)')}${tile('PENDING','미확정')}${tile('REVIEW_REQUIRED','검토 필요')}${tile('NO_OWNER','담당 미지정')}${tile('MISMATCH','담당 불일치')}</div>${extra}
     <div class="bar3">
       <input id="docQ" type="search" placeholder="문서 ID·문서 유형·담당 사번으로 검색" aria-label="문서 검색" value="${esc(docState.q)}">
       <select id="docTeam" aria-label="담당 팀"><option value="">모든 팀</option><option value="NONE">팀 미지정</option>${teams.map(t=>`<option value="${esc(t.team_id)}">${esc(t.team_name)} (${esc(t.team_id)})</option>`).join('')}</select>
       <select id="docType" aria-label="문서 유형"><option value="">모든 문서 유형</option>${types.map(t=>`<option value="${esc(t)}">${esc(t)}</option>`).join('')}</select>
+      <button type="button" class="primaryBtn" id="docAdd" title="본문을 넣으면 개인정보를 토큰으로 바꿔 저장하고 바로 확정합니다. 원본 보존은 별도 개인정보 정책을 따릅니다.">＋ 신규 문서 추가</button>
       <button type="button" class="ghostBtn" id="docExport">↓ 내보내기</button>
       <button type="button" class="ghostBtn" id="docImport" title="팀원이 채운 문서분류 엑셀(.xlsx)을 그대로 올리면 미리 보기 후 반영합니다 (CSV도 가능)">↑ 분류 결과 반영 (엑셀)</button>
       <input type="file" id="docImportFile" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" hidden>
@@ -664,6 +694,8 @@ function drawDocumentsPage(){
   $('docTeam').onchange=e=>{docState.team=e.target.value;drawDocRows()};
   $('docType').onchange=e=>{docState.type=e.target.value;drawDocRows()};
   $('docExport').onclick=exportDocuments;
+  $('docAdd').hidden=!LIVE_ME?.v7_document_add_available;
+  $('docAdd').onclick=openNewDocument;
   $('docImport').onclick=()=>$('docImportFile').click();
   $('docImportFile').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)importDocumentFile(f)};
   $('docAll').onchange=e=>{for(const d of filteredDocs())e.target.checked?docState.sel.add(d.document_id):docState.sel.delete(d.document_id);drawDocRows()};
@@ -674,6 +706,8 @@ function drawDocumentsPage(){
     if(t){docState.status=docState.status===t.dataset.dtile?'':t.dataset.dtile;return drawDocumentsPage()}
     const c=e.target.closest('[data-doc-check]');
     if(c){c.checked?docState.sel.add(c.dataset.docCheck):docState.sel.delete(c.dataset.docCheck);return drawDocRows()}
+    const v=e.target.closest('[data-doc-view]');
+    if(v)return openDocumentText(v.dataset.docView);
     const tr=e.target.closest('tr[data-doc]');
     if(tr)openDocumentForm((LIVE_DB?.documents||[]).find(d=>d.document_id===tr.dataset.doc));
   };
@@ -684,9 +718,9 @@ function drawDocRows(){
   $('docBody').innerHTML=rows.length?rows.map(d=>{const on=docState.sel.has(d.document_id);return `<tr data-doc="${esc(d.document_id)}"${on?' class="sel"':''}>
     <td><input type="checkbox" data-doc-check="${esc(d.document_id)}"${on?' checked':''} aria-label="${esc(d.document_id)} 선택"></td>
     <td><b>${esc(d.document_id)}</b></td><td>${esc(d.document_type||'—')}</td><td>${docTeamLabel(d.team_id)}</td><td>${docOwnerLabel(d.owner_employee_id)}</td>
-    <td><span class="st ${DOC_STATUS_CLASS[d.metadata_status]||''}">${esc(DOC_STATUS[d.metadata_status]||d.metadata_status)}</span>${docMismatch(d)?' <span class="diffMark" style="background:var(--err-bg);color:var(--err)" title="담당 직원의 팀·확인 상태가 문서와 맞지 않아요">담당 불일치</span>':''}${docInactiveOwner(d)?' <span class="diffMark" title="담당 직원 계정이 퇴사·정지 상태예요">담당자 계정 중지</span>':''}</td>
+    <td><span class="st ${DOC_STATUS_CLASS[d.metadata_status]||''}">${esc(DOC_STATUS[d.metadata_status]||d.metadata_status)}</span>${d.privacy_status?` <small>${esc(({READY:"적재 완료",REVIEW_REQUIRED:"개인정보 검토 대기",BLOCKED:"적재 차단",UNPROCESSED:"미처리"})[d.privacy_status]||d.privacy_status)}</small>`:""}${docMismatch(d)?' <span class="diffMark" style="background:var(--err-bg);color:var(--err)" title="담당 직원의 팀·확인 상태가 문서와 맞지 않아요">담당 불일치</span>':''}${docInactiveOwner(d)?' <span class="diffMark" title="담당 직원 계정이 퇴사·정지 상태예요">담당자 계정 중지</span>':''}</td>
     <td>${d.updated_at?ymd(new Date(d.updated_at)):'—'}</td>
-    <td><button type="button" class="editBtn" data-doc-edit="${esc(d.document_id)}">수정</button></td></tr>`}).join('')
+    <td style="white-space:nowrap"><button type="button" class="editBtn" data-doc-view="${esc(d.document_id)}"${(!LIVE_ME?.v7_document_view_available||d.privacy_status!=='READY')?' disabled':''}>본문</button> <button type="button" class="editBtn" data-doc-edit="${esc(d.document_id)}">수정</button></td></tr>`}).join('')
     :`<tr><td colspan="8" class="emptyRow">조건에 맞는 문서가 없어요.</td></tr>`;
   $('docCount').textContent=`${rows.length}건 표시 · 전체 ${(LIVE_DB?.documents||[]).length}건`;
   const shown=rows.filter(d=>docState.sel.has(d.document_id)).length;
@@ -730,17 +764,116 @@ function checkDocument(v,d){
 function docImpact(teamId,ownerId,status){
   if(status!=='CONFIRMED')return `🔒 <b>${DOC_STATUS[status]||status}</b> 상태에서는 아무도 이 문서를 챗봇에서 검색할 수 없어요.`;
   if(!teamId||!ownerId)return '확정하려면 담당 팀과 담당 직원을 모두 골라 주세요.';
-  const pol=(LIVE_DB?.policies||[]).filter(p=>p.team_id===teamId);
+  const allPolicies=LIVE_DB?.policies||[];
+  const pol=allPolicies.filter(p=>p.team_id===teamId);
   const scope=pos=>pol.find(p=>p.position_code===pos)?.search_scope||'NONE';
-  const viewers=(LIVE_DB?.employees||[]).filter(e=>e.team_id===teamId&&e.verification_status==='CONFIRMED'
-    &&(scope(e.position_code)==='TEAM'||(scope(e.position_code)==='OWN'&&e.employee_id===ownerId)));
+  const viewers=(LIVE_DB?.employees||[]).filter(e=>e.verification_status==='CONFIRMED'&&liveTeam(e.team_id)?.is_active
+    &&(allPolicies.some(p=>p.team_id===e.team_id&&p.position_code===e.position_code&&p.search_scope==='ALL')
+      ||(e.team_id===teamId&&(scope(e.position_code)==='TEAM'||(scope(e.position_code)==='OWN'&&e.employee_id===ownerId)))));
   const teamPos=pol.filter(p=>p.search_scope==='TEAM').map(p=>p.position_code).sort((a,b)=>posRank(a)-posRank(b));
   const owner=liveEmp(ownerId),ownerScope=owner?scope(owner.position_code):'NONE',parts=[];
   if(teamPos.length)parts.push(`${esc(liveTeam(teamId)?.team_name||teamId)} <b>${teamPos.map(esc).join('·')}</b> (팀 전체 문서 정책)`);
+  if(allPolicies.some(p=>p.search_scope==='ALL'))parts.push('전체 확정 문서 권한 직원');
   if(ownerScope==='OWN')parts.push(`담당 직원 <b>${esc(ownerId)}</b> 본인`);
-  let html=`🔍 확정하면 검색 가능: ${parts.join(' + ')||'없음'} → 직원 <b>${viewers.length}명</b>`;
+  let html=`🔍 담당자 확정 + 개인정보 READY 시 검색 가능: ${parts.join(' + ')||'없음'} → 직원 <b>${viewers.length}명</b>`;
   if(ownerScope==='NONE')html+=`<br>⚠️ 담당 직원의 직책 정책이 '검색 불가'라 담당자 본인은 이 문서를 검색할 수 없어요.`;
   return html+'<br><small>계정이 있는 직원만 실제로 로그인해 검색할 수 있어요.</small>';
+}
+// 문서 본문 보기: 서버가 가명처리된 본문만 보내 줍니다. 토큰(<PERSON_…>)은 색으로 구분해 보여 줍니다.
+async function openDocumentText(id){
+  if(!LIVE_ME?.v7_document_view_available)return toast('V7 문서 본문 연결이 준비되지 않았습니다.');
+  const d=(LIVE_DB?.documents||[]).find(x=>x.document_id===id)||{};
+  $('sheetBody').innerHTML=`<h3 id="sheetTitle">📄 ${esc(id)} 본문<button class="x" type="button" data-sheet-close aria-label="닫기">×</button></h3><p class="fhint">가명처리된 본문입니다. 내 팀·직책의 복원 정책이 허용한 항목만 <span style="background:#DDF3E4;color:#1F6B3A;border-radius:4px;padding:0 3px">초록색</span>으로 복원되고, 나머지는 <span style="background:#FDEBD8;color:#A84A12;border-radius:4px;padding:0 3px">토큰</span>으로 보입니다.</p><p class="fhint" id="docNote"></p><dl class="dl"><dt>문서 종류</dt><dd>${esc(d.document_type||'—')}</dd><dt>담당 팀</dt><dd>${docTeamLabel(d.team_id)}</dd><dt>상태</dt><dd>${esc(DOC_STATUS[d.metadata_status]||d.metadata_status||'—')}</dd></dl><div id="docText" style="white-space:pre-wrap;line-height:1.7;max-height:60vh;overflow:auto;padding:12px;border:1px solid var(--line,#ddd);border-radius:8px;font-size:14px">불러오는 중…</div><div class="sheetActs"><button class="ghostBtn" data-sheet-close>닫기</button></div>`;
+  $('sheet').classList.add('open');$('sheet').setAttribute('aria-hidden','false');$('sheetBody').querySelector('.x').focus();
+  try{
+    const r=await liveApi(`/api/admin/documents/${encodeURIComponent(id)}/content`);
+    const tokStyle='border-radius:4px;padding:0 3px;font-size:12px',shown=r.restored||{};
+    const mark=t=>{const v=shown[t];return v?`<span title="${esc(t)} · ${v.level==='FULL'?'전체':'일부'} 복원" style="background:#DDF3E4;color:#1F6B3A;${tokStyle}">${esc(v.value)}</span>`:`<span style="background:#FDEBD8;color:#A84A12;font-family:monospace;${tokStyle}">${esc(t)}</span>`};
+    $('docNote').textContent=`${r.restore_note} · 복원 ${Object.keys(shown).length}개`+(Object.keys(shown).length?' · 이 조회는 개인정보 복원 이력에 기록됩니다':'');
+    $('docText').innerHTML=r.masked_text?esc(r.masked_text).replace(/\[D\d+_[PV]\d+\]/g,t=>mark(t)):'적재된 본문이 없어요. (문서 정보만 있고 rag.chunks 에 청크가 없음)';
+  }catch(error){$('docText').textContent=error.message}
+}
+// ── 신규 문서 추가 ─────────────────────────────────────────────────────────
+// 서버(/api/admin/documents/new)가 본문을 탐지 → 가명처리 → 임베딩해 저장하고, 고른 팀·담당 직원으로 바로 확정합니다.
+// 원문은 서버에 저장되지 않고 활동 기록에도 남지 않습니다. 결과로는 가명 본문 미리보기와 개인정보 종류별 개수만 받습니다.
+const NEW_DOC_MAX=20000;
+const NEW_DOC_LABEL={person:'이름',phone_number:'전화번호',phone:'전화번호',email:'이메일',address:'주소',rrn:'주민등록번호',resident_registration_number:'주민등록번호',account_number:'계좌번호',account:'계좌번호',card_number:'카드번호',card:'카드번호'};
+// 오래 걸리는 처리 동안 닫을 수 없는 진행 창을 띄웁니다 (경과 시간 표시). 돌려준 함수를 부르면 닫힙니다.
+function showBusy(title,text){
+  const dlg=$('dlg'),started=Date.now();
+  $('dlgTitle').textContent=title;$('dlgFields').innerHTML='';$('dlgErr').textContent='';
+  $('dlgText').innerHTML=`<p style="margin:0 0 10px">⏳ ${text}</p><p style="margin:0;color:var(--ink2,#666)">경과 <b id="busySec">0</b>초 · 이 창은 처리가 끝나면 자동으로 닫혀요.</p>`;
+  // hidden 속성만으로는 버튼 스타일(display)에 가려지지 않아 직접 숨깁니다. 처리 중에는 누를 버튼이 없어야 합니다.
+  for(const id of ['dlgNo','dlgYes']){$(id).hidden=true;$(id).style.display='none'}
+  dlg.oncancel=e=>e.preventDefault();
+  if(!dlg.open)dlg.showModal();
+  const timer=setInterval(()=>{const n=$('busySec');if(n)n.textContent=Math.round((Date.now()-started)/1000)},1000);
+  return ()=>{clearInterval(timer);for(const id of ['dlgNo','dlgYes']){$(id).hidden=false;$(id).style.display=''}dlg.oncancel=null;if(dlg.open)dlg.close()};
+}
+async function openNewDocument(){
+  if(!LIVE_ME?.v7_document_add_available)return toast('V7 신규 적재 연결이 준비되지 않았습니다.');
+  if(!LIVE_READY)return toast('DB 목록을 불러온 뒤 다시 시도하세요.');
+  if(LIVE_BUSY)return toast('저장 중입니다. 잠시 기다려 주세요.');
+  const teams=(LIVE_DB?.teams||[]).filter(t=>t.is_active);
+  const types=[...new Set((LIVE_DB?.documents||[]).map(d=>d.document_type).filter(Boolean))].sort();
+  const pending=ask({title:'신규 문서 추가',yes:'문서 등록',
+    text:'본문을 넣으면 서버가 <b>개인정보를 찾아 토큰으로 바꾼 뒤</b> 검색용으로 저장하고, 고른 팀·담당 직원에게 배정합니다. <b>개인정보 검토가 끝난 문서만 검색할 수 있습니다.</b> <b>원본 보존은 별도 개인정보 정책을 따릅니다.</b><br>문서 번호는 자동으로 붙고, 처리에 수십 초 걸릴 수 있어요.',
+    fields:`<label for="fNdType">문서 유형</label><input id="fNdType" name="document_type" maxlength="50" list="fNdTypes" placeholder="예: 공지, 출장보고" autocomplete="off"><datalist id="fNdTypes">${types.map(t=>`<option value="${esc(t)}">`).join('')}</datalist>`
+      +`<label for="fDocTeam">담당 팀</label><select id="fDocTeam" name="team_id"><option value="">팀 선택</option>${teams.map(t=>`<option value="${esc(t.team_id)}">${esc(t.team_name)} (${esc(t.team_id)})</option>`).join('')}</select>`
+      +`<label for="fDocOwner">담당 직원</label><select id="fDocOwner" name="owner_employee_id"></select><p class="fhint" id="fDocOwnerHint"></p>`
+      +`<label for="fNdText">본문</label><textarea id="fNdText" name="text" rows="10" maxlength="${NEW_DOC_MAX}" placeholder="문서 본문을 붙여 넣거나 아래에서 .txt 파일을 불러오세요."></textarea>`
+      +`<p class="fhint"><button type="button" class="linkBtn" id="fNdFileBtn">📄 .txt 파일 불러오기</button><input type="file" id="fNdFile" accept=".txt,text/plain" hidden> · <span id="fNdCount">0자</span> / ${NEW_DOC_MAX.toLocaleString()}자</p>`
+      +`<div class="warnBox" id="fDocImpact" style="margin:8px 0 10px"></div>`
+      +reasonField('예: 12월 신규 공지 문서 등록'),
+    check:v=>{
+      if(!v.document_type)return '문서 유형을 적어 주세요.';
+      if(!v.team_id||!v.owner_employee_id)return '담당 팀과 담당 직원을 모두 골라 주세요.';
+      if(!docConfirmable(v.team_id,v.owner_employee_id))return '담당 직원은 이 팀에 소속된 확정 직원이어야 합니다.';
+      if(!v.text)return '본문을 넣어 주세요.';
+      if(v.text.length>NEW_DOC_MAX)return `본문은 ${NEW_DOC_MAX.toLocaleString()}자까지 넣을 수 있어요. 나눠서 추가해 주세요.`;
+      if((v.reason||'').length<3)return '사유를 3자 이상 적어 주세요. 활동 기록에 남아요.';
+      return '';
+    }});
+  // ask()가 입력 칸을 바로 그려 두므로, 팀을 고르면 그 팀의 확정 직원으로 담당자 목록을 채웁니다 (문서 수정 창과 같은 규칙).
+  const team=$('fDocTeam'),owner=$('fDocOwner'),hint=$('fDocOwnerHint'),impact=$('fDocImpact'),body=$('fNdText'),count=$('fNdCount');
+  const showImpact=()=>{impact.innerHTML=docImpact(team.value,owner.value,'CONFIRMED')};
+  const sync=()=>{
+    owner.innerHTML=docOwnerOptions(team.value,'');owner.disabled=!team.value;
+    hint.textContent=!team.value?'팀을 고르면 그 팀의 확정 직원이 담당자 후보로 나옵니다.'
+      :owner.options.length>1?'담당자 후보는 이 팀에 소속된 확정 직원입니다.':'이 팀에는 확정된 직원이 없어요. 팀 관리에서 직원을 먼저 확정하세요.';
+    showImpact();
+  };
+  team.onchange=sync;owner.onchange=showImpact;sync();
+  const counter=()=>{count.textContent=body.value.length.toLocaleString()+'자'};
+  body.oninput=counter;
+  $('fNdFileBtn').onclick=()=>$('fNdFile').click();
+  $('fNdFile').onchange=async e=>{
+    const f=e.target.files[0];e.target.value='';if(!f)return;
+    if(f.size>NEW_DOC_MAX*4)return toast('파일이 너무 커요. 나눠서 추가해 주세요.');
+    const t=(await f.text()).replace(/^﻿/,'');
+    if(t.length>NEW_DOC_MAX)toast(`본문이 ${t.length.toLocaleString()}자라 앞 ${NEW_DOC_MAX.toLocaleString()}자만 넣었어요. 나머지는 따로 추가해 주세요.`);
+    body.value=t.slice(0,NEW_DOC_MAX);counter();
+    if(!$('fNdType').value)$('fNdType').value=f.name.replace(/\.txt$/i,'').slice(0,50);
+  };
+  const r=await pending;if(!r)return;
+  LIVE_BUSY=true;
+  const done=showBusy('신규 문서 처리 중','개인정보 탐지 → 토큰으로 바꾸기 → 임베딩 → 저장 순서로 처리하고 있어요.<br>본문 길이에 따라 수십 초 걸릴 수 있어요. 끝나면 결과가 바로 나와요.');
+  let res;
+  try{res=await liveApi('/api/admin/documents/new',{document_type:r.document_type,text:r.text,team_id:r.team_id,owner_employee_id:r.owner_employee_id,reason:r.reason})}
+  catch(error){done();LIVE_BUSY=false;return toast(error.message)}
+  done();LIVE_BUSY=false;
+  try{await liveRefresh()}catch(error){toast(error.message)}
+  const found=Object.entries(res.entities||{}).map(([k,n])=>`${esc(NEW_DOC_LABEL[k]||k)} <b>${n}</b>`).join(' · ')||'찾은 개인정보 없음';
+  const tokStyle='background:#FDEBD8;color:#A84A12;font-family:monospace;border-radius:4px;padding:0 3px;font-size:12px';
+  const preview=esc(res.masked_preview||'').replace(/&lt;([A-Z]+_[0-9a-f]{8})&gt;/g,(_,t)=>`<span style="${tokStyle}">&lt;${t}&gt;</span>`);
+  const status=res.privacy_status;
+  const message=status==='READY'?(res.confirmed?'적재 완료 · 권한에 따라 챗봇 검색 가능':'적재 완료 · 담당자 확정 필요'):
+    status==='REVIEW_REQUIRED'?'개인정보 검토 대기 · 검토 승인 전에는 검색되지 않습니다.':
+    status==='BLOCKED'?'개인정보 보호 정책에 따라 적재 차단 · 검색 불가':'처리 상태를 문서 목록에서 확인하세요.';
+  await ask({title:'신규 문서 '+res.document_id,yes:'확인',cancel:false,
+    text:esc(message)+'<br>청크 <b>'+Number(res.chunks||0)+'</b>개 · 보호 항목: '+found
+      +(status==='READY'?'<br><small>기존 인물 사전을 유지하며 신규 문서만 증분 처리합니다.</small>':'')
+      +'<div style="white-space:pre-wrap;line-height:1.7;max-height:40vh;overflow:auto;padding:10px;margin-top:10px;border:1px solid var(--line,#ddd);border-radius:8px;font-size:13px">'+preview+(res.preview_truncated?'…':'')+'</div>'});
 }
 async function openDocumentForm(d){
   if(!d)return;
@@ -1140,7 +1273,6 @@ async function bootLiveAdmin(){
     const me=$('meBtn');if(me){me.title=LIVE_ME.login_id;const labels=me.querySelectorAll('b,strong,.name');for(const label of labels)label.textContent=LIVE_ME.login_id}
     const meLabel=$('meBtn')?.querySelector('span:nth-of-type(2)');if(meLabel)meLabel.textContent=LIVE_ME.login_id;
     const chatLink=$('drop')?.querySelector('a');if(chatLink)chatLink.href='/chat';
-
     document.querySelectorAll('[data-logout]').forEach(b=>b.onclick=async()=>{try{await liveApi('/api/logout',{});location.replace('/login')}catch(e){toast(e.message)}});
   }catch(e){$('view').textContent='DB 연결을 확인하지 못했습니다: '+e.message}
 }
