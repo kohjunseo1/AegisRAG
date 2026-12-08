@@ -654,6 +654,11 @@ def self_test():
     vals,_,docs=restoration_plan(fixture,rp,o,bindings,{"person":"FULL","phone":"NONE"})
     require(vals=={"[D1_P1]":dict(kind="person",level="FULL",value=pn)} and docs=={"D"},"RESTORE_FULL_NAME")
     require(not restoration_plan(fixture,rp,o,bindings,{})[0],"RESTORE_DENIED")
+    restricted=dict(o,answer_restore_aliases=["[[P1]]"],suppress_answer_restore=False)
+    both={"person":"FULL","phone":"FULL"}
+    require(set(restoration_plan(fixture,rp,restricted,bindings,both)[0])=={"[D1_P1]"},"RESTORE_ANSWER_ALIAS_ALLOWLIST")
+    require(set(restoration_plan(fixture,rp,restricted,bindings,both,document_view=True)[0])=={"[D1_P1]","[D1_V1]"},"RESTORE_DOC_INDEPENDENT")
+    require(not restoration_plan(fixture,rp,dict(restricted,suppress_answer_restore=True),bindings,both)[0],"RESTORE_SUPPRESSION")
     vals,_,_=restoration_plan(fixture,rp,o,bindings,{"phone":"PARTIAL"})
     require(vals["[D1_V1]"]["level"]=="PARTIAL" and vals["[D1_V1]"]["value"]!=an,"RESTORE_PARTIAL")
     require(not restoration_plan(fixture,dict(rp,identity_state="AMBIGUOUS_OR_PENDING_NAME"),o,bindings,{"person":"FULL"})[0],"RESTORE_AMBIGUITY")
