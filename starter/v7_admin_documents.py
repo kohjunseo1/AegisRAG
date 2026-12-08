@@ -42,7 +42,7 @@ def ready_runtime(request):
     return root,state
 
 
-def doc_view(root,doc,levels):
+def doc_view(root,doc,levels,*,admin_full=False):
     """Exact source-token mapping, never an inferred identity merge."""
     from .v7_ingestion_stage import TOKEN
     from .v7_restore import KINDS
@@ -57,7 +57,7 @@ def doc_view(root,doc,levels):
         alias=f"[D1_{prefix}{counts[prefix]}]"
         labels[alias]=kind
         level=levels.get(kind,"NONE")
-        if kind in PARTIAL_ONLY and level=="FULL":level="PARTIAL"
+        if kind in PARTIAL_ONLY and level=="FULL" and not admin_full:level="PARTIAL"
         if level in ("FULL","PARTIAL") and isinstance(value,str) and value.strip():
             shown=value if level=="FULL" else partial(kind,value,value)
             if shown:
@@ -83,7 +83,7 @@ def document_content(doc_id:str,request:Request):
             if now!=state:raise HTTPException(409,"접근 권한이 변경되었습니다.")
             root["verify_current"]()
             levels=now["levels"] if os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" else {}
-            text,restored,tokens,labels=doc_view(root,doc_id,levels)
+            text,restored,tokens,labels=doc_view(root,doc_id,levels,admin_full=now['admin'])
             if restored:
                 conn.execute("""INSERT INTO auth.restore_log
                     (user_id,team_id,position_code,doc_ids,tokens,levels)

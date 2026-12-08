@@ -164,7 +164,7 @@ def committed(cur,row):
 def claim(ctx):
     with connect(ctx["env"]) as c,c.cursor() as cur:
         guard(cur);cur.row_factory=dict_row
-        cur.execute("SELECT "+JOB_COLS+" FROM vault.v7_review_job WHERE state IN ('QUEUED','RUNNING') AND data_version=%s ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1",(config.DATA_VERSION,))
+        cur.execute("SELECT "+JOB_COLS+" FROM vault.v7_review_job WHERE state IN ('QUEUED','RUNNING') AND data_version=%s ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED",(config.DATA_VERSION,))
         row=cur.fetchone()
         if row is None:return None
         cur.execute("""UPDATE vault.v7_review_job SET state='RUNNING',attempt=attempt+1,updated_at=now()
