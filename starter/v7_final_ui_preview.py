@@ -191,7 +191,9 @@ def preload():
         h2run="improved_v1" if config.V7_HOLDOUT2_FINAL else "baseline_v2"
         a.documents=Path.home()/"aegis_private_audit"/"holdout2"/h2run/"holdout2_public.jsonl"
         require(a.documents.is_file(),"H2_UI_SOURCE_MISSING")
-        require(os.getenv("AEGIS_V7_AUTO_REVIEW")!="1","H2_UI_REVIEW_READ_ONLY")
+        require(os.getenv("AEGIS_V7_AUTO_REVIEW")!="1","H2_UI_NO_AUTO_REVIEW")
+        if os.getenv("AEGIS_V7_HOLDOUT2_MANUAL_REVIEW")=="1":
+            require(config.V7_HOLDOUT2_FINAL and os.getenv("AEGIS_V7_HOLDOUT2_SYNTHETIC_DEMO")=="1" and os.getenv("AEGIS_V7_REBUILD_REVIEW")=="1" and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1","H2_MANUAL_REVIEW_FLAGS")
         if os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" or os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")=="1":
             require(config.V7_HOLDOUT2_FINAL and os.getenv("AEGIS_V7_HOLDOUT2_SYNTHETIC_DEMO")=="1","H2_EXPLICIT_SYNTHETIC_DEMO_REQUIRED")
         # Same authenticated ACL, source bindings, restoration logging and
@@ -261,7 +263,7 @@ def preload():
     old.LOCK=LOCK
     emit("V7_FINAL_UI_READY",documents=len(rt["ready"]),hcx=CALL is not None,
         db=config.DB_NAME,name_ce4=rt["name_k_override"]==4,relevance_gate=rt["relevance_gate"],
-        synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=not((a.rebuild_db or os.getenv("AEGIS_V7_REVIEW_APPEND")=="1") and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),db_writes=False)
+        synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=not(os.getenv("AEGIS_V7_HOLDOUT2_MANUAL_REVIEW")=="1" or ((a.rebuild_db or os.getenv("AEGIS_V7_REVIEW_APPEND")=="1") and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1")),db_writes=False)
 
 def refresh_runtime():
     """Reload only committed READY additions; keep resident neural models.
@@ -387,6 +389,7 @@ def restoration_plan(rt,payload,out,bindings,levels,*,document_view=False):
         if not document_view and payload["identity_state"] in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED"):
             continue
         for alias,token in source.items():
+            if not document_view and "answer_restore_aliases" in out and alias not in out["answer_restore_aliases"]:continue
             doc,display,label=bindings[alias]
             require(doc==did and token in rt["mapping"] and rt["mapping"][token][0]==label,"RESTORE_BINDING_DRIFT")
             kind=KINDS[label];level=levels.get(kind,"NONE")
