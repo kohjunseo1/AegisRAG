@@ -321,6 +321,9 @@ def query_packet(text,rt):
     use_passage=route in ("name","mixed") and can_ce
     n=ce.pairs;logits={};ce_seconds=0.0;local_prior_applied=False
     final_v5=os.getenv("AEGIS_V7_RETRIEVAL_V5")=="1"
+    semantic_v6=os.getenv("AEGIS_V7_SEMANTIC_V6")=="1"
+    semantic_options={}
+    semantic_only=route=="semantic" and not any(expected) and not (manifest or names or regs)
     phase("candidate_generation")
     if use_passage:
         ps,views=best_passages(passage_scores,passages,indices,names)
@@ -366,7 +369,7 @@ def query_packet(text,rt):
             query_placeholders=[],documents=[]),set(),dict(route=route,candidate_count=0,reserve_count=0,
             ce_pairs=ce.pairs-n,phase_seconds=timings,ranked_ids=[],selected_ids=[],
             relevance_signals=signals,relevance_rejected=True)
-    if final_v5 and route=="semantic" and not signals["condition_present"]:
+    if final_v5 and not semantic_v6 and route=="semantic" and not signals["condition_present"]:
         from .v7_retrieval_final_v5 import semantic_tail
         result=semantic_tail(result,dr,kr)
     chosen,prov=provisional_selection(result,ds,cond,expected,route)
@@ -377,6 +380,13 @@ def query_packet(text,rt):
     rescue=None
     if use_passage:chosen,rescue=rescue_top1(result,chosen,cond,expected,ps,prov)
     reserve=reserve_candidates(result,chosen,cond,expected,route)
+    # Keep the existing V4 semantic evidence selection. Candidate expansion
+    # happens AFTER selection, so it cannot worsen top-20 evidence or change
+    # the HCX packet. Diagnostic discovery lists are not displayed/restored.
+    if semantic_v6 and semantic_only and not signals["condition_present"]:
+        from .v7_semantic_discovery import semantic_discovery
+        result,semantic_options=semantic_discovery(result,dr,kr,ds)
+        require(all(set(v)<=allowed for v in semantic_options.values()),"SEMANTIC_ACL_SCOPE")
     require(set(chosen)<=set(result)<=allowed and not set(reserve)&set(chosen),"FINAL_SCOPE")
     row=dict(expected_condition=expected,selected=[dict(document_id=d,source_hash=ready[d],
         condition=cond(d),status="PROVISIONAL_ONLY" if prov or d==rescue else "RETRIEVED_UNVERIFIED") for d in chosen],
@@ -410,7 +420,7 @@ def query_packet(text,rt):
         ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
     return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview,
         ranked_ids=list(result),selected_ids=list(chosen),relevance_signals=signals,
-        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab,query_gate_reason=dec.reason,local_prior_applied=local_prior_applied)
+        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab,query_gate_reason=dec.reason,local_prior_applied=local_prior_applied,semantic_options=semantic_options)
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified

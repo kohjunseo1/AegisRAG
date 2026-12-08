@@ -123,12 +123,13 @@ def retrieve(a,d):
                 payload,_,diag=live.query_packet(r["query"],rt)
                 ranked=diag.get("ranked_ids",[])
                 selected=diag.get("selected_ids",[])
-                need(set(ranked+selected)<=rt["allowed"],"H2_RETRIEVAL_SCOPE")
+                options=diag.get("semantic_options",{})
+                need(set(ranked+selected)<=rt["allowed"] and all(set(v)<=rt["allowed"] for v in options.values()),"H2_RETRIEVAL_SCOPE")
                 row=dict(qid=r["qid"],ranked_doc_ids=ranked,selected_doc_ids=selected,
                     evidence_doc_ids=[x["document_id"] for x in payload["documents"]],
                     identity_state=payload["identity_state"],route=diag.get("route"),
                     ce_pairs=diag.get("ce_pairs",0),query_gate_reason=diag.get("query_gate_reason"),
-                    phase_seconds=diag.get("phase_seconds",{}),local_prior_applied=diag.get("local_prior_applied",False),seconds=time.perf_counter()-t,error=None)
+                    phase_seconds=diag.get("phase_seconds",{}),local_prior_applied=diag.get("local_prior_applied",False),semantic_options=options,seconds=time.perf_counter()-t,error=None)
             except Exception as e:
                 row=dict(qid=r["qid"],ranked_doc_ids=[],selected_doc_ids=[],evidence_doc_ids=[],
                     identity_state="ERROR",route=None,ce_pairs=0,seconds=time.perf_counter()-t,error=type(e).__name__)
@@ -136,7 +137,7 @@ def retrieve(a,d):
             emit("H2_RETRIEVAL_PROGRESS",done=i,total=len(q),qid=r["qid"],selected=len(row["selected_doc_ids"]),error=row["error"])
     jsonout(d/"inference_frozen.json",dict(predictions_sha256=digest(d/"detection_predictions.jsonl"),
         retrieval_sha256=digest(d/"retrieval_run.jsonl"),queries_sha256=digest(d/"queries_only.jsonl"),
-        code_commit=command("git","rev-parse","HEAD"),rank_policy="v5_blended_local_prior_semantic_tail+relevance_gate" if os.getenv("AEGIS_V7_RETRIEVAL_V5")=="1" else "adaptive_local_prior_CE4to8+relevance_gate" if os.getenv("AEGIS_V7_LOCAL_PRIOR_V4")=="1" else "CE4+relevance_gate",external_llm=False))
+        code_commit=command("git","rev-parse","HEAD"),rank_policy="v6_semantic_discovery_preserved_evidence+relevance_gate" if os.getenv("AEGIS_V7_SEMANTIC_V6")=="1" else "v5_blended_local_prior_semantic_tail+relevance_gate" if os.getenv("AEGIS_V7_RETRIEVAL_V5")=="1" else "adaptive_local_prior_CE4to8+relevance_gate" if os.getenv("AEGIS_V7_LOCAL_PRIOR_V4")=="1" else "CE4+relevance_gate",external_llm=False))
     emit("H2_INFERENCE_FROZEN",queries=len(q))
 
 def span_set(row):

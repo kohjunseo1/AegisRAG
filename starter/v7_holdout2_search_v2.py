@@ -10,7 +10,9 @@ def main():
     p.add_argument("--region-only",action="store_true")
     p.add_argument("--local-prior-v4",action="store_true",help="Condition-local RRF and adaptive CE up to 8 for crowded single-name queries")
     p.add_argument("--final-v5",action="store_true",help="Preserve semantic recall signal, blend crowded-name reranking, expand semantic tail")
+    p.add_argument("--semantic-v6",action="store_true",help="Preserve original semantic evidence; compare dense and hybrid discovery without extra inference")
     a=p.parse_args()
+    require(not a.semantic_v6 or a.final_v5,"H2_V6_REQUIRES_V5")
     require(not a.final_v5 or a.local_prior_v4,"H2_V5_REQUIRES_LOCAL_PRIOR")
     require(a.run.isascii() and a.run.replace("_","").replace("-","").isalnum(),"H2_SEARCH_RUN_NAME")
     require(config.V7_HOLDOUT2_FINAL,"H2_SEARCH_FINAL_ONLY")
@@ -26,10 +28,10 @@ def main():
     m=json.loads((src/"manifest.json").read_text())
     m.update(code_commit=H.command("git","rev-parse","HEAD"),prior_commit=m["code_commit"],
         retrieval_experiment="observed region key" if a.region_only else "observed region key + ambiguous name local passage",
-        region_query_v2=True,name_context_v2=not a.region_only,local_prior_v4=a.local_prior_v4,retrieval_v5=a.final_v5)
+        region_query_v2=True,name_context_v2=not a.region_only,local_prior_v4=a.local_prior_v4,retrieval_v5=a.final_v5,semantic_v6=a.semantic_v6)
     H.jsonout(dst/"manifest.json",m)
     os.environ.update(AEGIS_V7_REGION_QUERY_V2="1",AEGIS_V7_NAME_CONTEXT_V2="0" if a.region_only else "1",
-        AEGIS_V7_LOCAL_PRIOR_V4="1" if a.local_prior_v4 else "0",AEGIS_V7_RETRIEVAL_V5="1" if a.final_v5 else "0")
+        AEGIS_V7_LOCAL_PRIOR_V4="1" if a.local_prior_v4 else "0",AEGIS_V7_RETRIEVAL_V5="1" if a.final_v5 else "0",AEGIS_V7_SEMANTIC_V6="1" if a.semantic_v6 else "0")
     a=SimpleNamespace(threads=4,batch=4)
     H.retrieve(a,dst);H.score(a,dst)
 if __name__=="__main__":main()
