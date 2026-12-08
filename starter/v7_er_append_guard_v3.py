@@ -228,8 +228,9 @@ def guarded_append(key,rev,prior,proposal,attrs,names,rows,local_pairs,scores,*,
     links.update({v:tuple(ms) for v,ms in proposed_links.items() if v[0] in new_docs-deferred_docs and v not in held_occurrences})
     active_rows=[(d,t,[e for e in es if (d,e["label"],e["start"],e["end"]) not in held_occurrences])
                  for d,t,es in rows if d not in deferred_docs]
-    links,rescued=explicit_field_links(active_rows,attrs,links,new_docs-deferred_docs)
-    facts,negative=structural(active_rows,names,attrs)
+    active_attrs={v:a for v,a in attrs.items() if v not in held_occurrences and v[0] not in deferred_docs}
+    links,rescued=explicit_field_links(active_rows,active_attrs,links,new_docs-deferred_docs)
+    facts,negative=structural(active_rows,names,active_attrs)
     anchors,_=direct_evidence(groups,names,attrs,links,local_pairs)
     # Use local provenance only. Never copy an identity group's attributes
     # to a mention and then count that as independent evidence.

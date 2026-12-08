@@ -164,7 +164,7 @@ def retain_scored_windows(ds,deferred):
 
 
 def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment=False,
-              defer_unscored_rows=False):
+              defer_unscored_rows=False,on_row_plan=None):
     import torch
     from transformers import AutoModel,AutoTokenizer
     from safetensors.torch import load_file
@@ -193,6 +193,7 @@ def inference(a,S,payload,docs,*,long_diagnostics=None,review_boundary_alignment
             emit("V7_F2_LONG_RELATIONS_DEFERRED",unscored_pairs=len(long_diagnostics["unscored_pairs"]),
                  deferred_rows=len(deferred),scorable_rows=len(rows)-len(deferred),
                  skipped_windows=before-len(ds),remaining_windows=len(ds),raw_text_logged=False)
+        if on_row_plan is not None:on_row_plan(deferred)
         if not ds:
             require(len(deferred)==len(rows),"F2_DEFER_EMPTY_SCOPE")
             emit("V7_F2_INFERENCE_SKIPPED",deferred_rows=len(deferred),model_inference=False,

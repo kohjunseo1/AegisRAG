@@ -191,8 +191,21 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
                 # Score all complete owner-candidate rows. Never fabricate
                 # probabilities for attributes with unavailable competitors.
                 ld=dict(documents=0,windows=0,unscored_pairs=[])
+                def check_row_plan(deferred_indices):
+                    if not deferred_indices:return
+                    held={emp[i][0] for i in deferred_indices}
+                    full_docs={v[0] for v in held}-{v[0] for i,(v,_,_) in emp.items() if i not in deferred_indices}
+                    projected_rows=project_graph_rows(extra,held,full_docs)
+                    _,_,_,projected=build(projected_rows)
+                    # Check the actual remaining candidate universe before
+                    # loading or running F2, without inventing any scores.
+                    expected={v:set(ms) for i,(v,ms,_) in emp.items() if i not in deferred_indices}
+                    actual={v:set(ms) for v,ms,_ in projected.values()}
+                    require(actual==expected,"F2_PROJECTED_CANDIDATE_DRIFT")
+                    emit("V7_APPEND_F2_PLAN_VALIDATED",scorable_rows=len(expected),deferred_rows=len(held),
+                         model_inference=False,db_writes=False)
                 probs=inference(a,S,payload,edocs,long_diagnostics=ld,review_boundary_alignment=True,
-                                defer_unscored_rows=True)
+                                defer_unscored_rows=True,on_row_plan=check_row_plan)
             else:
                 probs=score_checked(a,S,payload,edocs) if edocs else []
             new_records=record_rows(key,edocs,emp,probs,allow_deferred=True)
