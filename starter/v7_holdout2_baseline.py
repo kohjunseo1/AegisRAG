@@ -128,7 +128,7 @@ def retrieve(a,d):
                     evidence_doc_ids=[x["document_id"] for x in payload["documents"]],
                     identity_state=payload["identity_state"],route=diag.get("route"),
                     ce_pairs=diag.get("ce_pairs",0),query_gate_reason=diag.get("query_gate_reason"),
-                    phase_seconds=diag.get("phase_seconds",{}),seconds=time.perf_counter()-t,error=None)
+                    phase_seconds=diag.get("phase_seconds",{}),local_prior_applied=diag.get("local_prior_applied",False),seconds=time.perf_counter()-t,error=None)
             except Exception as e:
                 row=dict(qid=r["qid"],ranked_doc_ids=[],selected_doc_ids=[],evidence_doc_ids=[],
                     identity_state="ERROR",route=None,ce_pairs=0,seconds=time.perf_counter()-t,error=type(e).__name__)
@@ -136,7 +136,7 @@ def retrieve(a,d):
             emit("H2_RETRIEVAL_PROGRESS",done=i,total=len(q),qid=r["qid"],selected=len(row["selected_doc_ids"]),error=row["error"])
     jsonout(d/"inference_frozen.json",dict(predictions_sha256=digest(d/"detection_predictions.jsonl"),
         retrieval_sha256=digest(d/"retrieval_run.jsonl"),queries_sha256=digest(d/"queries_only.jsonl"),
-        code_commit=command("git","rev-parse","HEAD"),rank_policy="CE4+relevance_gate",external_llm=False))
+        code_commit=command("git","rev-parse","HEAD"),rank_policy="adaptive_local_prior_CE4to8+relevance_gate" if os.getenv("AEGIS_V7_LOCAL_PRIOR_V4")=="1" else "CE4+relevance_gate",external_llm=False))
     emit("H2_INFERENCE_FROZEN",queries=len(q))
 
 def span_set(row):

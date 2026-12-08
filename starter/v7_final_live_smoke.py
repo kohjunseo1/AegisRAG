@@ -319,7 +319,7 @@ def query_packet(text,rt):
     if route=="name" and rt.get("name_k_override") is not None:k=rt["name_k_override"]
     can_ce=route in ("name","semantic","mixed") and bool(qp_)
     use_passage=route in ("name","mixed") and can_ce
-    n=ce.pairs;logits={};ce_seconds=0.0
+    n=ce.pairs;logits={};ce_seconds=0.0;local_prior_applied=False
     phase("candidate_generation")
     if use_passage:
         ps,views=best_passages(passage_scores,passages,indices,names)
@@ -337,6 +337,9 @@ def query_packet(text,rt):
         pbase,_=condition_ranks(sem2,ns,req,rs,exact)
         combined=sorted(set(pbase)|set(base)|person_docs,key=lambda d:(tuple(-v for v in cond(d)),-sem2.get(d,0),-cov(d,exact),d))
         prior=registry_ranks(combined,sem2,person_docs,req,ns,rs,exact)[0]
+        if os.getenv("AEGIS_V7_LOCAL_PRIOR_V4")=="1" and route=="name" and len(names)==1 and not req and not rs:
+            from .v7_retrieval_local_prior import local_prior
+            prior,k,local_prior_applied=local_prior(prior,cond,expected,ds,ps,kl,k)
         prefix=focused_prefix(prior,cond,k)
         if len(prefix)>=2:
             ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,views[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
@@ -397,7 +400,7 @@ def query_packet(text,rt):
         ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
     return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview,
         ranked_ids=list(result),selected_ids=list(chosen),relevance_signals=signals,
-        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab,query_gate_reason=dec.reason)
+        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab,query_gate_reason=dec.reason,local_prior_applied=local_prior_applied)
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified

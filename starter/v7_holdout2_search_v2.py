@@ -8,6 +8,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--run",default="improved_search_v2")
     p.add_argument("--region-only",action="store_true")
+    p.add_argument("--local-prior-v4",action="store_true",help="Condition-local RRF and adaptive CE up to 8 for crowded single-name queries")
     a=p.parse_args()
     require(a.run.isascii() and a.run.replace("_","").replace("-","").isalnum(),"H2_SEARCH_RUN_NAME")
     require(config.V7_HOLDOUT2_FINAL,"H2_SEARCH_FINAL_ONLY")
@@ -23,9 +24,10 @@ def main():
     m=json.loads((src/"manifest.json").read_text())
     m.update(code_commit=H.command("git","rev-parse","HEAD"),prior_commit=m["code_commit"],
         retrieval_experiment="observed region key" if a.region_only else "observed region key + ambiguous name local passage",
-        region_query_v2=True,name_context_v2=not a.region_only)
+        region_query_v2=True,name_context_v2=not a.region_only,local_prior_v4=a.local_prior_v4)
     H.jsonout(dst/"manifest.json",m)
-    os.environ.update(AEGIS_V7_REGION_QUERY_V2="1",AEGIS_V7_NAME_CONTEXT_V2="0" if a.region_only else "1")
+    os.environ.update(AEGIS_V7_REGION_QUERY_V2="1",AEGIS_V7_NAME_CONTEXT_V2="0" if a.region_only else "1",
+        AEGIS_V7_LOCAL_PRIOR_V4="1" if a.local_prior_v4 else "0")
     a=SimpleNamespace(threads=4,batch=4)
     H.retrieve(a,dst);H.score(a,dst)
 if __name__=="__main__":main()
