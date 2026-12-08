@@ -345,7 +345,7 @@ async function loadMe(){
   if (me.must_change_password){ location.replace("/login"); return null; }  // 첫 비밀번호 변경 전
   staffCsrf = me.csrf;
   document.getElementById("adminLink").hidden = !me.can_manage_users;
-  const team = me.team_id || "팀 미지정";
+  const team = me.team_name || me.team_id || (me.role_code === "ADMIN" ? "관리자" : "팀 미지정");
   document.getElementById("me").textContent = `👤 ${me.login_id} · ${team}`;
   return me;
 }
