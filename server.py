@@ -276,6 +276,13 @@ const response=await originalFetch(input,options);if(typeof input==='string'&&in
     return HTMLResponse(html.replace('<head>', '<head>' + bootstrap, 1), headers={'Cache-Control': 'no-store'})
 
 
+# Existing team node-drain API (internal network only).
+IN_FLIGHT = {'active': 0, 'requests': 0}
+
+@app.get('/__node/active', include_in_schema=False)
+def node_active():
+    return {**IN_FLIGHT, 'data_version': config.DATA_VERSION}
+
 @app.middleware('http')
 async def business_headers(request, call_next):
     import psycopg
@@ -285,10 +292,16 @@ async def business_headers(request, call_next):
         return JSONResponse({'detail':'V7 인물 사전은 기존 V6 인물 판정 API로 수정하지 않습니다.'},status_code=409)
     if V7_REBUILD_REVIEW and not V7_REBUILD_E2E and request.method not in ('GET','HEAD') and request.url.path not in ('/api/login','/api/logout','/api/v7-review/approve','/api/v7-review/batch','/api/chat'):
         return JSONResponse({'detail':'5546 리뷰 검증 모드에서는 다른 관리 변경을 실행하지 않습니다.'},status_code=403)
+    counted = not request.url.path.startswith('/__node/')
+    if counted:
+        IN_FLIGHT['active'] += 1
+        IN_FLIGHT['requests'] += 1
     try:
         response = await call_next(request)
     except (psycopg.Error, FileNotFoundError):
         response = JSONResponse({'detail': 'DB 또는 업무 계정 설정을 확인하세요.'}, status_code=503)
+    finally:
+        if counted:IN_FLIGHT['active'] -= 1
     if request.url.path.startswith('/api/') or request.url.path in ('/admin', '/login', '/start', '/chat', '/simple', '/v7-review'):
         response.headers['X-RAG-Data-Version'] = config.DATA_VERSION   # 분산기 모니터링이 서버별 데이터 버전을 기록
         response.headers['Cache-Control'] = 'no-store'

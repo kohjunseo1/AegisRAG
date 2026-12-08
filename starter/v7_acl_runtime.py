@@ -41,10 +41,11 @@ def eligible_scope(user):
     if (user.get("status")!="ACTIVE" or user.get("must_change_password")
             or user.get("verification_status")!="CONFIRMED"
             or user.get("team_active") is not True
-            or scope not in ("OWN","TEAM")):
+            or scope not in ("OWN","TEAM","ALL")):
         return None
     if not user.get("employee_id") or not user.get("team_id"):
         return None
+    if scope=="ALL":return ("ALL",None)
     return ("owner_employee_id",user["employee_id"]) if scope=="OWN" else ("team_id",user["team_id"])
 
 
@@ -67,6 +68,9 @@ def ready_scope(cur,user,team_allowed,*,synthetic_admin=False):
     criterion=eligible_scope(user)
     if not criterion or not team_allowed:return set()
     col,value=criterion
+    if col=="ALL":
+        cur.execute("SELECT document_id FROM rag.document_info WHERE metadata_status='CONFIRMED' AND privacy_status='READY' AND document_id=ANY(%s)",(sorted(team_allowed),))
+        return {r[0] for r in cur.fetchall()}
     # col comes exclusively from the two literals in eligible_scope().
     cur.execute("SELECT document_id FROM rag.document_info WHERE "
                 "metadata_status='CONFIRMED' AND privacy_status='READY' "

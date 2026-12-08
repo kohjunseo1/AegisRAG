@@ -199,6 +199,9 @@ def migrate(*, engine=None, check=False, config_path=None):
                                 verify_baseline(connection)
                                 command.stamp(cfg,'0001');current='0001'
                             log.info('버전 미등록 DB의 필수 구조 준비 및 버전 등록 완료')
+                    # Team 0008 is the ALL policy, not the experimental V7 schema.
+                    if current == "0008":
+                        verify_baseline(connection,"0008_contract.json")
                     if check and current != head:
                         raise RuntimeError("DB에 미적용 변경이 있습니다. 마이그레이션을 실행하세요.")
                     if not check:

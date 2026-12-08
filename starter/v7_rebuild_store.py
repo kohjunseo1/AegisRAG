@@ -76,7 +76,7 @@ def guard(cur):
     cur.execute("SELECT current_database(),current_user")
     need(cur.fetchone()==(DB,"migration_user"),"REBUILD_DB_TARGET")
     cur.execute("SELECT version_num FROM public.alembic_version")
-    need(cur.fetchall()==[("0008",)],"REBUILD_SCHEMA")
+    need(cur.fetchall()==[("0009",)],"REBUILD_SCHEMA")
 
 
 def empty(cur):
