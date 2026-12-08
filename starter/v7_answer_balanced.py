@@ -330,7 +330,7 @@ def validate(obj,payload,detector,*,number_diagnostics=None):
     from .v7_evidence_gate import LABELS
     alias_labels={a["alias"]:a["label"] for d in selected for a in d["attributes"]}
     alias_labels.update({a:"person" for d in selected for g in d["local_person_groups"] for a in g["mentions"]})
-    markers={a:f"[D999_{'P' if alias_labels[a]=='person' else 'V'}{i}]({LABELS[alias_labels[a]]})"
+    markers={a:f"[D999_{'P' if alias_labels[a]=='person' else 'V'}{i}]({'인물' if alias_labels[a]=='person' else LABELS[alias_labels[a]]})"
              for i,a in enumerate(sorted(eligible),1)}
     probe=A.ALIAS.sub(lambda m:markers[m.group()],answer)
     clean,reports=sanitize_again(probe,detector,max_passes=3)
@@ -490,6 +490,16 @@ def self_test():
     require(not cited_answer_aliases(sample,[dict(full,partial_condition=True)],p),"BALANCED_CITED_PROVISIONAL_DENIED")
     require(cited_answer_aliases("[[P1]] [[A1]] [[A9]]",[full],p)=={"[[P1]]","[[A1]]"},"BALANCED_CITED_SCOPE")
     require(cited_answer_aliases("[[P1]] [[P2]]",s["documents"],p)=={"[[P1]]"},"BALANCED_PROJECTED_ALIAS_ONLY")
+    class CleanDetector:
+        def detect(self,text):
+            require(not A.ALIAS.search(text) and "[D999_" not in text,"BALANCED_SCAN_ALIAS_LEAK")
+            return [],dict(review_events=[],unmapped_non_o_uncovered_tokens=0,status="READY_FOR_LOCAL_PSEUDONYMIZATION")
+    checked=validate(dict(kind="ANSWER",answer=sample,source_ids=["D1"]),dict(p,documents=[full]),CleanDetector())
+    require(checked["answer"]==sample and set(checked["answer_restore_aliases"])==expected
+            and not checked["suppress_answer_restore"],"BALANCED_CITED_FIELDS_FULL_VALIDATION")
+    # A source-local name does not need a title, nor to be the query target.
+    require("[[P2]]" in checked["answer"] and "[[A1]]" in checked["answer"],"BALANCED_CITED_CONTACT_NAME")
+    emit("V7_BALANCED_CITED_RESTORE_SELF_TEST_PASS")
     require(numeric_atoms("1,200만 원")==numeric_atoms("1200만 원"),"BALANCED_NUM_TEST")
     require(numeric_atoms("2026년 01월 03일")==numeric_atoms("2026년 1월 3일"),"BALANCED_DATE_TEST")
     md=dict(d,text="업무 보고\n목적: 시스템 점검\n| 이름 | 상태 |\n| --- | --- |\n| [[P1]] | 승인 |\n| [[P2]] | 거절 |\n주요 내용: 후속 확인 요청 [[P3]]",

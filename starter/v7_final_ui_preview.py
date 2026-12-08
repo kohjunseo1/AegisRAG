@@ -658,6 +658,14 @@ def self_test():
     both={"person":"FULL","phone":"FULL"}
     require(set(restoration_plan(fixture,rp,restricted,bindings,both)[0])=={"[D1_P1]"},"RESTORE_ANSWER_ALIAS_ALLOWLIST")
     require(set(restoration_plan(fixture,rp,restricted,bindings,both,document_view=True)[0])=={"[D1_P1]","[D1_V1]"},"RESTORE_DOC_INDEPENDENT")
+    common=dict(o,answer_restore_aliases=["[[P1]]","[[A1]]"],suppress_answer_restore=False)
+    for policy in (both,{"person":"PARTIAL","phone":"PARTIAL"},{"person":"FULL","phone":"NONE"},{}):
+        release,_,_=restoration_plan(fixture,rp,common,bindings,policy)
+        doc_release,_,_=restoration_plan(fixture,rp,common,bindings,policy,document_view=True)
+        require(release==doc_release,"RESTORE_ANSWER_DOCUMENT_POLICY_PARITY")
+    require(restoration_plan(fixture,rp,common,bindings,both)[0]["[D1_V1]"]["value"]==an,"RESTORE_ANSWER_PHONE_FULL")
+    require(restoration_plan(fixture,rp,common,bindings,{"phone":"PARTIAL"})[0]["[D1_V1]"]["value"]=="010-****-5678","RESTORE_ANSWER_PHONE_PARTIAL")
+    emit("V7_ANSWER_DOCUMENT_ACL_PARITY_SELF_TEST_PASS")
     require(not restoration_plan(fixture,rp,dict(restricted,suppress_answer_restore=True),bindings,both)[0],"RESTORE_SUPPRESSION")
     vals,_,_=restoration_plan(fixture,rp,o,bindings,{"phone":"PARTIAL"})
     require(vals["[D1_V1]"]["level"]=="PARTIAL" and vals["[D1_V1]"]["value"]!=an,"RESTORE_PARTIAL")

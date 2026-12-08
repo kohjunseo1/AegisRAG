@@ -238,6 +238,14 @@ def self_test():
         try:aligned_span(source,off,valid,ab,review_boundary_alignment=enabled)
         except RuntimeError as e:require(str(e)=="F2_SPAN_COVERAGE","F2_REVIEW_REJECTION_CODE")
         else:raise RuntimeError("F2_REVIEW_INVALID_ALIGNMENT_ACCEPTED")
+    class SpaceSkippingTokenizer:
+        def __call__(self,texts,**kwargs):
+            return {"input_ids":[[1]+[10+i for i,c in enumerate(t) if not c.isspace()]+[2] for t in texts],
+                    "offset_mapping":[[(0,0)]+[(i,i+1) for i,c in enumerate(t) if not c.isspace()]+[(0,0)] for t in texts]}
+    reviewed=dict(text="abc  def ",rows=[row(0,[([0,3],[4,9])])])
+    prepared,_=prepare_new([reviewed],SpaceSkippingTokenizer(),saved,12,review_boundary_alignment=True)
+    require(prepared[0]["p"]==[[1,4]] and prepared[0]["v"]==[[4,7]]
+            and reviewed["rows"][0]["pairs"][0]["v"]==[4,9],"F2_REVIEW_PREPARE_EDGE_SPAN")
     emit("V7_F2_REVIEW_ALIGNMENT_SELF_TEST_PASS")
     emit("V7_F2_WINDOW_SELF_TEST_PASS")
 
