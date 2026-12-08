@@ -435,6 +435,7 @@ def query_packet(text,rt):
     payload=A.graph_payload(payload,mentions,attrs,registry,decision,qmeta)
     # Counts only: the locally validated region keys never leave the process.
     payload["query_region_condition_count"]=len(regs)
+    payload["competing_groups"]=decision["competing_groups"]
     phase("evidence_and_payload")
     # Reuse identical scores for offline selection/ranking ablations only.
     ab={}

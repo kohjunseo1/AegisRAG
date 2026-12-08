@@ -457,15 +457,24 @@ def chat(request,text,conversation_id=None):
                 response=old.empty("SOCIAL")
                 response.update(answer=greeting,conversation_mode="SOCIAL",restore_status="PREVIEW_DISABLED",answer_diagnostics=dict(policy=v2.POLICY,route="SOCIAL",provider_attempts=[],retrieval_candidates=0))
                 return response
-        mode,effective,prior,topic_number=resolve_topic(text,memory,tuple(rt["corpus"].names))
+        dialogue_v2=balanced and os.getenv("AEGIS_V7_DIALOGUE_V2")=="1"
+        comparison=None;comparison_payload=None
+        if dialogue_v2:
+            from .v7_dialogue_v2 import comparison_request,build_comparison
+            comparison=comparison_request(text,memory)
+        if comparison is not None:
+            comparison_payload=build_comparison(memory,comparison,state["allowed"]) if comparison else None
+            mode,effective,prior,topic_number="COMBINE" if comparison_payload else "COMBINE_UNAVAILABLE",text,None,None
+        else:mode,effective,prior,topic_number=resolve_topic(text,memory,tuple(rt["corpus"].names))
         t=time.perf_counter()
-        if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE","CLARIFY_RESTATE"):
+        if mode in ("PRIVATE_DETAIL","NO_CONTEXT","UNSUPPORTED_REFERENCE","CLARIFY_RESTATE","COMBINE_UNAVAILABLE"):
             from .v7_conversation import private_detail_kind
             kind=private_detail_kind(effective)
             permitted=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1" and state["levels"].get(kind,"NONE") in ("PARTIAL","FULL")
             privacy_msg=("후속 질문만으로 개인정보의 소유 관계를 확정하기 어렵습니다. 앞서 조회한 문서에서 확인해 주세요." if permitted else "현재 계정 또는 조회 모드에서는 요청하신 개인정보를 제공할 수 없습니다.")
             msg={"PRIVATE_DETAIL":privacy_msg,
                  "NO_CONTEXT":"어떤 고객 또는 업무에 대한 질문인지 먼저 알려주세요.",
+                 "COMBINE_UNAVAILABLE":"비교할 조회 기록이 없거나 안전한 비교 범위를 초과했습니다. 서로 다른 조회 기록 두세 건을 먼저 확인한 뒤 다시 비교해 주세요.",
                  "UNSUPPORTED_REFERENCE":"어떤 기록을 말씀하시는지 확인할 수 있도록 대상과 궁금한 내용을 조금 더 구체적으로 알려주세요.",
                  "CLARIFY_RESTATE":"조회할 대상과 업무 또는 문서 유형을 포함해 질문을 조금 더 구체적으로 다시 알려주세요."}[mode]
             response=old.empty("CLARIFY_CONTEXT")
@@ -475,7 +484,10 @@ def chat(request,text,conversation_id=None):
             if mode=="NO_CONTEXT" and not TOPIC_REF.fullmatch(text) and (DETAIL.fullmatch(text) or ROLE_DETAIL.fullmatch(text)):
                 remember_turn(key,dict(clarification=True,base=text,depth=0,access_state=state),new_topic=True,access_state=state)
             return response
-        if mode=="DETAIL":
+        if mode=="COMBINE":
+            payload,aliases=comparison_payload
+            diag=dict(route="PRIOR_DISPLAYED_COMPARISON",ce_pairs=0)
+        elif mode=="DETAIL":
             payload=dict(prior["payload"])
             payload["documents"]=[d for d in payload["documents"] if d["document_id"] in prior["sources"]]
             require(bool(payload["documents"]),"FINAL_TURN_SOURCE_SCOPE")
@@ -485,6 +497,9 @@ def chat(request,text,conversation_id=None):
             diag=dict(route="PRIOR_DISPLAYED_EVIDENCE",ce_pairs=0)
         else:
             payload,aliases,diag=live.query_packet(effective,rt)
+            if dialogue_v2 and mode=="REFINE_CONDITIONS" and payload["identity_state"]=="AMBIGUOUS_OR_PENDING_NAME":
+                # This is a record-scoped answer, not a global identity upgrade.
+                payload["record_scope"]=True
         retrieval=time.perf_counter()-t
         provider_trace=[]
         def measured_call(p,*,review_draft=None):
@@ -535,7 +550,7 @@ def chat(request,text,conversation_id=None):
         response["conversation_mode"]=mode
         # Local synthetic evaluation metadata; never include raw provider text.
         response["answer_diagnostics"]=dict(policy=v2.POLICY if v2_enabled else "baseline",verification_enabled=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1"),repair_only=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1" and os.getenv("AEGIS_V7_ANSWER_REPAIR_ONLY")=="1"),evidence_lines=out.get("evidence_lines",[]),model_shape=out.get("model_shape",{}),output_redacted=out.get("output_redacted",False),output_scan_reports=out.get("output_scan_reports",[]),retrieval_ids=retrieval_ids,route=diag["route"],identity_state=payload["identity_state"],
-            reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),
+            reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),competing_groups=payload.get("competing_groups"),record_scope=bool(payload.get("record_scope")),comparison_topics=comparison if mode=="COMBINE" else None,
             retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False)
         # Store only masked evidence for ordinary turns. Raw base exists in RAM
         # for a pending partial-name repair only; never sent or logged as-is.
@@ -545,7 +560,11 @@ def chat(request,text,conversation_id=None):
             depth=(prior.get("depth",0)+1) if mode=="REFINE_CONDITIONS" and prior else 0
             remember_turn(key,dict(clarification=True,base=effective,depth=depth,access_state=state),
                 new_topic=mode=="NEW_TOPIC",access_state=state)
-        elif out["display_source_ids"] and payload["identity_state"] not in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") and not any(d["partial_condition"] for d in payload["documents"] if d["document_id"] in out["display_source_ids"]):
+        elif mode=="COMBINE":
+            # A comparison does not become a new identity topic or overwrite
+            # either original archive. Subsequent references remain explicit.
+            pass
+        elif out["display_source_ids"] and (payload["identity_state"] not in ("AMBIGUOUS_OR_PENDING_NAME","AMBIGUOUS_OR_UNOWNED_ANCHOR","MULTI_SUBJECT","DEFERRED") or (dialogue_v2 and payload.get("record_scope") and len(out["display_source_ids"])==1)) and not any(d["partial_condition"] for d in payload["documents"] if d["document_id"] in out["display_source_ids"]):
             original=prior["payload"] if mode=="DETAIL" else payload
             # Keep the original topic's displayed evidence scope across DETAIL.
             # A four-document extract or a single-date reply must not permanently
