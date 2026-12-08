@@ -20,7 +20,8 @@ from .v7_acl_runtime import target_guard
 from .v7_ingestion_stage import POLICY
 from . import v7_reer_bridge as J
 
-ROOT=J.AUDIT/"e2e_runtime"/"supplemental_sources"
+from . import config
+ROOT=(J.AUDIT/"team_stage_v1" if config.V7_TEAM_STAGING else J.AUDIT/"e2e_runtime")/"supplemental_sources"
 
 
 def table_exists(cur):

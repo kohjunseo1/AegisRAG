@@ -630,7 +630,13 @@ def prepare():
     """최초 실행 전 유지보수 계정으로 DB 접속 계정만 준비합니다. 웹 요청에서는 호출하지 않습니다."""
     from dotenv import dotenv_values
     from psycopg import sql
-    env = dotenv_values(ROOT / '.env')
+    if config.V7_TEAM_STAGING:
+        from .v7_acl_runtime import target_guard
+        target_guard()
+        expected = Path.home() / "aegis_private_audit/team_stage_v1/auth_state"
+        if state_dir() != expected.resolve():
+            raise RuntimeError("TEAM_STAGE_AUTH_STATE_GUARD")
+    env = dotenv_values(config.ENV_PATH)
     prepare_private_dir()
     path = state_dir() / 'business-runtime.json'
     settings = read_private(path.name) if path.exists() else {'password': secrets.token_urlsafe(32), 'signing_key': secrets.token_hex(32)}

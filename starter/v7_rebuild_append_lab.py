@@ -193,7 +193,7 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
         if precomputed is None:
             from . import config
             from .v7_f2_inference import score_checked, inference
-            if edocs and config.V7_HOLDOUT2:
+            if edocs and (config.V7_HOLDOUT2 or config.V7_TEAM_STAGING):
                 # Score all complete owner-candidate rows. Never fabricate
                 # probabilities for attributes with unavailable competitors.
                 ld=dict(documents=0,windows=0,unscored_pairs=[])
