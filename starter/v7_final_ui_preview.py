@@ -560,6 +560,15 @@ def chat(request,text,conversation_id=None):
             if dialogue_v2 and mode=="REFINE_CONDITIONS" and payload["identity_state"]=="AMBIGUOUS_OR_PENDING_NAME":
                 # This is a record-scoped answer, not a global identity upgrade.
                 payload["record_scope"]=True
+                diag["record_scope_reason"]="FOLLOWUP_CONDITIONS"
+            elif dialogue_v2 and mode=="NEW_TOPIC" and payload["identity_state"]=="AMBIGUOUS_OR_PENDING_NAME":
+                from .v7_record_scope import dated_record_scope
+                subjects={n for _,_,n in known_subject_spans(effective,tuple(rt["corpus"].names))}
+                narrowed=dated_record_scope(payload,subjects,rt["corpus"],rt["allowed"],
+                    record_allowed=v2.record_scoped_display_allowed,project_documents=v2.project_documents)
+                if narrowed is not None:
+                    payload=narrowed
+                    diag["record_scope_reason"]="EXACT_VISIBLE_DATE"
         retrieval=time.perf_counter()-t
         provider_trace=[]
         def measured_call(p,*,review_draft=None):
@@ -618,7 +627,7 @@ def chat(request,text,conversation_id=None):
         response["conversation_mode"]=mode
         # Local synthetic evaluation metadata; never include raw provider text.
         response["answer_diagnostics"]=dict(policy=v2.POLICY if v2_enabled else "baseline",verification_enabled=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1"),repair_only=bool(balanced and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1" and os.getenv("AEGIS_V7_ANSWER_REPAIR_ONLY")=="1"),evidence_lines=out.get("evidence_lines",[]),model_shape=out.get("model_shape",{}),output_redacted=out.get("output_redacted",False),output_scan_reports=out.get("output_scan_reports",[]),retrieval_ids=retrieval_ids,route=diag["route"],identity_state=payload["identity_state"],
-            reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),competing_groups=payload.get("competing_groups"),record_scope=bool(payload.get("record_scope")),comparison_topics=comparison if mode=="COMBINE" else None,
+            reason=out.get("reason"),provider_attempts=provider_trace,ce_pairs=diag.get("ce_pairs",0),competing_groups=payload.get("competing_groups"),record_scope=bool(payload.get("record_scope")),record_scope_reason=diag.get("record_scope_reason"),comparison_topics=comparison if mode=="COMBINE" else None,
             retrieval_candidates=diag.get("candidate_count"),source_entailment_verified=False,
             relevance_signals=diag.get("relevance_signals",{}),relevance_rejected=diag.get("relevance_rejected",False),
             query_gate_reason=diag.get("query_gate_reason"),query_gate_detail=diag.get("query_gate_detail"),
@@ -781,6 +790,32 @@ def self_test():
                    dict(refined,documents=[dict(record_doc,matching_occurrences=[])])):
         require(not restoration_plan(card_rt,denied,card_out,card_bindings,{"card":"FULL"},admin_full=True)[0],"RESTORE_REFINED_DENY")
     emit("V7_REFINED_RECORD_ACL_SELF_TEST_PASS")
+    from .v7_record_scope import dated_record_scope
+    from . import v7_answer_balanced as record_validator
+    dated_doc=dict(document_id="D",text="[[P1]] 업무 처리 완료\n날짜: 2025.03.07",
+        partial_condition=False,attributes=[],
+        matching_occurrences=[dict(query_alias="[[Q1]]",occurrence="[[P1]]",match="EXACT_NAME_TOKEN",line_number=1,group="G1")],
+        local_person_groups=[dict(group="G1",mentions=["[[P1]]"])])
+    dated_payload=dict(question="[[Q1]] 2025년 3월 7일 처리 결과",identity_state="AMBIGUOUS_OR_PENDING_NAME",
+        query_placeholders=[dict(alias="[[Q1]]",label="person")],documents=[dated_doc])
+    corpus=SimpleNamespace(names={"가상민":{"D","E"}},text={"D":"날짜: 2025.03.07","E":"날짜: 2025-03-08"})
+    def dated(p=dated_payload,c=corpus,allowed=("D","E"),subjects=("가상민",)):
+        return dated_record_scope(p,subjects,c,allowed,record_allowed=record_validator.record_scoped_display_allowed,
+            project_documents=record_validator.project_documents)
+    selected=dated()
+    require(selected is not None and selected["record_scope"] and selected["identity_state"]==dated_payload["identity_state"]
+        and not dated_payload.get("record_scope"),"DATED_RECORD_SCOPE_POSITIVE")
+    for q in ("2025년 3월 8일","2025년 2월 30일","2025년 3월 7일과 2025년 3월 8일","2025년 3월"):
+        require(dated(dict(dated_payload,question=q)) is None,"DATED_RECORD_DATE_DENIED")
+    collision=SimpleNamespace(names=corpus.names,text=dict(corpus.text,E="2025/03/07"))
+    require(dated(c=collision) is None and dated(c=collision,allowed=("D",)) is not None,"DATED_RECORD_ACL_COLLISION")
+    require(dated(allowed=("E",)) is None and dated(subjects=()) is None,"DATED_RECORD_SCOPE_DENIED")
+    for bad in (dict(dated_payload,documents=[]),dict(dated_payload,identity_state="MULTI_SUBJECT"),
+                dict(dated_payload,documents=[dict(dated_doc,partial_condition=True)]),
+                dict(dated_payload,documents=[dict(dated_doc,matching_occurrences=[])]),
+                dict(dated_payload,documents=[dict(dated_doc,text="[[P1]] 업무 처리 완료")])):
+        require(dated(bad) is None,"DATED_RECORD_EVIDENCE_DENIED")
+    emit("V7_DATED_RECORD_SCOPE_SELF_TEST_PASS")
     phone_doc=dict(record_doc,text="[[P1]] 연락처 [[A1]]",
         local_person_groups=[dict(group="G1",mentions=["[[P1]]"],state="ER_HYPOTHESIS")],
         attributes=[dict(alias="[[A1]]",label="phone_number",owner_mentions=["[[P1]]"],ownership="LOCAL_HYPOTHESIS")])
