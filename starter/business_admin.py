@@ -69,7 +69,7 @@ def current(request, conn, *, manager=False, changing=False):
         raise HTTPException(401, '현재 데이터베이스에서 다시 로그인해 주세요.')
     user = conn.execute(f'''SELECT {USER_COLS},COALESCE(p.search_scope,'NONE') AS search_scope,COALESCE(p.can_restore,false) AS can_restore,r.can_manage_users,
         p.restore_person,p.restore_phone,p.restore_email,p.restore_address,p.restore_rrn,p.restore_account,p.restore_card,
-        e.team_id,e.position_code,e.verification_status,t.is_active AS team_active
+        e.team_id,e.position_code,e.verification_status,t.team_name,t.is_active AS team_active
         FROM auth.user_info u JOIN auth.role_info r USING(role_code)
         LEFT JOIN auth.employee_info e USING(employee_id)
         LEFT JOIN auth.team_info t USING(team_id)
@@ -163,9 +163,9 @@ def me(request: Request):
             from .v7_acl_runtime import synthetic_admin_enabled
             synthetic_admin_preview=bool(request.client and request.client.host in ("127.0.0.1","::1") and synthetic_admin_enabled(user))
         return {'synthetic_admin_preview':synthetic_admin_preview, 'login_id': user['login_id'], 'csrf': payload['csrf'], 'must_change_password': user['must_change_password'],
-            'can_manage_users': user['can_manage_users'], 'role_code': user['role_code'], 'team_id': user['team_id'], 'position_code': user['position_code'],
+            'can_manage_users': user['can_manage_users'], 'role_code': user['role_code'], 'team_id': user['team_id'], 'team_name': user['team_name'], 'position_code': user['position_code'],
             'search_scope': user['search_scope'], 'can_restore': user['can_restore'], 'restore': restore_of(user),
-            'can_review_persons': bool(user['can_manage_users'] and user['can_review_persons'])}
+            'can_review_persons': bool(not config.V7_REBUILD_E2E and user['can_manage_users'] and user['can_review_persons'])}
 
 
 @router.post('/api/password')
