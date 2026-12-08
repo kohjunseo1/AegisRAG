@@ -52,6 +52,8 @@ def preload():
         batch=8,allow_download=False)
     if config.V7_HOLDOUT2:
         a.documents=J.HOME/"aegis_private_audit"/"holdout2"/("improved_v1" if config.V7_HOLDOUT2_FINAL else "baseline_v2")/"holdout2_public.jsonl"
+    from .v7_team_paths import configure_paths
+    configure_paths(a,relation=True)
     require(1<=a.threads<=8,"APPEND_ARGS")
     os.umask(0o077)
     os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",HF_HUB_DISABLE_TELEMETRY="1",

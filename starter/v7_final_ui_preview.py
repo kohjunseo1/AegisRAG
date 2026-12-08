@@ -190,7 +190,6 @@ def preload():
     if config.V7_HOLDOUT2:
         h2run="improved_v1" if config.V7_HOLDOUT2_FINAL else "baseline_v2"
         a.documents=Path.home()/"aegis_private_audit"/"holdout2"/h2run/"holdout2_public.jsonl"
-        require(a.documents.is_file(),"H2_UI_SOURCE_MISSING")
         require(os.getenv("AEGIS_V7_AUTO_REVIEW")!="1","H2_UI_NO_AUTO_REVIEW")
         if os.getenv("AEGIS_V7_HOLDOUT2_MANUAL_REVIEW")=="1":
             require(config.V7_HOLDOUT2_FINAL and os.getenv("AEGIS_V7_HOLDOUT2_SYNTHETIC_DEMO")=="1" and os.getenv("AEGIS_V7_REBUILD_REVIEW")=="1" and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1","H2_MANUAL_REVIEW_FLAGS")
@@ -198,6 +197,9 @@ def preload():
             require(config.V7_HOLDOUT2_FINAL and os.getenv("AEGIS_V7_HOLDOUT2_SYNTHETIC_DEMO")=="1","H2_EXPLICIT_SYNTHETIC_DEMO_REQUIRED")
         # Same authenticated ACL, source bindings, restoration logging and
         # masked provider packet checks as the existing 5546 preview.
+    from .v7_team_paths import configure_paths
+    configure_paths(a)
+    if config.V7_HOLDOUT2:require(a.documents.is_file(),"H2_UI_SOURCE_MISSING")
     rt=live.load_runtime(a)
     balanced=os.getenv("AEGIS_V7_ANSWER_BALANCED")=="1"
     v4_enabled=os.getenv("AEGIS_V7_ANSWER_V4")=="1"
