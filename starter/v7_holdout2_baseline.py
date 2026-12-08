@@ -83,8 +83,9 @@ def ingest(a,d):
     run_module(d,"starter.v7_rebuild_store",["--migrate"],"01_migrate.log")
     with S.connect(env) as con,con.cursor() as cur:
         cur.execute("SET TRANSACTION READ ONLY");S.empty(cur)
+    from .v7_relation_assets import RELATION_SOURCE, relation_payload
     common=["--documents",d/FILES[0],"--threads",a.threads,"--batch",a.batch]
-    run_module(d,"starter.v7_raw_ingestion",[*common,"--out",d/"candidate.json",
+    run_module(d,"starter.v7_raw_ingestion",[*common,"--source",RELATION_SOURCE,"--data",relation_payload(),"--out",d/"candidate.json",
         "--predictions",d/"detection_predictions.jsonl"],"02_ingestion.log")
     run_module(d,"starter.v7_rebuild_store",[*common,"--candidate",d/"candidate.json","--apply"],"03_store.log")
     run_module(d,"starter.v7_rebuild_store",[*common,"--candidate",d/"candidate.json","--check"],"04_readback.log")

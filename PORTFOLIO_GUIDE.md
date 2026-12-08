@@ -59,3 +59,13 @@ This checks tracked Python imports and prints Git worktree status and ignored cl
 ## Next validation
 
 Use the original final Q&A v3 document locally after team integration preparation is reviewed. Verify actual responses, citations and display modes on main; do not assume exact LLM wording is deterministic. Fresh installation, seven-category E2E, H1/H2 combined ingestion and deployment are not release-complete.
+
+## Packaged relation source (supersedes earlier Downloads instructions)
+
+- The 31 exact verified Python files are now in `vendor/relation_v7`. No source code needs to be installed in Downloads.
+- A full Git clone must retain pins `6dd90395376f70bac187912be183c285661ed541` (seven tools; retained experiment/team-v7-integration branch) and `693bc3190ebbbb7f156a986848628afa80c8aba2` (ownership code). The current bridge reads the Git objects from this checkout first; the asset check fails before server startup if they are missing. Do not use shallow clones or delete the only ref to a pinned commit.
+- Team4 code remains a private reproducible cache of two exact Git-pinned files from BBuSang/likelion-AI-4team at `5c0eb19126a39296a6d41d6ea951904f7e7f3f47`. Do not publish third-party source without authorization.
+- Set `AEGIS_V7_RELATION_PAYLOAD` for the private, hash-checked training payload if needed. Model/checkpoint/DB setup is unchanged.
+- Use `python -m starter.v7_relation_entry raw-ingestion ...` and `python -m starter.v7_relation_entry bridge ...` rather than the original byte-frozen module defaults. The original CLI implementations still exist for historical compatibility; their explicit source/data args are supplied by the wrapper.
+- `bash scripts/portfolio.sh check` verifies exact engine bytes except the locked packaging-only patch. The signed bridge and raw ingestion source are unchanged. `python -m starter.v7_relation_assets verify-db` with the existing H2 final flags verifies GB and sealed F2 metadata without writes or inference.
+- Removing external experiment directories is a separate step after actual runtime checks and preservation of non-Python assets. This is not a fresh-install or production release certification.

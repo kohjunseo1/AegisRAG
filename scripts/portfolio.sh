@@ -5,11 +5,8 @@ cd "$(dirname "$0")/.."
 BASELINE="1db8944217b55547d1a357d0bc8d286965072d41"
 
 verify_engine() {
-  if ! git diff --quiet "$BASELINE" -- starter/ server.py web/ server_admin/ migrations/ init/ models/v7_model_release.json requirements.txt scripts/run_v7_portfolio_demo.sh docker-compose.v7-holdout2-final.yml; then
-    echo "Frozen engine differs from validated baseline; inspect local changes before replay." >&2
-    exit 1
-  fi
-  echo "PORTFOLIO_FROZEN_ENGINE_MATCH"
+  python scripts/verify_relation_packaging.py
+  python -m starter.v7_relation_assets verify
 }
 case "${1:-help}" in
   check)

@@ -22,6 +22,7 @@ from .s2_pseudonymizer import make_hmac_token
 from .v7_retrieval_final_v3 import Registry,plain
 from .v7_gb_store import DEFAULT_ARTIFACT
 from . import v7_reer_bridge as J
+from .v7_relation_assets import RELATION_SOURCE, relation_payload
 
 def verify_source(d):
     m=json.loads((d/"manifest.json").read_text())
@@ -168,7 +169,7 @@ def main():
         TOKENIZERS_PARALLELISM="false",PII_SPANS_CACHE="",PII_SPANS_FALLBACK="0",PII_SPANS_FILTER="0",PII_NUM_THREADS=str(a.threads))
     env=target_guard();key=bytes.fromhex(env["HMAC_KEY"])
     origin=H.ROOT/"baseline_v2";d=H.ROOT/"improved_v1"
-    a.source=J.HOME/"Downloads/a187_finish";a.data=None
+    a.source=RELATION_SOURCE;a.data=relation_payload()
     a.checkpoint=J.AUDIT/"epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123"
     a.cache=J.AUDIT/"epr17/epr18c3_cpu_scores";a.root=J.AUDIT/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47"
     a.gb_artifact=DEFAULT_ARTIFACT;a.model_dir=None;a.allow_download=False

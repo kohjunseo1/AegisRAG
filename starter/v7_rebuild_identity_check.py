@@ -10,6 +10,7 @@ from pathlib import Path
 import tempfile
 import time
 from . import v7_reer_bridge as J
+from .v7_relation_assets import RELATION_SOURCE, relation_payload
 from .v7_acl_runtime import target_guard
 from .v7_rebuild_store import connect,guard
 from .v7_rebuild_review_ui import state
@@ -30,8 +31,8 @@ def main():
     p.add_argument("--f2-parity",action="store_true",help="Compare frozen legacy and inference-only F2 on identical new inputs")
     p.add_argument("--inspect-f2",action="store_true",help="Print local inference function source only, no data or database access")
     p.add_argument("--documents",type=Path,default=J.HOME/"AegisRAG/step2_privacy_rag/local_eval/holdout_labeled.jsonl")
-    p.add_argument("--source",type=Path,default=J.HOME/"Downloads/a187_finish")
-    p.add_argument("--data",type=Path)
+    p.add_argument("--source",type=Path,default=RELATION_SOURCE)
+    p.add_argument("--data",type=Path,default=relation_payload())
     p.add_argument("--checkpoint",type=Path,default=J.AUDIT/"epr17/checkpoints/epr16f_compound_v1/F2_rank32_ffn/B1_seed9123")
     p.add_argument("--cache",type=Path,default=J.AUDIT/"epr17/epr18c3_cpu_scores")
     p.add_argument("--root",type=Path,default=J.AUDIT/"external_datasets/team4/5c0eb19126a39296a6d41d6ea951904f7e7f3f47")
