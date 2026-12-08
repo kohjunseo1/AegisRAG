@@ -323,10 +323,20 @@ def query_packet(text,rt):
     final_v5=os.getenv("AEGIS_V7_RETRIEVAL_V5")=="1"
     semantic_v6=os.getenv("AEGIS_V7_SEMANTIC_V6")=="1"
     semantic_options={}
+    evidence_v7=os.getenv("AEGIS_V7_EVIDENCE_V7")=="1"
+    local_scores={};evidence_v7_pruned=0
     semantic_only=route=="semantic" and not any(expected) and not (manifest or names or regs)
     phase("candidate_generation")
     if use_passage:
         ps,views=best_passages(passage_scores,passages,indices,names)
+        # Independent target-local score for a single known name. Keep the
+        # original document/passsage scores and use this only as a rank hint.
+        if evidence_v7 and route=="name" and len(names)==1 and not req and not rs:
+            for d in dids:
+                ix=[i for i in indices[d] if any(n==v or suffix(v,n) for n in names for v in passages[i][1])]
+                if ix:
+                    i=max(ix,key=lambda j:(float(passage_scores[j]),-j))
+                    local_scores[d]=float(passage_scores[i]);views[d]=passages[i][0]
         # Experimental reranking only, not identity resolution. For ambiguous
         # exact names, score the best passage containing that name rather than
         # a semantically similar passage belonging to another person.
@@ -346,7 +356,8 @@ def query_packet(text,rt):
         prior=registry_ranks(combined,sem2,person_docs,req,ns,rs,exact)[0]
         if os.getenv("AEGIS_V7_LOCAL_PRIOR_V4")=="1" and route=="name" and len(names)==1 and not req and not rs:
             from .v7_retrieval_local_prior import local_prior
-            prior,k,local_prior_applied=local_prior(prior,cond,expected,ds,ps,kl,k)
+            prior,k,local_prior_applied=local_prior(prior,cond,expected,ds,
+                {d:local_scores.get(d,ps[d]) for d in ps} if evidence_v7 else ps,kl,k)
         prefix=focused_prefix(prior,cond,k)
         if len(prefix)>=2:
             ce_start=time.perf_counter();logits=dict(zip(prefix,ce.score([(qp_,views[d]) for d in prefix])));ce_seconds=time.perf_counter()-ce_start
@@ -369,7 +380,10 @@ def query_packet(text,rt):
             query_placeholders=[],documents=[]),set(),dict(route=route,candidate_count=0,reserve_count=0,
             ce_pairs=ce.pairs-n,phase_seconds=timings,ranked_ids=[],selected_ids=[],
             relevance_signals=signals,relevance_rejected=True)
-    if final_v5 and not semantic_v6 and route=="semantic" and not signals["condition_present"]:
+    if evidence_v7 and semantic_only and not signals["condition_present"] and result:
+        from .v7_evidence_selection_v7 import semantic_rank
+        result=semantic_rank(result,dr,kr,prefix,logits,ds)
+    elif final_v5 and not semantic_v6 and route=="semantic" and not signals["condition_present"]:
         from .v7_retrieval_final_v5 import semantic_tail
         result=semantic_tail(result,dr,kr)
     chosen,prov=provisional_selection(result,ds,cond,expected,route)
@@ -379,11 +393,16 @@ def query_packet(text,rt):
 
     rescue=None
     if use_passage:chosen,rescue=rescue_top1(result,chosen,cond,expected,ps,prov)
+    if evidence_v7 and route=="name" and local_scores:
+        from .v7_evidence_selection_v7 import name_prune
+        old_count=len(chosen)
+        chosen=name_prune(chosen,ds,local_scores,logits,prov,rescue,cond,expected)
+        evidence_v7_pruned=old_count-len(chosen)
     reserve=reserve_candidates(result,chosen,cond,expected,route)
     # Keep the existing V4 semantic evidence selection. Candidate expansion
     # happens AFTER selection, so it cannot worsen top-20 evidence or change
     # the HCX packet. Diagnostic discovery lists are not displayed/restored.
-    if semantic_v6 and semantic_only and not signals["condition_present"]:
+    if semantic_v6 and not evidence_v7 and semantic_only and not signals["condition_present"]:
         from .v7_semantic_discovery import semantic_discovery
         result,semantic_options=semantic_discovery(result,dr,kr,ds)
         require(all(set(v)<=allowed for v in semantic_options.values()),"SEMANTIC_ACL_SCOPE")
@@ -420,7 +439,7 @@ def query_packet(text,rt):
         ce=round(logits[d],6) if d in logits else None,selected=d in chosen) for d in result[:20]]
     return payload,aliases,dict(route=route,candidate_count=len(chosen),reserve_count=len(reserve),ce_pairs=ce.pairs-n,phase_seconds=timings,relevance_preview=relevance_preview,
         ranked_ids=list(result),selected_ids=list(chosen),relevance_signals=signals,
-        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab,query_gate_reason=dec.reason,local_prior_applied=local_prior_applied,semantic_options=semantic_options)
+        relevance_rejected=False,registry_state=state,ce_prefix=list(prefix),selection_ab=ab,query_gate_reason=dec.reason,local_prior_applied=local_prior_applied,semantic_options=semantic_options,evidence_v7_pruned=evidence_v7_pruned)
 
 def normalize_display(payload,out):
     # Source semantics remain separate. Never upgrade an excerpt to a verified
