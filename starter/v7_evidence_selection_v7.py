@@ -3,6 +3,14 @@ import math
 def require(ok,code):
     if not ok:raise RuntimeError(code)
 
+def topic_scores(document_scores,passage_scores):
+    """Aggregate two cosine views of the same authorized document set."""
+    require(set(document_scores)==set(passage_scores),"V7_TOPIC_SCORE_SCOPE")
+    require(all(math.isfinite(v) for v in document_scores.values()) and
+            all(math.isfinite(v) for v in passage_scores.values()),"V7_TOPIC_SCORE_FINITE")
+    return {d:max(v,passage_scores[d]) for d,v in document_scores.items()}
+
+
 def semantic_rank(prior,dr,kr,prefix,logits,ds,depth=60):
     """Keep the actually CE-scored head, rank the remainder by dense score.
     Both retrieval channels contribute candidates. Existing cutoff, gap and
@@ -46,5 +54,11 @@ def self_test():
     cond=lambda _: (0,0,1)
     require(name_prune(list("abcz"),d,d,ce,False,None,cond,(0,0,1))==list("abz"),"V7_NAME_PRUNE")
     require(name_prune(list("abcz"),d,d,ce,True,None,cond,(0,0,1))==list("abcz"),"V7_NAME_PROVISIONAL")
+    require(topic_scores({"a":.25,"b":.55},{"a":.73,"b":.30})=={"a":.73,"b":.55},"V7_TOPIC_PASSAGE_RECALL")
+    require(topic_scores({}, {})=={},"V7_TOPIC_EMPTY")
+    try:topic_scores({"a":.2},{"b":.9})
+    except RuntimeError as exc:require(str(exc)=="V7_TOPIC_SCORE_SCOPE","V7_TOPIC_SCOPE_ERROR")
+    else:raise RuntimeError("V7_TOPIC_SCOPE_ACCEPTED")
+    print("V7_TOPIC_PASSAGE_SELF_TEST_PASS",flush=True)
     print("V7_CAP_AWARE_EVIDENCE_SELF_TEST_PASS",flush=True)
 if __name__=="__main__":self_test()

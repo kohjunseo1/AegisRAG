@@ -26,6 +26,9 @@ def main():
                      seconds=seconds,route=d.get("route"),identity_state=d.get("identity_state"),
                      reason=d.get("reason"),candidate_count=d.get("retrieval_candidates"),
                      retrieval_ids=d.get("retrieval_ids"),display_source_ids=sorted(displayed(r)),
+                     relevance_signals=d.get("relevance_signals"),relevance_rejected=d.get("relevance_rejected"),
+                     query_gate_reason=d.get("query_gate_reason"),query_gate_detail=d.get("query_gate_detail"),
+                     selected_ids=d.get("selected_ids"),phase_seconds=d.get("phase_seconds"),
                      model_shape=d.get("model_shape"),provider_attempts=[dict(stage=x.get("stage"),ok=x.get("ok"),error=x.get("error"))
                           for x in d.get("provider_attempts",[])],raw_answer_logged=False)
             finally:
