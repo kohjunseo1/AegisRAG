@@ -570,7 +570,11 @@ def chat(request,text,conversation_id=None):
         if private_obj is not None:
             # The exact source alias still passes the normal masked-answer
             # validation and fresh audited ACL release; no provider call.
-            out=live.normalize_display(payload,v2.validate(private_obj,payload,rt["detector"]))
+            try:
+                out=live.normalize_display(payload,v2.validate(private_obj,payload,rt["detector"]))
+            except RuntimeError:
+                out=live.normalize_display(payload,v2.empty("NO_RELEVANT_EVIDENCE",
+                    "앞서 조회한 문서에서 요청하신 정보를 안전하게 확인하지 못했습니다.","PRIVATE_SOURCE_VALIDATION","NO_EVIDENCE"))
         elif balanced:
             reviewer=(lambda p,d:measured_call(p,review_draft=d)) if CALL is not None and os.getenv("AEGIS_V7_ANSWER_VERIFY")=="1" else None
             out=v2.run(payload,aliases,measured_call if CALL is not None else None,rt["detector"],review=reviewer,repair_only=os.getenv("AEGIS_V7_ANSWER_REPAIR_ONLY")=="1")

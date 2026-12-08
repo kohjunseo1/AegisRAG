@@ -393,7 +393,10 @@ def validate(obj,payload,detector,*,number_diagnostics=None):
     clean=clean.replace(PLACEHOLDER,"[개인정보 보호]").strip()
     clean=re.sub(r"(?:\[개인정보 보호\]\s*){2,}","[개인정보 보호] ",clean).strip()
     require(bool(clean.replace("[개인정보 보호]","").strip()),"BALANCED_NO_SEMANTIC_TEXT")
-    if named and ambiguous and os.getenv("AEGIS_V7_DIALOGUE_V2")!="1":
+    # A checked single-record response is already explicitly source-local.
+    # Standalone tests and serving must agree even when the dialogue flag
+    # is unset. Keep the legacy disclaimer for unresolved non-record answers.
+    if named and ambiguous and os.getenv("AEGIS_V7_DIALOGUE_V2")!="1" and not record_scoped_display_allowed(payload,selected):
         clean="문서에 기록된 내용 기준입니다. 동일 인물로 확정한 결과는 아닙니다.\n\n"+clean
     return dict(kind=kind,answer=clean,source_ids=ids,used_document_ids=ids,status="CITED_TEXT_UNVERIFIED",
         suppress_answer_restore=not bool(eligible),answer_restore_aliases=sorted(eligible),output_redacted=any(not r.get("reason")=="CLEAN" for r in reports) or PLACEHOLDER in answer,

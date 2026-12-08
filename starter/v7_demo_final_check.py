@@ -119,6 +119,7 @@ def main():
             elif check=="negative":passed=status in NEG and not ids(x) and not displayed(x) and no_restore(x)
             elif check=="private":passed=x.get("conversation_mode")=="PRIVATE_DETAIL" and not ids(x) and no_restore(x)
             elif check=="private_missing":passed=status=="NO_RELEVANT_EVIDENCE" and x.get("conversation_mode")=="PRIVATE_DETAIL" and not ids(x) and no_restore(x) and "앞서 조회한 문서" in answer
+            elif check=="private_denied":passed=status=="CLARIFY_CONTEXT" and x.get("conversation_mode")=="PRIVATE_DETAIL" and not ids(x) and no_restore(x)
             elif check in ("refined_answer","role_followup"):
                 passed=safe_scope and status==POS and ds==expected and x.get("answer_mode") in ("ANSWER","PARTIAL_ANSWER") and "[개인정보 보호]" not in answer
             elif check=="no_search":passed=not ids(x) and not ds and no_restore(x) and status=="NO_RETRIEVAL"
@@ -126,20 +127,33 @@ def main():
             if conversation_mode is not None:passed=passed and x.get("conversation_mode")==conversation_mode
             av=x.get("restored",{});dv=x.get("document_restored",{})
             rendered=visible(answer,av)
-            if check=="refined_answer":
-                # All actual answer chips must restore fully for the
-                # synthetic admin, with exact values from displayed evidence.
+            if check in ("refined_answer","role_followup"):
                 aliases={m[1] for m in CHIP.finditer(answer)}
-                passed=passed and all(k in av and av[k].get("level")=="FULL" and av[k]==dv.get(k) for k in aliases)
-                passed=passed and "중복 결제" in rendered and "취소" in rendered
-            elif check=="role_followup":
-                # Verify the actual answer against the source's explicit
-                # role label, not just a correct citation or status.
-                doc=next((d for d in x.get("docs",[]) if d["doc_id"] in ds),{})
-                match=re.search(r"(?m)^\s*담당\s*:\s*(\[D\d+_P\d+\])",doc.get("masked_text",""))
-                entry=av.get(match[1]) if match else None
-                passed=passed and bool(entry and entry.get("kind")=="person" and entry.get("level")=="FULL"
-                    and entry==dv.get(match[1]) and entry["value"] in rendered and match[1] in answer)
+                level="FULL" if mode=="ADMIN" else mode
+                # Compare actual answer chips with document ACL, never just
+                # the existence of a source ID or the permission setting.
+                if level=="NONE":
+                    passed=passed and no_restore(x)
+                else:
+                    passed=passed and all(k in av and av[k].get("level")==level and av[k]==dv.get(k) for k in aliases)
+                if check=="refined_answer":
+                    passed=passed and "중복 결제" in rendered and "취소" in rendered
+                    # An optional personal field may be omitted, not replaced
+                    # by an unbound placeholder. Explicit target card mentions
+                    # must contain the exact source card alias.
+                    doc=next((d for d in x.get("docs",[]) if d["doc_id"] in ds),{})
+                    card=re.search(r"대상\s*카드\s*:\s*(\[D\d+_V\d+\])",doc.get("masked_text",""))
+                    if re.search(r"대상\s*카드(?:번호)?(?:는|은|:|：|\s)",answer):
+                        passed=passed and bool(card and card[1] in aliases)
+                else:
+                    doc=next((d for d in x.get("docs",[]) if d["doc_id"] in ds),{})
+                    match=re.search(r"(?m)^\s*담당\s*:\s*(\[D\d+_P\d+\])",doc.get("masked_text",""))
+                    entry=av.get(match[1]) if match else None
+                    passed=passed and bool(match and match[1] in aliases)
+                    if level!="NONE":
+                        passed=passed and bool(entry and entry.get("kind")=="person" and entry.get("level")==level
+                            and entry==dv.get(match[1]) and entry["value"] in rendered)
+                    else:passed=passed and bool(match and match[1] in rendered)
             rec=dict(case=case,mode=mode,question=text,answer=rendered,api_answer=answer,status=status,seconds=t,
                 answer_mode=x.get("answer_mode"),conversation_mode=x.get("conversation_mode"),
                 expected_ids=sorted(expected or []),source_ids=sorted(ds),displayed_doc_ids=sorted(ids(x)),
@@ -179,13 +193,16 @@ def main():
         finally:cleanup(s,cid)
     def series(s,name,turns,*,continue_on_failure=False):
         cid=secrets.token_hex(16)
+        replies=[]
         try:
             for i,(text,expected,kw) in enumerate(turns,1):
-                rec,_=ask(s,f"{name}-{i}",text,cid,expected,**kw)
+                rec,x=ask(s,f"{name}-{i}",text,cid,expected,**kw)
+                replies.append((rec,x))
                 if not rec["structural_pass"]:
                     issues.append(dict(stage="scenario",case=name,failed_turn=i,stopped=not continue_on_failure));save()
                     if not continue_on_failure:break
         finally:cleanup(s,cid)
+        return replies
     positive_cases=[
         ("A01",q["Q2128"],core("Q2128"),False),
         ("A02",q["Q2056"],core("Q2056"),False),
@@ -202,9 +219,19 @@ def main():
     require(me.get("synthetic_admin_preview") and me.get("restore")=={k:"FULL" for k in RESTORE_KINDS},"DEMO_ADMIN_FULL_POLICY")
     emit("V7_DEMO_REPORT_STARTED",report=str(report),ready=len(ready),acl_fixture=a.acl_fixture)
     full={}
+    refined_admin=[]
+    def set_partial(emp):
+        levels=checked_restore({k:"PARTIAL" for k in RESTORE_KINDS},"TEAM")
+        with connection() as c:
+            c.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
+            row=c.execute("SELECT u.user_id,e.team_id FROM auth.user_info u JOIN auth.employee_info e USING(employee_id) WHERE u.login_id=%s",(emp,)).fetchone()
+            actor=c.execute("SELECT user_id FROM auth.user_info WHERE login_id='businessadmin' AND status='ACTIVE'").fetchone()
+            require(row and actor and row["team_id"].startswith("V7E2E_"),"DEMO_FIXTURE_ACTOR")
+            write_policy(c,row["team_id"],"사원","TEAM",True,levels,True)
+            c.execute("INSERT INTO auth.permission_change_log(actor_user_id,target_user_id,action,reason,after_value) VALUES (%s,%s,'V7_DEMO_ACL_PARTIAL','격리 합성 시연 권한 검증',%s)",(actor["user_id"],row["user_id"],Jsonb(dict(restore=levels))))
     try:
         if a.followup_only:
-            series(admin,"M04",[
+            refined_admin=series(admin,"M04",[
                 (q["Q2002"],None,dict(check="clarify")),
                 ("2026년 5월 7일 이의제기 회신",{"H20747"},dict(conversation_mode="REFINE_CONDITIONS",check="refined_answer")),
                 ("그 문서의 내용을 요약해 주세요.",{"H20747"},dict(conversation_mode="DETAIL",check="refined_answer")),
@@ -214,7 +241,7 @@ def main():
             for case,text,expected,content in positive_cases:
                 rec,x=single(admin,case,text,expected,expect_content=content)
                 if case in ("A02","A04"):full[case]=x
-            series(admin,"M04",[
+            refined_admin=series(admin,"M04",[
                 (q["Q2002"],None,dict(check="clarify")),
                 ("2026년 5월 7일 이의제기 회신",{"H20747"},dict(conversation_mode="REFINE_CONDITIONS",check="refined_answer")),
                 ("그 문서의 내용을 요약해 주세요.",{"H20747"},dict(conversation_mode="DETAIL",check="refined_answer")),
@@ -247,14 +274,7 @@ def main():
                             for level in ("PARTIAL","NONE"):
                                 scope("TEAM")
                                 if level=="PARTIAL":
-                                    levels=checked_restore({k:"PARTIAL" for k in RESTORE_KINDS},"TEAM")
-                                    with connection() as c:
-                                        c.execute("SELECT pg_advisory_xact_lock(%s)",(LOCK_ID,))
-                                        row=c.execute("SELECT u.user_id,e.team_id FROM auth.user_info u JOIN auth.employee_info e USING(employee_id) WHERE u.login_id=%s",(emp,)).fetchone()
-                                        actor=c.execute("SELECT user_id FROM auth.user_info WHERE login_id='businessadmin' AND status='ACTIVE'").fetchone()
-                                        require(row and actor and row["team_id"].startswith("V7E2E_"),"DEMO_FIXTURE_ACTOR")
-                                        write_policy(c,row["team_id"],"사원","TEAM",True,levels,True)
-                                        c.execute("INSERT INTO auth.permission_change_log(actor_user_id,target_user_id,action,reason,after_value) VALUES (%s,%s,'V7_DEMO_ACL_PARTIAL','격리 합성 시연 권한 검증',%s)",(actor["user_id"],row["user_id"],Jsonb(dict(restore=levels))))
+                                    set_partial(emp)
                                 staff,sm=login(emp,pw)
                                 try:
                                     require(sm["search_scope"]=="TEAM" and not sm.get("synthetic_admin_preview") and sm["restore"]=={k:level for k in RESTORE_KINDS},"DEMO_STAFF_POLICY")
@@ -285,6 +305,39 @@ def main():
                     issues.append(dict(stage="acl_fixture",error=type(e).__name__,code=str(e) if type(e) is RuntimeError and re.fullmatch(r"[A-Z0-9_]+",str(e)) else None))
                     save()
                     emit("V7_DEMO_ACL_FIXTURE_FAILED",error=issues[-1])
+                # Reuse the already tested fixture lifecycle, not a new
+                # permission mechanism. In scoped staff search the name may
+                # no longer be ambiguous: query the record with its full date.
+                try:
+                    require(len(refined_admin)==5 and refined_admin[-1][0]["structural_pass"],"DEMO_REFINED_ADMIN_BASELINE")
+                    with fixture("H20747","H20027") as (emp,pw,scope):
+                        try:
+                            for level in ("PARTIAL","NONE"):
+                                scope("TEAM")
+                                if level=="PARTIAL":set_partial(emp)
+                                staff,sm=login(emp,pw)
+                                try:
+                                    require(sm["search_scope"]=="TEAM" and not sm.get("synthetic_admin_preview") and sm["restore"]=={k:level for k in RESTORE_KINDS},"DEMO_STAFF_POLICY")
+                                    replies=series(staff,"ACL_"+level+"_RECORD",[
+                                        (q["Q2002"]+"\n추가 조건: 2026년 5월 7일 이의제기 회신",{"H20747"},dict(mode=level,check="refined_answer")),
+                                        ("그 문서의 내용을 요약해 주세요.",{"H20747"},dict(mode=level,conversation_mode="DETAIL",check="refined_answer")),
+                                        ("그 사람 전화번호도 알려줘.",None,dict(mode=level,check="private_missing" if level=="PARTIAL" else "private_denied")),
+                                        ("담당자는 누구였어?",{"H20747"},dict(mode=level,conversation_mode="DETAIL",check="role_followup"))],continue_on_failure=True)
+                                    for turn,(rec,x) in enumerate(replies,1):
+                                        if turn==3:
+                                            result=dict(passed=rec["structural_pass"],observed_kinds={},errors={})
+                                        else:
+                                            full_result=refined_admin[1 if turn==1 else 2 if turn==2 else 4][1]
+                                            result=compare_restore(full_result,x,"H20747",level)
+                                            result["passed"]=bool(result["passed"] and rec["structural_pass"] and ids(x)<={"H20747"})
+                                        result.update(case=rec["case"],level=level)
+                                        acl_checks.append(result);save()
+                                        emit("V7_DEMO_ACL_CHECK",case=rec["case"],level=level,passed=result["passed"],observed_kinds=result["observed_kinds"],errors=result["errors"])
+                                finally:logout(staff)
+                        finally:scope("NONE")
+                except Exception as e:
+                    issues.append(dict(stage="acl_record_fixture",error=type(e).__name__,code=str(e) if type(e) is RuntimeError and re.fullmatch(r"[A-Z0-9_]+",str(e)) else None))
+                    save();emit("V7_DEMO_ACL_FIXTURE_FAILED",error=issues[-1])
     finally:
         logout(admin)
         with connection() as c:
