@@ -165,7 +165,7 @@ def rehearse(a,key,S,Z,fit,base,rows,ready,records,extra,*,single=False,score_on
                 # Match the initial Holdout2 window policy. Do not persist
                 # an incomplete new relation row as ownership evidence.
                 ld=dict(documents=0,windows=0,unscored_pairs=[])
-                probs=inference(a,S,payload,edocs,long_diagnostics=ld)
+                probs=inference(a,S,payload,edocs,long_diagnostics=ld,review_boundary_alignment=True)
                 require(not ld["unscored_pairs"],"APPEND_F2_UNSCORED_PAIRS")
             else:
                 probs=score_checked(a,S,payload,edocs) if edocs else []
