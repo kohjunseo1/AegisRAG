@@ -325,7 +325,7 @@ async function ask(text){
     }
   } catch (e) {
     await say("어흥… 서버에 연결하지 못했어요. 터미널에서 uvicorn이 켜져 있는지 봐 주세요!", "sad");
-  } finally { if(window.V7_HISTORY_ENABLED){await historyAfterTurn();historyControls(false)} send.disabled = false; q.focus(); }
+  } finally { if(window.V7_HISTORY_ENABLED){await historyAfterTurn();historyControls(false)} send.disabled = false; q.focus({preventScroll:true}); }
 }
 
 document.getElementById("f").addEventListener("submit", e => { e.preventDefault(); ask(q.value); });

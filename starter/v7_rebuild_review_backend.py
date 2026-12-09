@@ -37,10 +37,20 @@ def preload(*,worker=False):
         require(config.V7_HOLDOUT2_FINAL and config.V7_REBUILD_E2E
             and os.getenv("AEGIS_V7_HOLDOUT2_SYNTHETIC_DEMO")=="1"
             and os.getenv("AEGIS_V7_AUTO_REVIEW")!="1","H2_MANUAL_REVIEW_FLAGS")
+    manual_stage=os.getenv("AEGIS_V7_TEAM_STAGE_MANUAL_REVIEW")=="1"
+    if manual_stage:
+        require(config.V7_TEAM_STAGING and config.V7_REBUILD_E2E
+            and not config.V7_HOLDOUT2 and not manual_h2
+            and os.getenv("AEGIS_V7_REVIEW_JOBS")=="1"
+            and os.getenv("AEGIS_V7_AUTO_REVIEW")!="1"
+            and os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1"
+            and os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1",
+            "TEAM_STAGE_MANUAL_REVIEW_FLAGS")
+        target_guard()
     read_only=config.V7_HOLDOUT2 and not manual_h2
     require(enabled() and os.getenv("AEGIS_V7_SYNTHETIC_UI")=="1"
             and os.getenv("AEGIS_V7_ADMIN_PREVIEW")=="1"
-            and (read_only or manual_h2 or os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),"REBUILD_REVIEW_FLAGS")
+            and (read_only or manual_h2 or manual_stage or os.getenv("AEGIS_V7_AUTO_REVIEW")=="1"),"REBUILD_REVIEW_FLAGS")
     native=config.V7_REBUILD_E2E
     require(native or (os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")!="1"
             and os.getenv("AEGIS_V7_FINAL_SEND_SYNTHETIC")!="1"),"REBUILD_REVIEW_EXTERNAL_GUARD")
@@ -123,7 +133,7 @@ def preload(*,worker=False):
     _CONTEXT=dict(a=a,env=env,key=key,raw=raw,detect=detect,approve=approve,batch=batch,cache=cache,read_only=read_only)
     emit("V7_REBUILD_REVIEW_PRELOAD",ner_seconds=round(time.perf_counter()-t,3),cache_capacity=128)
     emit("V7_REBUILD_EXISTING_REVIEW_READY",db=DB,port=PORT,existing_ui=True,existing_login=True,
-         review_only=True,read_only=read_only,manual_h2=manual_h2,db_writes=False)
+         review_only=True,read_only=read_only,manual_h2=manual_h2,manual_stage=manual_stage,db_writes=False)
 
 
 def context():

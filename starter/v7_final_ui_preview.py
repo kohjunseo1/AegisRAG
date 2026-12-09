@@ -264,7 +264,7 @@ def preload():
     old.LOCK=LOCK
     emit("V7_FINAL_UI_READY",documents=len(rt["ready"]),hcx=CALL is not None,
         db=config.DB_NAME,name_ce4=rt["name_k_override"]==4,relevance_gate=rt["relevance_gate"],
-        synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=not(os.getenv("AEGIS_V7_HOLDOUT2_MANUAL_REVIEW")=="1" or ((a.rebuild_db or os.getenv("AEGIS_V7_REVIEW_APPEND")=="1") and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1")),db_writes=False)
+        synthetic_admin_only=False,restore=os.getenv("AEGIS_V7_SYNTHETIC_RESTORE")=="1",multiturn=True,review_read_only=not(os.getenv("AEGIS_V7_HOLDOUT2_MANUAL_REVIEW")=="1" or (config.V7_TEAM_STAGING and os.getenv("AEGIS_V7_TEAM_STAGE_MANUAL_REVIEW")=="1") or ((a.rebuild_db or os.getenv("AEGIS_V7_REVIEW_APPEND")=="1") and os.getenv("AEGIS_V7_AUTO_REVIEW")=="1")),db_writes=False)
 
 def refresh_runtime():
     """Reload only committed READY additions; keep resident neural models.
