@@ -125,7 +125,7 @@ async function ask(text){
     row("bot", res.error ? esc(friendly(res.error)) : answerHtml(res));
   } catch (e) {
     t.remove(); row("bot", '<span class="muted">서버에 연결하지 못했습니다. uvicorn 실행 여부를 확인하세요.</span>');
-  } finally { if(window.V7_HISTORY_ENABLED){await historyAfterTurn();historyControls(false)} send.disabled = false; q.focus(); }
+  } finally { if(window.V7_HISTORY_ENABLED){await historyAfterTurn();historyControls(false)} send.disabled = false; q.focus({preventScroll:true}); }
 }
 document.getElementById("f").addEventListener("submit", e => { e.preventDefault(); ask(q.value); });
 const ex = document.getElementById("examples");

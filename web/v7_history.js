@@ -3,6 +3,19 @@ const HISTORY_KEY="aegis-v7-active-chat";
 let historyPanel=null,historyItems=null,historyStatus=null,historyBusy=false;
 const newConversationId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,"0")).join("");
 function rememberActive(){try{sessionStorage.setItem(HISTORY_KEY,conversationId)}catch{}}
+// Focus must not scroll a clipped ancestor when a long history is restored.
+function focusChatInput(){q.focus({preventScroll:true})}
+function bindAdminNavigation(me){
+  const link=document.getElementById("adminLink");
+  if(!link||!me?.can_manage_users)return;
+  // Independent of historyBusy, the selected conversation, and chat send state.
+  // The /admin route still authenticates and authorizes every request.
+  link.addEventListener("click",event=>{
+    if(event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+    event.preventDefault();
+    window.location.assign("/admin");
+  });
+}
 function historyElement(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 function historyNote(text){if(historyStatus)historyStatus.textContent=text}
 async function historyApi(path,method="GET"){
@@ -57,7 +70,7 @@ async function historyOpen(id,initial=false){
   }catch(e){
     conversationId=newConversationId();rememberActive();historyBlank();historyNote(e.message);
     try{await historyRefresh()}catch{}
-  }finally{historyBusy=false;send.disabled=false;historyControls(false);q.focus()}
+  }finally{historyBusy=false;send.disabled=false;historyControls(false);focusChatInput()}
 }
 async function historyAfterTurn(){
   if(!historyPanel)return;
@@ -65,6 +78,7 @@ async function historyAfterTurn(){
 }
 async function initHistory(me){
   if(!window.V7_HISTORY_ENABLED||!me)return;
+  bindAdminNavigation(me);
   const app=document.querySelector(".app");
   historyPanel=historyElement("aside",undefined,"chat-history");
   historyPanel.setAttribute("aria-label","대화 기록");
@@ -75,7 +89,7 @@ async function initHistory(me){
     if(send.disabled||historyBusy)return;
     conversationId=newConversationId();rememberActive();historyBlank();historyNote("");
     try{await historyRefresh()}catch(e){historyNote(e.message)}
-    q.focus();
+    focusChatInput();
   };
   head.append(add);historyItems=historyElement("div",undefined,"history-items");
   historyStatus=historyElement("div","","history-status");historyStatus.setAttribute("role","status");
@@ -94,4 +108,4 @@ async function initHistory(me){
     else{rememberActive();if(previous)historyNote("이전 대화가 만료되었거나 권한이 변경되었습니다.")}
   }catch(e){historyNote(e.message)}
 }
-const CSS=".app.history-on{display:grid;grid-template-columns:220px minmax(240px,340px) minmax(0,1fr);grid-template-rows:minmax(0,1fr)}.app.history-on:has(.history-main){max-width:1200px;grid-template-columns:220px minmax(0,1fr);gap:16px}.history-main{min-width:0;min-height:0;display:flex;flex-direction:column}.chat-history{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--card);border-right:1px solid var(--line);padding:16px 10px;gap:10px;font-size:13px;color:var(--ink)}.history-head{display:flex;flex-direction:column;gap:8px;padding:0 4px}.chat-history button{font:inherit;color:var(--ink);cursor:pointer;border:1px solid var(--line);background:var(--card);border-radius:8px;padding:7px 9px}.chat-history button:disabled{opacity:.5;cursor:default}.history-new{font-weight:700!important;border-color:var(--accent)!important}.history-items{overflow:auto;min-height:0;flex:1}.history-entry{display:flex;gap:3px;margin:4px 0}.history-open{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left}.history-open[aria-current=\"true\"]{background:var(--chip);border-color:var(--accent)}.history-delete{border-color:transparent!important;padding:3px 7px!important}.history-status,.history-foot,.history-empty{font-size:12px;color:var(--ink2);margin:4px}.history-status:empty{display:none}@media(max-width:1050px){.app.history-on:not(:has(.history-main)){grid-template-columns:180px minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.history-on>.chat-history{grid-row:1/-1}.history-on>.stage{grid-column:2;flex-direction:row;justify-content:flex-start;padding:8px 12px;gap:12px;border-right:0;border-bottom:1px solid var(--line)}.history-on>.stage h1,.history-on>.stage .ground{display:none}.history-on>.stage .lionWrap{width:80px;flex:none}.history-on>.stage .back{position:static;flex:none;order:-2}.history-on>.stage .speech{min-height:0;font-size:14px;box-shadow:none;padding:8px;max-width:none}.history-on>.stage .speech::after{display:none}.history-on>.chat{grid-column:2;min-width:0}}@media(max-width:600px){.app.history-on,.app.history-on:has(.history-main){grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);gap:0}.app.history-on:has(.history-main){grid-template-rows:auto minmax(0,1fr)}.history-on>.chat-history{grid-row:auto;max-height:130px;padding:6px 8px;border-right:none;border-bottom:1px solid var(--line)}.history-head{flex-direction:row;justify-content:space-between;align-items:center}.history-items{display:flex;gap:5px;overflow-x:auto;min-height:36px}.history-entry{flex:none;max-width:180px;margin:0}.history-foot{display:none}.history-on>.stage,.history-on>.chat{grid-column:1}}";
+const CSS=".app.history-on{overflow:clip;isolation:isolate}.history-on>.chat,.history-on>.history-main{height:100%;min-height:0;min-width:0;overflow:clip;isolation:isolate}.history-on .top,.history-on .history-main>header{position:relative;z-index:20;flex:0 0 auto;flex-wrap:wrap;background:var(--bg)}.history-on #adminLink{position:relative;z-index:21;flex:none;pointer-events:auto}.history-on #log{position:relative;z-index:0;isolation:isolate;min-height:0;min-width:0;flex:1 1 0;overflow-y:auto}.history-on #log>.row{flex-shrink:0}.app.history-on{display:grid;grid-template-columns:220px minmax(240px,340px) minmax(0,1fr);grid-template-rows:minmax(0,1fr)}.app.history-on:has(.history-main){max-width:1200px;grid-template-columns:220px minmax(0,1fr);gap:16px}.history-main{min-width:0;min-height:0;display:flex;flex-direction:column}.chat-history{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--card);border-right:1px solid var(--line);padding:16px 10px;gap:10px;font-size:13px;color:var(--ink)}.history-head{display:flex;flex-direction:column;gap:8px;padding:0 4px}.chat-history button{font:inherit;color:var(--ink);cursor:pointer;border:1px solid var(--line);background:var(--card);border-radius:8px;padding:7px 9px}.chat-history button:disabled{opacity:.5;cursor:default}.history-new{font-weight:700!important;border-color:var(--accent)!important}.history-items{overflow:auto;min-height:0;flex:1}.history-entry{display:flex;gap:3px;margin:4px 0}.history-open{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:left}.history-open[aria-current=\"true\"]{background:var(--chip);border-color:var(--accent)}.history-delete{border-color:transparent!important;padding:3px 7px!important}.history-status,.history-foot,.history-empty{font-size:12px;color:var(--ink2);margin:4px}.history-status:empty{display:none}@media(max-width:1050px){.app.history-on:not(:has(.history-main)){grid-template-columns:180px minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.history-on>.chat-history{grid-row:1/-1}.history-on>.stage{grid-column:2;flex-direction:row;justify-content:flex-start;padding:8px 12px;gap:12px;border-right:0;border-bottom:1px solid var(--line)}.history-on>.stage h1,.history-on>.stage .ground{display:none}.history-on>.stage .lionWrap{width:80px;flex:none}.history-on>.stage .back{position:static;flex:none;order:-2}.history-on>.stage .speech{min-height:0;font-size:14px;box-shadow:none;padding:8px;max-width:none}.history-on>.stage .speech::after{display:none}.history-on>.chat{grid-column:2;min-width:0}}@media(max-width:600px){.app.history-on,.app.history-on:has(.history-main){grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr);gap:0}.app.history-on:has(.history-main){grid-template-rows:auto minmax(0,1fr)}.history-on>.chat-history{grid-row:auto;max-height:130px;padding:6px 8px;border-right:none;border-bottom:1px solid var(--line)}.history-head{flex-direction:row;justify-content:space-between;align-items:center}.history-items{display:flex;gap:5px;overflow-x:auto;min-height:36px}.history-entry{flex:none;max-width:180px;margin:0}.history-foot{display:none}.history-on>.stage,.history-on>.chat{grid-column:1}}";

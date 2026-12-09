@@ -15,6 +15,9 @@
     "starter/v7_rebuild_writer_rehearsal.py": "b047b21d1f6317a75aa6818568a739224c48d37c0551a25b0457a1d778101998",
     "starter/v7_relation_assets.py": "158f02f6d3ef284b5c3c4de976cfd83c51d01df40e73ed6fcab173730cceece6",
     "starter/v7_relation_entry.py": "891448446290ba6e2b9a834c2951e16594117b588769c9c0cb5269014d4b27bb",
-    "web/login.html": "4dc3778f06a00c47497d7acbf4bab2fdd678a23c34e1b80d423fa62c79a2b1a0"
+    "web/index.html": "072fa062c718c51006452d6fb9bbfb178677117c96868d86b4a44f1f0cdb126c",
+    "web/login.html": "4dc3778f06a00c47497d7acbf4bab2fdd678a23c34e1b80d423fa62c79a2b1a0",
+    "web/simple.html": "595f218e4ee82d66427c6d7a42f3e24d36b479ee581ac7971e2b0ad2fa8bd406",
+    "web/v7_history.js": "6e8c85b67ac81cb102d7cd0e60dd6958a320131daa8feb4bbf0db23e96b654e6"
   }
 }
