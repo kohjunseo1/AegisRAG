@@ -50,6 +50,8 @@ def main():
         ("server.py", "V7_TEAM_SERVICE_NOT_VALIDATED_USE_ISOLATED_STAGING"),
         ("server.py", "RedirectResponse('/chat',status_code=303)"),
         ("server.py", "/__node/active"),
+        ("server.py", '@app.get("/staff")'),
+        ("web/staff_login.html", "location.replace('/chat')"),
         ("starter/v7_acl_runtime.py", 'if col=="ALL":'),
         ("starter/v7_rebuild_store.py", "install_payload(cur,key,payload,ready)"),
         ("starter/v7_admin_documents.py", "ingest_rows("),

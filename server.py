@@ -138,6 +138,14 @@ def login():
     return RedirectResponse('/login', status_code=303)
 
 
+@app.get("/staff")
+def staff_login():
+    # Preserve the team's standalone employee entry without changing
+    # existing login/start or backend authorization routes.
+    return FileResponse(os.path.join(WEB_DIR, "staff_login.html"),
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/chat")
 def index(request: Request):
     return authenticated_chat_page(request, LION)
@@ -319,7 +327,7 @@ async def business_headers(request, call_next):
         response = JSONResponse({'detail': 'DB 또는 업무 계정 설정을 확인하세요.'}, status_code=503)
     finally:
         if counted:IN_FLIGHT['active'] -= 1
-    if request.url.path.startswith('/api/') or request.url.path in ('/admin', '/login', '/start', '/chat', '/simple', '/v7-review'):
+    if request.url.path.startswith('/api/') or request.url.path in ('/admin', '/login', '/staff', '/start', '/chat', '/simple', '/v7-review'):
         response.headers['X-RAG-Data-Version'] = config.DATA_VERSION   # 분산기 모니터링이 서버별 데이터 버전을 기록
         response.headers['Cache-Control'] = 'no-store'
         response.headers['X-Content-Type-Options'] = 'nosniff'

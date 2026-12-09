@@ -87,3 +87,17 @@ User-provided 5549 readback on 846690b: TEAM_STAGE_REVIEW_COMMIT_PASS.
 19 documents: READY 18, BLOCKED 1, REVIEW_REQUIRED 0; STAGE_APPEND_LONG and STAGE_APPEND_SHORT both SUCCEEDED on attempt 1 with no error and relation_status EVALUATED. Zero nonready index rows. The status runner verified job input integrity and committed approval provenance. This confirms the observed real worker commit/readback, not independent verification of reviewer label correctness, long-window F2 coverage, concurrent chat latency, duplicate enqueue/restart recovery, or multi-node production behavior. No worker/HTTP timing logs were supplied. Do not repeat initial/append fixtures after these approvals. Retire or rotate the local staging admin credential after testing; never reuse it in production. No secrets recorded here.
 
 Remaining first-share gates: reconcile team branch UI/DB differences, validate portable dependencies and deployment configuration, document explicit staged-only startup and operational limitations. Production remains blocked pending actual ACTIVE/version-aware migration, protected new-document queue, multi-node coherence and real-service checks.
+
+## 팀 분기 기능 대조 및 1차 공유 범위 (2026-12-09)
+
+기준: 팀 feature/integration f5216fa, detect-review 2467146, staff-chat 82c7710, ui 4adbb2e. 개인 통합 준비 브랜치 7fa4dbb의 실제 파일과 비교.
+
+| 구분 | 반영 기준 |
+| --- | --- |
+| 직원 로그인 | 별도 /staff 화면이 누락되어 팀 원본 HTML을 복원하고 기존 로그인·비밀번호 변경·세션 API에 연결. 기존 /login 및 /start 흐름과 관리자 권한 검사는 그대로 유지. 실브라우저 재검증 필요 |
+| 직원·팀·문서 관리 | 기존 팀 관리 함수, 문서 메타데이터 관리, 일괄 상태 변경, CSV 및 시스템 점검 경로가 존재. V7 권한별 복원 및 문서 조회/신규 등록 확장 경로 유지. 전체 UI 행동 검증은 미완료 |
+| detect-review | 별도 V6 기반 rag.detect_review의 0008/0009는 현재 Alembic 체인과 충돌하고 검토 후 실제 재적재가 아닌 판정 기록 중심. 그대로 병합하지 않음. V7 검토·승인·적재·감사 경로 유지. V6 전용 판정 내보내기/이전 데이터 이관이 필요한 경우 독립 호환 설계 필요 |
+| UI mock | 실제 업무 DB에 연결되지 않는 mock 화면은 운영 경로에 병합하지 않음 |
+| 실행 환경 | 기존 requirements.txt와 .python-version은 V6/팀 과거 설정이며 GB 서명 아티팩트는 실제 검증된 Python 및 numpy/scipy/scikit-learn 버전에 종속. 로컬 성공 환경의 패키지 버전 인벤토리를 먼저 확보하고 별도 V7 실행 명세를 작성. 기존 환경 재설치 금지 |
+
+현재 팀 서버의 운영 프로필은 의도적으로 기동 차단되어 있으며, 5549 격리 검증용 HTTP/Worker만 확인된 상태. 팀 원격 저장소에 1차 공유할 경우 별도 검토 브랜치와 한국어 실행 안내를 사용하고 운영 integration/main을 덮어쓰지 않는다. 새 문서 비동기 적재, ACTIVE 데이터 버전, 두 노드 공유 상태 및 실제 배포는 미검증.
