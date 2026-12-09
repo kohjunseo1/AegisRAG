@@ -48,3 +48,12 @@ fictional records, and separately reports actual F2 and multi-chunk coverage
 instead of equating a generic READY record with a relationship test. A
 repeat submission must be read-only and skip all IDs. No manual approval,
 worker, HTTP, or live deployment acceptance is claimed.
+
+## Retrieval regression backlog: Korean address whitespace (2026-12-09)
+
+- ID: V7-QNORM-001; priority: high; status: OPEN, user-observed during personal H2 demo, not independently reproduced.
+- A03-style address lookup: a space between a numeric floor and the Korean floor suffix (e.g. `4 층` vs `4층`) was associated with zero displayed documents versus a successful card-delivery answer. The successful query also had a terminal period, so isolate punctuation and whitespace in a 2x2 replay with fresh conversation IDs, identical ACL and corpus. Use the existing protected A03 fixture locally; do not copy raw addresses or answer contents into Git.
+- Diagnose detected spans, canonical address/value token equality, query region/name/context features, retrieval candidate ranks and evidence gate decisions in order. Record only sanitized diagnostics, no raw PII or provider credentials. Do not assume the exact failing layer before replay.
+- Fix general address normalization only if confirmed: numeric-unit spacing, repeated/Unicode spaces, and equivalent punctuation where semantically safe. Preserve raw offsets and original display/restore values. Do not globally remove spaces, alter address numbers, conflate floors/units, weaken ACL/evidence gates, or hardcode the A03 query.
+- Acceptance: equivalent forms retrieve the same authorized evidence and support equivalent factual answers; distinct floor/unit/address values and unauthorized documents must not match through the normalization. Include PARTIAL/NONE restoration checks, existing A03 baseline, and nearby address negatives. Assess stored token compatibility before any reindex or key migration.
+- Keep personal recording version and DB unchanged until the user finishes capturing. Documentation-only backlog entry, not an implemented fix.
